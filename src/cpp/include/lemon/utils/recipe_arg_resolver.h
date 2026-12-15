@@ -36,31 +36,35 @@ inline bool is_custom_args_option(const std::string& key) {
            key.compare(key.size() - 5, 5, "_args") == 0;
 }
 
-inline std::string merge_custom_args(const std::string& high,
-                                     const std::string& low) {
+inline std::string merge_custom_args(
+    const std::string& high,
+    const std::string& low,
+    EmptyQuotedArgs empty_quoted_args = EmptyQuotedArgs::Drop) {
     if (high.empty()) return low;
     if (low.empty()) return high;
 
-    const auto high_map = build_custom_args_map(parse_custom_args(high, true));
-    const auto low_map = build_custom_args_map(parse_custom_args(low, true));
-    return map_to_args_string(merge_args_maps(high_map, low_map));
+    const auto high_map = build_custom_args_map(parse_custom_args(high, true, empty_quoted_args));
+    const auto low_map = build_custom_args_map(parse_custom_args(low, true, empty_quoted_args));
+    return map_to_args_string(merge_args_maps(high_map, low_map), empty_quoted_args);
 }
 
-inline std::string resolve_scoped_custom_args(const ScopedCustomArgs& args) {
+inline std::string resolve_scoped_custom_args(
+    const ScopedCustomArgs& args,
+    EmptyQuotedArgs empty_quoted_args = EmptyQuotedArgs::Drop) {
     if (!args.merge_args) {
         return args.request_state == CustomArgsRequestState::Value ? args.request : "";
     }
 
     if (args.request_state == CustomArgsRequestState::Value) {
-        return merge_custom_args(args.request, args.backend);
+        return merge_custom_args(args.request, args.backend, empty_quoted_args);
     }
 
     const std::string& model_args =
         args.request_state == CustomArgsRequestState::Tombstone
             ? args.model_defaults
             : args.model;
-    const std::string model_scope = merge_custom_args(model_args, args.architecture);
-    return merge_custom_args(model_scope, args.backend);
+    const std::string model_scope = merge_custom_args(model_args, args.architecture, empty_quoted_args);
+    return merge_custom_args(model_scope, args.backend, empty_quoted_args);
 }
 
 inline std::string append_runtime_arg_defaults(

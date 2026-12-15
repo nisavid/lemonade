@@ -11,10 +11,14 @@
 #include <vector>
 
 using lemon::utils::CustomArgsRequestState;
+using lemon::utils::EmptyQuotedArgs;
+using lemon::utils::ScopedCustomArgs;
+using lemon::utils::append_runtime_arg_defaults;
 using lemon::utils::build_custom_args_map;
 using lemon::utils::custom_args_has_flag;
 using lemon::utils::map_to_args_string;
 using lemon::utils::merge_args_maps;
+using lemon::utils::merge_custom_args;
 using lemon::utils::parse_custom_args;
 using lemon::utils::resolve_scoped_custom_args;
 
@@ -82,9 +86,10 @@ static std::string dump(const Argv& argv) {
     return s + "]";
 }
 
-static bool expect_merged_argv(const char* name, const std::string& merged,
-                               const Argv& expected) {
-    Argv actual = parse_custom_args(merged);
+static bool expect_merged_argv(
+    const char* name, const std::string& merged, const Argv& expected,
+    EmptyQuotedArgs empty_quoted_args = EmptyQuotedArgs::Drop) {
+    Argv actual = parse_custom_args(merged, false, empty_quoted_args);
     bool ok = (actual == expected);
     std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", name);
     if (!ok) {
@@ -296,13 +301,101 @@ int main() {
         merge_layers("--system-prompt \"be brief --temp 0.1", global),
         {"--system-prompt", "be brief --temp 0.1", "--threads", "8"});
 
-    const std::string empty_value = "--reasoning-format ''";
-    failures += !expect_merged_argv("empty quoted value survives a merge as it would unmerged",
-                                    merge_layers(empty_value, global),
-                                    {"--reasoning-format", "--threads", "8"});
+    failures += !expect_merged_argv(
+        "default argument parsing drops empty quoted values",
+        "--foo '' --threads 8 --bar \"\"", {"--foo", "--threads", "8", "--bar"});
+    failures += !expect_same_args(
+        "default merges preserve serialized dangling quote behavior",
+        resolve_scoped_custom_args({global, "--foo '", "", "--temp 0.5",
+                                    CustomArgsRequestState::Omitted, "", true}),
+        "--foo \"\" --temp 0.5 --threads 8");
+
+    constexpr auto preserve_empty = EmptyQuotedArgs::Preserve;
+    failures += !expect_merged_argv(
+        "llama.cpp empty quoted values reach unmerged argv",
+        "--foo '' --threads 8 --bar \"\"", {"--foo", "", "--threads", "8", "--bar", ""},
+        preserve_empty);
+
+    const std::string empty_value = "--foo ''";
+    const std::string empty_value_once = resolve_scoped_custom_args(
+        {global, "", "", "", CustomArgsRequestState::Value, empty_value, true},
+        preserve_empty);
+    failures += !expect_merged_argv(
+        "llama.cpp empty quoted value reaches argv after one merge", empty_value_once,
+        {"--foo", "", "--threads", "8"}, preserve_empty);
+    failures += !expect_merged_argv(
+        "llama.cpp empty quoted value reaches argv after two merges",
+        resolve_scoped_custom_args({global, "--temp 0.5", "", empty_value,
+                                    CustomArgsRequestState::Omitted, "", true}, preserve_empty),
+        {"--foo", "", "--temp", "0.5", "--threads", "8"}, preserve_empty);
     failures += !expect_same_args("empty quoted value is idempotent across merges",
-                                  merge_layers(merge_layers(empty_value, global), global),
-                                  merge_layers(empty_value, global));
+                                  merge_custom_args(empty_value_once, global, preserve_empty),
+                                  empty_value_once);
+    failures += !expect_merged_argv(
+        "a dangling quote does not add an empty llama.cpp value after a merge",
+        merge_custom_args("--foo '", global, preserve_empty), {"--foo", "--threads", "8"},
+        preserve_empty);
+    failures += !expect_merged_argv(
+        "a dangling quote after an equals sign does not add an empty llama.cpp value after a merge",
+        merge_custom_args("--foo='", global, preserve_empty), {"--foo", "--threads", "8"},
+        preserve_empty);
+    failures += !expect_merged_argv(
+        "an unterminated llama.cpp quote with content keeps its value",
+        merge_custom_args("--foo 'hello world", global, preserve_empty),
+        {"--foo", "hello world", "--threads", "8"}, preserve_empty);
+    failures += !expect_merged_argv(
+        "an empty llama.cpp equals value reaches argv after a merge",
+        merge_custom_args("--foo=\"\"", global, preserve_empty),
+        {"--foo", "", "--threads", "8"}, preserve_empty);
+
+    failures += !expect_merged_argv(
+        "a higher llama.cpp flag with a dangling quote suppresses its lower negation",
+        resolve_scoped_custom_args({"--no-foo", "--foo '", "", global,
+                                    CustomArgsRequestState::Omitted, "", true}, preserve_empty),
+        {"--foo", "--threads", "8"}, preserve_empty);
+    failures += !expect_merged_argv(
+        "a malformed llama.cpp backend value survives a conflicting higher flag",
+        resolve_scoped_custom_args({"--foo='", global, "", "--no-foo",
+                                    CustomArgsRequestState::Omitted, "", true}, preserve_empty),
+        {"--foo", "--no-foo", "--threads", "8"}, preserve_empty);
+    failures += !expect_merged_argv(
+        "a flag-like llama.cpp inline value suppresses its lower negation across scopes",
+        resolve_scoped_custom_args({"--no-bar", global, "", "--foo=--bar",
+                                    CustomArgsRequestState::Omitted, "", true}, preserve_empty),
+        {"--bar", "--foo", "--threads", "8"}, preserve_empty);
+
+    failures += !expect_same_args(
+        "default merge preserves the separator for an unquoted empty equals value",
+        merge_custom_args("--mmap", "--no-mmap="), "--mmap --no-mmap ");
+    failures += !expect_merged_argv(
+        "unmerged llama.cpp equals syntax stays in the same argument",
+        "--no-mmap=", {"--no-mmap="}, preserve_empty);
+
+    const auto effective_llamacpp_args = [&](const ScopedCustomArgs& scope) {
+        return append_runtime_arg_defaults(resolve_scoped_custom_args(scope, preserve_empty),
+                                           {{"--parallel 1", "--parallel", {"-np"}}});
+    };
+    for (const auto* backend : {"--no-mmap '", "--no-mmap="}) {
+        const std::string fresh = effective_llamacpp_args(
+            {backend, "", "", "--mmap", CustomArgsRequestState::Omitted, "", true});
+        const std::string replayed = effective_llamacpp_args(
+            {backend, "", "", "", CustomArgsRequestState::Value, fresh, true});
+        const std::string label = std::string("llama.cpp effective options with ") + backend;
+        failures += !expect_same_args((label + " have canonical spacing").c_str(), fresh,
+                                      "--mmap --no-mmap --parallel 1");
+        failures += !expect_same_args((label + " are stable on replay").c_str(), replayed, fresh);
+        failures += !expect_merged_argv((label + " preserve argv on replay").c_str(), replayed,
+                                        {"--mmap", "--no-mmap", "--parallel", "1"}, preserve_empty);
+    }
+
+    const std::string saved_effective = "--mmap --no-mmap \"\" --parallel 1";
+    const std::string replayed_saved = effective_llamacpp_args(
+        {"--no-mmap '", "", "", "", CustomArgsRequestState::Value, saved_effective, true});
+    failures += !expect_same_args("saved effective llama.cpp options keep balanced empty quotes",
+                                  replayed_saved, saved_effective);
+    failures += !expect_merged_argv(
+        "saved effective llama.cpp options pass one empty argv value when replayed", replayed_saved,
+        {"--mmap", "--no-mmap", "", "--parallel", "1"}, preserve_empty);
 
     const std::string qwen35_arch =
         "--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.00 --repeat-penalty 1.0 "
