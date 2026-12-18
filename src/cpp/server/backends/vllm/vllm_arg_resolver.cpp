@@ -100,9 +100,6 @@ std::vector<ParsedArg> parse_args(const std::string& arg_string, const std::stri
 
     for (size_t i = 0; i < tokens.size(); ++i) {
         std::string token = tokens[i];
-        if (token.empty()) {
-            continue;
-        }
         if (!is_flag_token(token)) {
             throw std::runtime_error("Invalid vLLM argument '" + token + "' in " + source +
                                      ": expected a flag beginning with '-'");
@@ -115,11 +112,8 @@ std::vector<ParsedArg> parse_args(const std::string& arg_string, const std::stri
             arg.values.push_back(token.substr(eq_pos + 1));
         } else {
             arg.flag = token;
-            while (i + 1 < tokens.size() && (tokens[i + 1].empty() || !is_flag_token(tokens[i + 1]))) {
-                if (!tokens[i + 1].empty()) {
-                    arg.values.push_back(tokens[i + 1]);
-                }
-                ++i;
+            while (i + 1 < tokens.size() && !is_flag_token(tokens[i + 1])) {
+                arg.values.push_back(tokens[++i]);
             }
         }
 

@@ -100,6 +100,19 @@ static bool expect_quantization_arg(const char* name,
     return ok;
 }
 
+static bool expect_argv(const char* name,
+                        const VLLMArgResolution& actual,
+                        const std::vector<std::string>& expected) {
+    bool ok = actual.args == expected;
+    std::string got;
+    for (const auto& arg : actual.args) got += "<" + arg + ">";
+    std::string want;
+    for (const auto& arg : expected) want += "<" + arg + ">";
+    std::printf("[%s] %s\n  got:  %s\n  want: %s\n", ok ? "PASS" : "FAIL", name, got.c_str(),
+                want.c_str());
+    return ok;
+}
+
 static bool expect_error(const char* name,
                          const std::string& arg_string,
                          const std::string& expected_substring) {
@@ -303,6 +316,16 @@ int main() {
         "negative decimal value is captured",
         resolve_vllm_args("Unlisted-vLLM", "Other/Model", test_config(), "--some-threshold -.5"),
         "--some-threshold -.5");
+
+    failures += !expect_argv(
+        "empty quoted value stays attached to its flag",
+        resolve_vllm_args("Unlisted-vLLM", "Other/Model", test_config(),
+                          "--some-prefix '' --max-num-seqs 4 --other-prefix \"\""),
+        {"--some-prefix", "", "--max-num-seqs", "4", "--other-prefix", ""});
+    failures += !expect_error("empty quoted value with no flag fails", "'' --max-num-seqs 4",
+                              "Invalid vLLM argument ''");
+    failures += !expect_error("empty quoted value after an equals-form flag fails",
+                              "--max-num-seqs=4 ''", "Invalid vLLM argument ''");
 
     failures += !expect_args(
         "short vLLM flags still parse as flags",

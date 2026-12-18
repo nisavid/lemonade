@@ -2469,9 +2469,6 @@ RecipeOptions Router::resolve_effective_options(const ModelInfo& model_info,
             }
         }
 
-        const auto empty_quoted_args = key == "llamacpp_args"
-            ? utils::EmptyQuotedArgs::Preserve
-            : utils::EmptyQuotedArgs::Drop;
         const std::string resolved_args =
             utils::resolve_scoped_custom_args({
                 args_value(backend_defaults_json, key),
@@ -2481,7 +2478,7 @@ RecipeOptions Router::resolve_effective_options(const ModelInfo& model_info,
                 request_state,
                 request_args,
                 merge_args,
-            }, empty_quoted_args);
+            });
         // Keep empty results: explicit "" is a meaningful clear value and the
         // effective layer is also used as replayable load input.
         effective.set_option(key, resolved_args);

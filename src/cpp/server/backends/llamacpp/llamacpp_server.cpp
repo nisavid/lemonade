@@ -433,8 +433,7 @@ void LlamaCppServer::load(const std::string& model_name,
         }
 
         LOG(DEBUG, "LlamaCpp") << "Adding custom arguments: " << llamacpp_args << std::endl;
-        std::vector<std::string> custom_args_vec =
-            parse_custom_args(llamacpp_args, false, EmptyQuotedArgs::Preserve);
+        std::vector<std::string> custom_args_vec = parse_custom_args(llamacpp_args);
         args.insert(args.end(), custom_args_vec.begin(), custom_args_vec.end());
     }
 
