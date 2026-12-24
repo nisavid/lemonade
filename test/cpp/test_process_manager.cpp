@@ -10,6 +10,8 @@
 #include <string>
 #include <thread>
 
+#include <poll.h>
+#include <pthread.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -87,6 +89,88 @@ void kill_and_reap(pid_t pid) {
     }
 }
 
+bool wait_for_input(int fd, int timeout_ms = 5000) {
+    pollfd descriptor{fd, POLLIN, 0};
+    int result;
+    do {
+        result = poll(&descriptor, 1, timeout_ms);
+    } while (result < 0 && errno == EINTR);
+    return result > 0;
+}
+
+int launch_from_worker_thread_and_wait(const std::string& test_executable,
+                                       const std::string& lifetime_fd) {
+    // Exec keeps an ignored signal ignored, so a child that does not reset
+    // SIGTERM outlives this process.
+    std::signal(SIGTERM, SIG_IGN);
+    std::thread([test_executable, lifetime_fd]() {
+        ProcessManager::start_process(
+            test_executable, {"--report-pid-and-wait", lifetime_fd});
+    }).detach();
+    // With this thread gone too, only what start_process() keeps for the child
+    // is left. Without that, this process ends and takes the child with it.
+    pthread_exit(nullptr);
+}
+
+int report_pid_and_wait(int lifetime_fd) {
+    const pid_t self = getpid();
+    if (write(lifetime_fd, &self, sizeof(self)) != sizeof(self)) {
+        return 2;
+    }
+    for (;;) {
+        pause();
+    }
+}
+
+// The parent and its child both hold the write end of the pipe, so the read
+// end reaches end of file only once both are gone.
+void check_child_dies_with_killed_parent(const char* test_executable) {
+    int lifetime_pipe[2];
+    if (pipe(lifetime_pipe) != 0) {
+        check("create lifetime pipe", false);
+        return;
+    }
+
+    const std::string lifetime_fd = std::to_string(lifetime_pipe[1]);
+    const pid_t parent = fork();
+    if (parent == 0) {
+        close(lifetime_pipe[0]);
+        execl(test_executable, test_executable, "--launch-from-worker-thread",
+              lifetime_fd.c_str(), nullptr);
+        _exit(127);
+    }
+    close(lifetime_pipe[1]);
+
+    pid_t child = -1;
+    const bool child_started =
+        wait_for_input(lifetime_pipe[0]) &&
+        read(lifetime_pipe[0], &child, sizeof(child)) == sizeof(child);
+    check("worker-thread child of the parent process starts", child_started);
+
+    check("child outlives the threads that launched it",
+          child_started && !wait_for_input(lifetime_pipe[0], 100));
+
+    kill_and_reap(parent);
+    char byte;
+    const bool child_gone = wait_for_input(lifetime_pipe[0]) &&
+                            read(lifetime_pipe[0], &byte, 1) == 0;
+    check("child launched by a worker thread dies when its parent process is killed",
+          child_started && child_gone);
+    if (child_started && !child_gone) {
+        ::kill(child, SIGKILL);
+    }
+    close(lifetime_pipe[0]);
+}
+
+void check_exit_code_reaches_the_owner() {
+    const ProcessHandle child =
+        ProcessManager::start_process("sh", {"-c", "exit 7"});
+    const bool zombie = wait_for_zombie(child.pid, std::chrono::seconds(5));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    check("reap_process() returns the exit code of a started child",
+          zombie && ProcessManager::reap_process(child) == 7);
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -100,6 +184,13 @@ int main(int argc, char* argv[]) {
         for (;;) {
             pause();
         }
+    }
+
+    if (argc == 3 && std::string(argv[1]) == "--launch-from-worker-thread") {
+        return launch_from_worker_thread_and_wait(argv[0], argv[2]);
+    }
+    if (argc == 3 && std::string(argv[1]) == "--report-pid-and-wait") {
+        return report_pid_and_wait(std::stoi(argv[2]));
     }
 
     {
@@ -166,6 +257,9 @@ int main(int argc, char* argv[]) {
         kill_and_reap(child.pid);
         unlink(ready_path.c_str());
     }
+
+    check_child_dies_with_killed_parent(argv[0]);
+    check_exit_code_reaches_the_owner();
 
     check("is_running() rejects PID 0",
           !ProcessManager::is_running(make_handle(0)));
