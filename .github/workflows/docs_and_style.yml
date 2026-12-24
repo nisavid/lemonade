@@ -72,6 +72,48 @@ jobs:
       - name: Run app regression tests
         run: node test/app/run-app-regression-tests.cjs
 
+  portable-residency-inventory:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-portable-residency-inventory-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.10'
+      - name: Fetch pinned upstream validation source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 https://github.com/lemonade-sdk/lemonade.git a505bbc702cc1fcd44ef73c44defabc98c36d505
+          test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = a505bbc702cc1fcd44ef73c44defabc98c36d505
+          test "$(git cat-file -t 'a505bbc702cc1fcd44ef73c44defabc98c36d505')" = commit
+          test "$(git cat-file -t 'a505bbc702cc1fcd44ef73c44defabc98c36d505:src/cpp/include/lemon/model_types.h')" = blob
+          test "$(git rev-parse 'a505bbc702cc1fcd44ef73c44defabc98c36d505:src/cpp/include/lemon/model_types.h')" = 3084d17ec13564c506e09e12433c015bfb0f1ab7
+      - name: Install portable residency contract dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev nlohmann-json3-dev
+          python -m pip install jsonschema
+      - name: Validate portable residency inventory
+        run: python tools/validate_residency_capability_inventory.py
+      - name: Test portable residency inventory validator
+        run: python -m unittest discover -s test -p 'test_residency_capability_inventory_*.py'
+      - name: Test generated portable residency contract
+        run: python -W error test/residency/contract/test_generated_contract.py
+      - name: Check generated portable residency contract
+        run: python tools/generate_residency_contract.py --check
+      - name: Validate portable residency delivery wiring
+        run: python -S test/residency/contract/test_delivery_public_seam.py
+      - name: Test portable residency cross-component matrix
+        run: python -S test/residency/contract/test_cross_component_matrix_public_seam.py
+      - name: Verify portable residency generated outputs are clean
+        run: git diff --exit-code
+
   backend-docs-drift:
     needs: full-ci-gate
     if: >-
@@ -125,9 +167,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
-      - run: pip install pre-commit
+      - run: pip install pre-commit openai requests
       - name: Run the comment-slop unit tests
         run: python -m unittest test.test_comment_slop -v
+      - name: Run backend benchmark archive tests
+        run: python -m unittest test.test_validate_backend_bench -v
+      - name: Run server helper cleanup tests
+        run: python -m unittest test.test_server_base_cleanup -v
 
       - name: Run the version and source archive unit tests
         run: python -m unittest test.test_version test.test_source_archive -v
@@ -149,12 +195,29 @@ jobs:
         # one of them for the first time in the queue. Keep that decision PR-scoped.
         env:
           BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || github.event.repository.default_branch }}
+          BEFORE_SHA: ${{ github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          BASE_BRANCH="${BASE_REF#refs/heads/}"
-          # checkout already fetched full history (fetch-depth: 0); fetch the base branch
-          # so origin/<base> resolves for merge-base. No --depth: 0 is not a valid depth.
-          git fetch --no-tags origin "$BASE_BRANCH"
-          BASE=$(git merge-base "origin/$BASE_BRANCH" HEAD)
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+              BASE=$(git hash-object -t tree /dev/null)
+            else
+              if [[ ! "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "Invalid push base: $BEFORE_SHA" >&2
+                exit 1
+              fi
+              if ! git cat-file -e "$BEFORE_SHA^{commit}"; then
+                git fetch --no-tags origin "$BEFORE_SHA"
+              fi
+              BASE="$BEFORE_SHA"
+            fi
+          else
+            BASE_BRANCH="${BASE_REF#refs/heads/}"
+            # checkout already fetched full history (fetch-depth: 0); fetch the base branch
+            # so origin/<base> resolves for merge-base. No --depth: 0 is not a valid depth.
+            git fetch --no-tags origin "$BASE_BRANCH"
+            BASE=$(git merge-base "origin/$BASE_BRANCH" HEAD)
+          fi
 
           if [ "${{ github.event_name }}" = "merge_group" ]; then
             SKIP=comment-slop

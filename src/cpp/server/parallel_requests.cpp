@@ -66,12 +66,14 @@ int requested(const json& value) {
 }
 
 std::string drop_legacy_parallel_pin(const std::string& llamacpp_args) {
-    // Split as utils::parse_custom_args does, keeping where each argument sits
-    // in the string, so only the pin is cut and every other byte stays as written.
+    // Split as utils::parse_custom_args does, empty quoted arguments and escapes
+    // inside quotes included, keeping where each argument sits in the string, so
+    // only the pin is cut and every other byte stays as written.
     struct Argument {
         std::string text;
         std::size_t begin = 0;
         std::size_t end = 0;
+        bool quoted = false;  // a quoted segment closed, so an empty text still counts
     };
     std::vector<Argument> arguments;
     Argument current;
@@ -81,7 +83,7 @@ std::string drop_legacy_parallel_pin(const std::string& llamacpp_args) {
     for (std::size_t i = 0; i < llamacpp_args.size(); ++i) {
         const char c = llamacpp_args[i];
         if (!in_quotes && c == ' ') {
-            if (!current.text.empty()) {
+            if (!current.text.empty() || current.quoted) {
                 current.end = i;
                 arguments.push_back(current);
             }
@@ -93,16 +95,20 @@ std::string drop_legacy_parallel_pin(const std::string& llamacpp_args) {
             current.begin = i;
             started = true;
         }
-        if (!in_quotes && (c == '"' || c == '\'')) {
+        if (in_quotes && c == '\\' && i + 1 < llamacpp_args.size() &&
+            (llamacpp_args[i + 1] == quote || llamacpp_args[i + 1] == '\\')) {
+            current.text += llamacpp_args[++i];
+        } else if (!in_quotes && (c == '"' || c == '\'')) {
             in_quotes = true;
             quote = c;
         } else if (in_quotes && c == quote) {
             in_quotes = false;
+            current.quoted = true;
         } else {
             current.text += c;
         }
     }
-    if (!current.text.empty()) {
+    if (!current.text.empty() || (current.quoted && !in_quotes)) {
         current.end = llamacpp_args.size();
         arguments.push_back(current);
     }

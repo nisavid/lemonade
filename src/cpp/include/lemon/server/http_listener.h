@@ -14,6 +14,7 @@
 
 namespace lemon {
 
+class ResidencyProfilingGate;
 class Router;
 class RuntimeConfig;
 class WebSocketServer;
@@ -29,8 +30,10 @@ public:
 
     // A shutdown request or a failed listener stops all of lemond, not just the listener:
     // stop_server unloads the models, which ends in-flight requests that would otherwise
-    // keep the listener threads from finishing.
-    HttpListener(RuntimeConfig* config, Router* router, SetupFn setup,
+    // keep the listener threads from finishing. The listener opens profiling_gate while it
+    // serves and closes it around a rebind.
+    HttpListener(RuntimeConfig* config, Router* router, ResidencyProfilingGate* profiling_gate,
+                 SetupFn setup,
                  std::function<void()> stop_server, bool api_key_set, bool admin_api_key_set);
     ~HttpListener();
 
@@ -54,6 +57,9 @@ public:
     void set_shutdown_requested(bool requested) { shutdown_requested_.store(requested); }
     bool shutdown_requested() const { return shutdown_requested_.load(); }
 
+    // Whether a shutdown or a rebind was requested and has not completed.
+    bool lifecycle_changing() const { return shutdown_requested_.load() || rebind_requested_.load(); }
+
 private:
     void create_servers();
     void stop_servers();
@@ -66,6 +72,7 @@ private:
 
     RuntimeConfig* config_;
     Router* router_;
+    ResidencyProfilingGate* profiling_gate_;
     SetupFn setup_;
     std::function<void()> stop_server_;
     bool api_key_set_;

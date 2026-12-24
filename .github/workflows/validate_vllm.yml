@@ -15,8 +15,8 @@ on:
     - cron: "0 18 * * 0"
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
@@ -370,11 +370,15 @@ jobs:
     # A dispatch from another branch only validates: a PR from it would carry
     # that branch's commits to main.
     if: >-
+      github.repository == 'lemonade-sdk/lemonade' &&
       always() &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       needs.get-latest-releases.result == 'success' &&
       needs.build.result == 'success'
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@v5
 

@@ -108,7 +108,7 @@ class StreamingErrorTests(ServerTestBase):
             )
         return False
 
-    def _ensure_test_model_loaded(self, attempts=3):
+    def _ensure_test_model_loaded(self, attempts: int = 3) -> None:
         """Load ENDPOINT_TEST_MODEL with bounded retry for transient setup failures.
 
         These tests are about streaming response termination, not /load reliability.

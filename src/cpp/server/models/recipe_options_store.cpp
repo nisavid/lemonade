@@ -23,19 +23,25 @@ RecipeOptionsStore::RecipeOptionsStore(std::string file_path)
 void RecipeOptionsStore::migrate(
     const std::function<bool(const std::string& bare_name)>& known_builtin) {
     int moved = 0;
+    bool changed = false;
     json normalized = json::object();
     for (auto it = options_.begin(); it != options_.end(); ++it) {
         const std::string& key = it.key();
         if (parse_canonical_id(key)) {
             normalized[key] = it.value();
         } else if (known_builtin(key)) {
-            normalized[canonical_id(ModelSource::Builtin, key)] = it.value();
-            ++moved;
+            changed = true;
+            const std::string canonical = canonical_id(ModelSource::Builtin, key);
+            // Options saved under the canonical key are newer than the legacy ones.
+            if (!options_.contains(canonical)) {
+                normalized[canonical] = it.value();
+                ++moved;
+            }
         } else {
             normalized[key] = it.value();
         }
     }
-    if (moved == 0) return;
+    if (!changed) return;
 
     options_ = std::move(normalized);
     try {

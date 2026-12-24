@@ -230,6 +230,26 @@ static void test_key_migration() {
     fs::remove_all(seeded.root);
 }
 
+// Both spellings of one model can be on disk when an older server and a newer one
+// shared the folder. The entry under the canonical id is the newer one, so it wins.
+static void test_key_migration_keeps_the_canonical_entry() {
+    const std::string name = first_builtin_with_recipe("llamacpp");
+    const json seeded_options = {{name, {{"ctx_size", 2048}}},
+                                 {"builtin." + name, {{"ctx_size", 4096}}}};
+    Fixture seeded = create_fixture(seeded_options.dump());
+    use_fixture_dirs(seeded);
+
+    ModelManager manager;
+    check("the canonical entry's value survives",
+          manager.options(name)["saved"].value("ctx_size", 0) == 4096);
+    const json on_disk = read_json(seeded.options_file);
+    check("the bare key is dropped from disk",
+          !on_disk.contains(name) && on_disk.contains("builtin." + name) &&
+              on_disk["builtin." + name].value("ctx_size", 0) == 4096);
+
+    fs::remove_all(seeded.root);
+}
+
 static void test_corrupt_file_is_not_fatal() {
     Fixture seeded = create_fixture(R"([1, 2, 3])");
     use_fixture_dirs(seeded);
@@ -266,6 +286,7 @@ int main() {
     }
 
     test_key_migration();
+    test_key_migration_keeps_the_canonical_entry();
     test_corrupt_file_is_not_fatal();
 
     fs::remove_all(fx.root);

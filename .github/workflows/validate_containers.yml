@@ -33,6 +33,7 @@ defaults:
 jobs:
   update:
     name: Update image pins
+    if: github.repository == 'lemonade-sdk/lemonade'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

@@ -4,9 +4,11 @@ Lemonade supports loading multiple models simultaneously, allowing you to keep f
 
 ## Configuration
 
-Configure via `lemonade config set max_loaded_models=N`. See [Server Configuration](./README.md).
+Configure the per-type slot limit via `lemonade config set max_loaded_models=N`. Configure the GPU memory budget via `lemonade config set max_gpu_memory_occupancy_gb=N`. See [Server Configuration](./README.md).
 
 **Default:** `1` (one model of each type). Use `-1` for unlimited.
+
+`max_gpu_memory_occupancy_gb` defaults to `-1`, which means Lemonade uses the detected total GPU capacity. At load time, Lemonade uses the smaller of the configured budget and the memory currently available to Lemonade: free GPU memory plus the GPU memory already occupied by loaded Lemonade models.
 
 ## Model Types
 
@@ -69,7 +71,8 @@ backend's hardware slot policy:
     - `flm` supports loading 1 ASR model, 1 LLM, and 1 embedding model on the NPU at the same time.
     - `ryzenai-llm` supports loading exactly 1 LLM, which uses the entire NPU.
     - `whispercpp` supports loading exactly 1 ASR model at a time, which uses the entire NPU.
-- **CPU/GPU:** No inherent limits beyond available RAM. Multiple models can coexist on CPU or GPU.
+- **GPU:** Lemonade predicts the requested model's GPU occupancy before starting the backend. If the projected occupancy exceeds the active GPU memory budget, loaded GPU models are evicted from largest to smallest until the requested model fits.
+- **CPU:** No inherent limit beyond available RAM.
 
 ## Eviction Policy
 
@@ -77,6 +80,11 @@ When a model slot is full:
 1. The least recently used model of that type is evicted
 2. The new model is loaded
 3. If loading fails (except file-not-found errors), all models are evicted and the load is retried
+
+When a GPU memory budget would be exceeded:
+1. Lemonade dry-runs the eviction plan before unloading anything
+2. Loaded GPU models are selected from largest to smallest predicted or measured occupancy
+3. If the requested model cannot fit even after evicting all eligible models, the load fails and existing models remain loaded
 
 Models currently processing inference requests cannot be evicted until they finish.
 
@@ -138,6 +146,7 @@ To prevent frequently used models from being auto-evicted by the LRU policy, you
   ```
   Or via a POST request to [`/internal/pin`](../../api/internal.md#post-internalpin).
 - **Pre-emptive Warnings:** The CLI checks `/api/v1/health` before loading a new model. If all slots for that model type are occupied by pinned models, the CLI will output a pre-emptive warning alerting you that loading will fail.
+- **Model Updates:** When a pull, sync, or automatic update changes a loaded model's files, Lemonade unloads it. A pinned model is then reloaded on the new files under the normal admission rules. If admission refuses the reload, a saved pin (`pinned_models`) is kept and `GET /api/v1/pins` reports the reason as `load_error`; a runtime pin from `--pinned` or `/internal/pin` ends with the unloaded model.
 - **Capacity Failures:** If every model in the target `(residency class, model type)` pool is pinned and another model needs that pool, the load request fails with a `409 Conflict` HTTP status containing a `slots_pinned_error` code. You must unpin or unload a model from that pool to free its slot.
 
 ## Parallel Requests

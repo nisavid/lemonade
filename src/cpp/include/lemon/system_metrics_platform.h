@@ -9,6 +9,8 @@
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <vector>
 
 namespace lemon {
 
@@ -92,6 +94,16 @@ private:
 
 inline constexpr double BYTES_PER_GIB = 1024.0 * 1024.0 * 1024.0;
 
+struct LinuxGpuMemoryUsageSample {
+    bool is_discrete_gpu = false;
+    std::optional<uint64_t> vram_used_bytes;
+    std::optional<uint64_t> gtt_used_bytes;
+};
+
+double aggregate_linux_gpu_memory_usage_gb(
+    const std::vector<LinuxGpuMemoryUsageSample>& samples,
+    bool enable_discrete_gpu_gtt);
+
 // Platform-specific system metrics collection
 class SystemMetricsPlatform {
 public:
@@ -123,6 +135,11 @@ public:
         result.gpu_percent = get_gpu_usage();
         result.vram_used_gb = get_vram_usage_gb();
         return result;
+    }
+
+    virtual double get_vram_usage_gb(bool enable_discrete_gpu_gtt) {
+        (void)enable_discrete_gpu_gtt;
+        return get_vram_usage_gb();
     }
 
     // NPU utilization percentage (0-100), -1 if not available or unsupported

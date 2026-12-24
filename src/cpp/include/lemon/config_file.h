@@ -1,7 +1,9 @@
 #pragma once
 
+#include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <vector>
 #include <nlohmann/json.hpp>
 
 namespace lemon {
@@ -95,7 +97,7 @@ static inline bool config_migrate_allowed_origins_env(json& config, const char* 
 
 // ============================================================================
 
-/// Manages reading and writing config.json in the lemonade config dir.
+/// Manages reading, writing, and migrating config.json in the lemonade config dir.
 class ConfigFile {
 public:
     /// The canonical default config: resources/defaults.json (global keys) with
@@ -108,6 +110,15 @@ public:
     /// directory above the lemond binary's bin/ (and LEMONADE_DEFAULTS_PATH),
     /// is merged on top when present.
     static json get_defaults();
+
+    struct DefaultsLayer {
+        std::string source;
+        json value;
+    };
+
+    /// The layers get_defaults() merges, lowest precedence first, each before
+    /// merging: base_defaults(), then each override file that is present.
+    static std::vector<DefaultsLayer> get_defaults_layers();
 
     /// Load raw config.json from config_dir without merging defaults.
     /// Returns an empty JSON object if the file does not exist or is empty.
@@ -122,8 +133,19 @@ public:
     /// Thread-safe.
     static void save(const std::string& config_dir, const json& config);
 
+    /// Merge sparse overrides into <config_dir>/config.json, drop every key
+    /// that matches get_defaults() except llamacpp.model_executables, and save.
+    /// Concurrent callers are serialized
+    /// so read-modify-write updates of different keys are not lost.
+    static void save_overrides(const std::string& config_dir, const json& overrides);
+
 private:
+    /// When config.json doesn't exist yet, read legacy LEMONADE_* environment
+    /// variables, typed against `defaults`. Returns only the sparse overrides.
+    static json migrate_from_env(const json& defaults);
+
     static std::shared_mutex file_mutex_;
+    static std::mutex overrides_mutex_;
 };
 
 } // namespace lemon

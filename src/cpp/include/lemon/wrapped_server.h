@@ -7,10 +7,10 @@
 #include <functional>
 #include <chrono>
 #include <mutex>
-#include <condition_variable>
-#include <thread>
 #include <atomic>
+#include <condition_variable>
 #include <stdexcept>
+#include <thread>
 #include <nlohmann/json.hpp>
 #include <httplib.h>
 #include "utils/process_manager.h"
@@ -107,10 +107,12 @@ public:
 
     // Multi-model support: Track last access time (for LRU eviction)
     void update_access_time() {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         last_access_time_ = std::chrono::steady_clock::now();
     }
 
     std::chrono::steady_clock::time_point get_last_access_time() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         return last_access_time_;
     }
 
@@ -127,15 +129,20 @@ public:
     }
 
     void set_load_duration_ms(long ms) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         load_duration_ms_ = ms;
     }
 
     long get_load_duration_ms() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
         return load_duration_ms_;
     }
 
     // Pinned status for eviction prevention
-    bool is_pinned() const { return pinned_; }
+    bool is_pinned() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return pinned_;
+    }
     void set_pinned(bool pinned) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         pinned_ = pinned;
@@ -388,16 +395,34 @@ public:
         recipe_options_ = recipe_options;
     }
 
-    std::string get_model_name() const { return model_name_; }
-    std::string get_checkpoint() const { return checkpoint_; }
+    std::string get_model_name() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return model_name_;
+    }
+    std::string get_checkpoint() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return checkpoint_;
+    }
     std::vector<std::string> get_reasoning_effort_levels() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         return reasoning_effort_levels_;
     }
-    ModelType get_model_type() const { return model_type_; }
-    ResidencyClass get_residency_class() const { return residency_class_; }
-    void set_residency_class(ResidencyClass residency_class) { residency_class_ = residency_class; }
-    DeviceType get_device_type() const { return device_type_; }
+    ModelType get_model_type() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return model_type_;
+    }
+    ResidencyClass get_residency_class() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return residency_class_;
+    }
+    void set_residency_class(ResidencyClass residency_class) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        residency_class_ = residency_class;
+    }
+    DeviceType get_device_type() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return device_type_;
+    }
     RecipeOptions get_recipe_options() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         return recipe_options_;
@@ -426,6 +451,8 @@ public:
         return active_backend_;
     }
     int get_process_id() const;
+    double get_gpu_memory_occupancy_gb() const { return gpu_memory_occupancy_gb_.load(); }
+    void set_gpu_memory_occupancy_gb(double value) { gpu_memory_occupancy_gb_.store(value); }
     std::vector<std::string> get_launch_command() const;
     int get_backend_port() const;
 
@@ -549,6 +576,8 @@ public:
     std::string get_address() const {
         return get_base_url() + "/v1";
     }
+
+    friend class Router;
 
     Telemetry get_telemetry() const { return telemetry_; }
 
@@ -689,6 +718,7 @@ protected:
     std::chrono::steady_clock::time_point last_access_time_;
     RecipeOptions recipe_options_;
     std::vector<std::string> reasoning_effort_levels_;
+    std::atomic<double> gpu_memory_occupancy_gb_{0.0};
     bool ctx_size_auto_ = false;
     std::string active_backend_;
     std::int64_t chat_context_capacity_ = 0;

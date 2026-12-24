@@ -1,42 +1,39 @@
 #include "lemon/backends/llamacpp/llamacpp_server.h"
+#include "lemon/auto_tune.h"
+#include "lemon/backend_manager.h"
+#include "lemon/backends/backend_ops.h"
+#include "lemon/backends/backend_registry.h"
+#include "lemon/backends/backend_utils.h"
 #include "lemon/backends/llamacpp/llamacpp.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/backends/llamacpp/llamacpp_gguf.h"
 #include "lemon/backends/llamacpp/llamacpp_request.h"
-#include "lemon/chat_context.h"
-#include "lemon/parallel_requests.h"
-#include "lemon/reasoning_efforts.h"
 #include "lemon/backends/llamacpp/llamacpp_rulehead.h"
 #include "lemon/backends/llamacpp/llamacpp_systemone.h"
-#include "llamacpp_system_utils.h"
-#include "lemon/backends/backend_registry.h"
-#include "lemon/backends/backend_ops.h"
-#include "lemon/backends/backend_utils.h"
+#include "lemon/backends/llamacpp_reranking_adapter.h"
 #include "lemon/backends/systemone_classify.h"
+#include "lemon/chat_context.h"
 #include "lemon/classification_labels.h"
+#include "lemon/cuda_device_selection.h"
+#include "lemon/error_types.h"
 #include "lemon/gguf_capabilities.h"
 #include "lemon/gguf_reader.h"
 #include "lemon/gguf_shard_utils.h"
 #include "lemon/model_manager.h"
 #include "lemon/models/model_errors.h"
 #include "lemon/models/registry_types.h"
-#include <algorithm>
-#include <cctype>
-#include <filesystem>
-#include <regex>
-#include <system_error>
-#include <utility>
-#include "lemon/auto_tune.h"
-#include "lemon/backend_manager.h"
-#include "lemon/cuda_device_selection.h"
+#include "lemon/parallel_requests.h"
+#include "lemon/reasoning_efforts.h"
 #include "lemon/runtime_config.h"
+#include "lemon/system_info.h"
 #include "lemon/utils/custom_args.h"
-#include "lemon/utils/recipe_arg_resolver.h"
-#include "lemon/utils/process_manager.h"
 #include "lemon/utils/json_utils.h"
 #include "lemon/utils/path_utils.h"
-#include "lemon/error_types.h"
-#include "lemon/system_info.h"
+#include "lemon/utils/process_manager.h"
+#include "lemon/utils/recipe_arg_resolver.h"
+#include "llamacpp_system_utils.h"
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -45,8 +42,12 @@
 #include <iterator>
 #include <lemon/utils/aixlog.hpp>
 #include <mutex>
+#include <optional>
+#include <regex>
 #include <set>
+#include <system_error>
 #include <tuple>
+#include <utility>
 #ifdef __APPLE__
 #include <pwd.h>
 #include <unistd.h>
@@ -294,12 +295,17 @@ LlamaCppServer::LlamaCppServer(const std::string& log_level, ModelManager* model
     : WrappedServer("llama-server", log_level, model_manager, backend_manager) {
 }
 
+DeviceType LlamaCppServer::effective_device(const RecipeOptions& options) const {
+    return llamacpp::device_for_backend(options.get_option("llamacpp_backend"));
+}
+
 void LlamaCppServer::load(const std::string& model_name,
                          const ModelInfo& model_info,
                          const RecipeOptions& options,
                          bool do_not_upgrade) {
     chat_context_capacity_ = 0;
     LOG(INFO, "LlamaCpp") << "Loading model: " << model_name << std::endl;
+    uses_zeroentropy_reranking_adapter_ = false;
 
     LOG(DEBUG, "LlamaCpp") << "Per-model settings: " << options.to_log_string() << std::endl;
 
@@ -313,17 +319,33 @@ void LlamaCppServer::load(const std::string& model_name,
         llamacpp_device.clear();
     }
     std::string llamacpp_backend_option = options.get_option("llamacpp_backend");
-    std::string llamacpp_backend = resolve_llamacpp_backend(llamacpp_backend_option);
     std::string llamacpp_args = options.get_option("llamacpp_args");
 
-    RuntimeConfig::validate_backend_choice("llamacpp", llamacpp_backend_option);
-
-    LOG(INFO, "LlamaCpp") << "Using LlamaCpp Backend: " << llamacpp_backend << std::endl;
-
-    bool use_gpu = (llamacpp_backend != "cpu");
+    const std::optional<llamacpp::ExecutableBinding> binding =
+        llamacpp::executable_bindings()->bound(model_name);
+    std::string llamacpp_backend;
+    if (binding) {
+        llamacpp_backend = binding->backend;
+        if (!llamacpp::bindable_backend_on_current_os(llamacpp_backend)) {
+            throw llamacpp::ExecutableBindingError(
+                "The llama.cpp backend '" + llamacpp_backend + "' bound to " +
+                model_name + " is not supported on this OS");
+        }
+        LOG(INFO, "LlamaCpp") << "Using bound executable " << binding->executable
+                              << " (backend " << llamacpp_backend << ", from "
+                              << binding->source << ")" << std::endl;
+    } else {
+        llamacpp_backend = resolve_llamacpp_backend(llamacpp_backend_option);
+        RuntimeConfig::validate_backend_choice("llamacpp", llamacpp_backend_option);
+        LOG(INFO, "LlamaCpp") << "Using LlamaCpp Backend: " << llamacpp_backend << std::endl;
+    }
+    // The runtime environment below is prepared only for Lemonade-managed
+    // installs; a bound executable brings its own.
+    const std::string managed_backend = binding ? std::string() : llamacpp_backend;
 
     // Update device type based on the actual backend selected.
-    device_type_ = use_gpu ? DEVICE_GPU : DEVICE_CPU;
+    device_type_ = llamacpp::device_for_backend(llamacpp_backend);
+    bool use_gpu = (device_type_ & DEVICE_GPU) != 0;
 
     const ContainerPolicy* container = llamacpp::descriptor.container_for(llamacpp_backend);
     if (container && model_info.extra<bool>("hf_load", false)) {
@@ -334,12 +356,16 @@ void LlamaCppServer::load(const std::string& model_name,
     }
 
     // Install llama-server if needed (use per-model backend)
-    backend_manager_->install_backend(llamacpp::spec()->recipe, llamacpp_backend);
+    if (!binding) {
+        backend_manager_->install_backend(llamacpp::spec()->recipe, llamacpp_backend);
+    }
 
     // The Router sized an auto context before this install. The split depends on
     // the installed build (for CUDA, its SM set) and on current free memory, so
     // resolve it again from a fresh baseline whenever a split is known.
-    if (llamacpp_gpu_api(llamacpp_backend) != LlamacppGpuApi::None && ctx_size_is_auto()) {
+    // A bound executable has no managed build to split for, so it keeps the
+    // size the Router chose from one pool.
+    if (!binding && llamacpp_gpu_api(llamacpp_backend) != LlamacppGpuApi::None && ctx_size_is_auto()) {
         RecipeOptions auto_options = options;
         auto_options.set_option("ctx_size", -1);
         const auto fresh = resolve_auto_ctx_size_detailed(auto_options, model_info);
@@ -376,13 +402,19 @@ void LlamaCppServer::load(const std::string& model_name,
     std::string draft_path = model_info.resolved_path("draft");
     std::string lora_path = model_info.resolved_path("lora");
 
-    port_ = choose_port();
+    const int backend_port = choose_port();
 
-    std::string executable =
-        container ? "" : BackendUtils::get_backend_binary_path(*llamacpp::spec(), llamacpp_backend);
+    std::string executable;
+    if (binding) {
+        executable = binding->executable;
+    } else if (!container) {
+        executable = BackendUtils::get_backend_binary_path(*llamacpp::spec(), llamacpp_backend);
+    }
 
     bool supports_embeddings = (model_info.type == ModelType::EMBEDDING);
     bool supports_reranking = (model_info.type == ModelType::RERANKING);
+    bool uses_reranking_adapter = supports_reranking && is_zeroentropy_logit_score_adapter(options);
+    bool use_native_reranking = should_launch_native_llamacpp_reranking(model_info.type, options);
     decision_model_ = has_label(model_info.labels, "systemone");
     decision_type_ = model_info.gguf.decision_type;
     decision_max_head_tokens_ = model_info.gguf.decision_max_head_tokens;
@@ -496,7 +528,10 @@ void LlamaCppServer::load(const std::string& model_name,
 
         // A failed/offline upgrade can leave an older single-SM archive installed.
         // Never start that binary on an explicitly selected incompatible GPU.
-        const auto installed_arch = BackendUtils::get_installed_llamacpp_cuda_asset_arch();
+        // A bound executable is not that archive.
+        const auto installed_arch = binding
+            ? std::string()
+            : BackendUtils::get_installed_llamacpp_cuda_asset_arch();
         if (!installed_arch.empty()) {
             const auto compatible = SystemInfo::get_cuda_device_indices_for_arch(installed_arch);
             for (const auto pos : cuda_uuid_selection->positions) {
@@ -515,7 +550,7 @@ void LlamaCppServer::load(const std::string& model_name,
     }
     push_reserved(reserved_flags, "--device", std::vector<std::string>{"-dev"});
 
-    push_arg(args, reserved_flags, "--port", std::to_string(port_));
+    push_arg(args, reserved_flags, "--port", std::to_string(backend_port));
     if (container) {
         push_arg(args, reserved_flags, "--host", "0.0.0.0");
     }
@@ -583,9 +618,11 @@ void LlamaCppServer::load(const std::string& model_name,
     }
 
     // Add reranking support if the model supports it
-    if (supports_reranking) {
+    if (use_native_reranking) {
         LOG(INFO, "LlamaCpp") << "Model supports reranking, adding --reranking flag" << std::endl;
         push_arg(args, reserved_flags, "--reranking");
+    } else if (uses_reranking_adapter) {
+        LOG(INFO, "LlamaCpp") << "Model uses ZeroEntropy logit-score reranking adapter; starting llama-server as completion backend" << std::endl;
     }
     push_reserved(reserved_flags, "--reranking", std::vector<std::string>{"--rerank"});
 
@@ -660,6 +697,7 @@ void LlamaCppServer::load(const std::string& model_name,
         if (model_info.type == ModelType::LLM) {
             set_reasoning_effort_levels(reasoning::from_llamacpp_props(read_reasoning_metadata("/props")));
         }
+        uses_zeroentropy_reranking_adapter_ = uses_reranking_adapter;
         LOG(DEBUG, "LlamaCpp") << "Model loaded on port " << get_backend_port() << std::endl;
         return;
     }
@@ -673,7 +711,7 @@ void LlamaCppServer::load(const std::string& model_name,
             << " --device " << cuda_uuid_selection->llama_devices << std::endl;
     }
 #ifndef _WIN32
-    if (is_llamacpp_rocm_backend(llamacpp_backend)) {
+    if (is_llamacpp_rocm_backend(managed_backend)) {
         // Get the directory containing the executable (where ROCm .so files are)
         fs::path exe_dir = fs::path(executable).parent_path();
         std::string lib_path = exe_dir.string();
@@ -697,7 +735,7 @@ void LlamaCppServer::load(const std::string& model_name,
 
         env_vars.push_back({"LD_LIBRARY_PATH", lib_path});
         LOG(DEBUG, "LlamaCpp") << "Setting LD_LIBRARY_PATH=" << lib_path << std::endl;
-    } else if (is_llamacpp_cuda_backend(llamacpp_backend)) {
+    } else if (is_llamacpp_cuda_backend(managed_backend)) {
         // The llama.cpp-builds Linux tarballs ship the bundled CUDA runtime
         // (libcudart.so, libcublas.so, etc.) alongside llama-server, so add the
         // executable's directory to LD_LIBRARY_PATH like we do for ROCm.
@@ -715,7 +753,7 @@ void LlamaCppServer::load(const std::string& model_name,
 #else
     // For ROCm on Windows with gfx1151, set OCL_SET_SVMSIZE
     // This is a patch to enable loading larger models
-    if (is_llamacpp_rocm_backend(llamacpp_backend)) {
+    if (is_llamacpp_rocm_backend(managed_backend)) {
         std::string new_path;
 
         if (llamacpp_backend == "rocm-stable") {
@@ -728,6 +766,9 @@ void LlamaCppServer::load(const std::string& model_name,
                 if (!therock_dirs.empty()) {
                     new_path = therock_dirs;
                 }
+                BackendUtils::stage_therock_hip_runtime(
+                    rocm_arch,
+                    fs::absolute(fs::path(executable)).parent_path());
             }
         }
 
@@ -739,23 +780,12 @@ void LlamaCppServer::load(const std::string& model_name,
             env_vars.push_back({"PATH", new_path});
         }
 
-        // Windows DLL search order checks System32 BEFORE PATH, so a stale
-        // System32 amdhip64_7.dll shadows the TheRock runtime on PATH. Copying
-        // to the exe directory overrides both.
-        if (llamacpp_backend == "rocm-stable") {
-            std::string rocm_arch = SystemInfo::get_rocm_arch();
-            if (!rocm_arch.empty()) {
-                BackendUtils::stage_therock_hip_runtime(
-                    rocm_arch, fs::path(executable).parent_path());
-            }
-        }
-
         std::string arch = lemon::SystemInfo::get_rocm_arch();
         if ((arch == "gfx1151") || (arch == "gfx1152")){
             env_vars.push_back({"OCL_SET_SVM_SIZE", "262144"});
             LOG(DEBUG, "LlamaCpp") << "Setting OCL_SET_SVM_SIZE=262144 for gfx1151/gfx1152 (enables loading larger models)" << std::endl;
         }
-    } else if (is_llamacpp_cuda_backend(llamacpp_backend)) {
+    } else if (is_llamacpp_cuda_backend(managed_backend)) {
         // CUDA Windows builds bundle cudart64_*.dll, cublas64_*.dll, etc. next to
         // llama-server.exe. Prepend the executable directory to PATH so the loader
         // resolves them before any system-wide CUDA install.
@@ -771,7 +801,7 @@ void LlamaCppServer::load(const std::string& model_name,
     }
 #endif
 
-    if (is_llamacpp_cuda_backend(llamacpp_backend)) {
+    if (is_llamacpp_cuda_backend(managed_backend)) {
         std::string existing_llama_device = utils::get_environment_variable_utf8("LLAMA_ARG_DEVICE");
         const bool has_llama_device_override = !existing_llama_device.empty();
 
@@ -854,6 +884,8 @@ void LlamaCppServer::load(const std::string& model_name,
     if (model_info.type == ModelType::LLM) {
         set_reasoning_effort_levels(reasoning::from_llamacpp_props(read_reasoning_metadata("/props")));
     }
+
+    uses_zeroentropy_reranking_adapter_ = uses_reranking_adapter;
 }
 
 void LlamaCppServer::report_parallel_requests(int requests, int ctx_size) {
@@ -905,6 +937,18 @@ json LlamaCppServer::embeddings(const json& request) {
 }
 
 json LlamaCppServer::reranking(const json& request) {
+    if (uses_zeroentropy_reranking_adapter_) {
+        const RecipeOptions options = get_recipe_options();
+        int true_token_id = options.get_option("llamacpp_reranking_true_token_id").get<int>();
+        double logit_scale = options.get_option("llamacpp_reranking_logit_scale").get<double>();
+        return rerank_with_zeroentropy_logit_score_adapter(
+            request,
+            true_token_id,
+            logit_scale,
+            [this](const json& completion_request) {
+                return forward_request("/completion", completion_request);
+            });
+    }
     return forward_request("/v1/rerank", request);
 }
 

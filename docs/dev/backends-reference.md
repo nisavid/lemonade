@@ -145,6 +145,9 @@ Each backend has a tier and a format; see [Backend Tiers and Formats](../api/lem
 | `llamacpp_device` | `--llamacpp-device` | DEVICES | "" | Comma-separated list of accelerator devices to use (e.g. Vulkan0) |
 | `llamacpp_args` | `--llamacpp-args` | ARGS | "" | Custom arguments to pass to llama-server |
 | `parallel_requests` | `--parallel-requests` | SIZE | 0 | Chat requests that run at the same time in total, each with the full context size (1-8; 0 = backend default, usually one); reload required |
+| `llamacpp_reranking_adapter` | — | ARGS | "" | Reranking response adapter |
+| `llamacpp_reranking_true_token_id` | — | SIZE | -1 | Token ID representing a relevant document |
+| `llamacpp_reranking_logit_scale` | — | SIZE | 5.0 | Logit scale for reranking relevance scores |
 
 #### `llamacpp-hrx` — HRX GPU
 

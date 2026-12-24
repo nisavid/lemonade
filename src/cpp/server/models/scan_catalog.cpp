@@ -3,10 +3,12 @@
 #include "lemon/backends/backend_descriptor_registry.h"
 #include "lemon/backends/hf_cache_util.h"
 #include "lemon/backends/loom/loom_bundle.h"
+#include "lemon/canonical_id.h"
 #include "lemon/gguf_reader.h"
 #include "lemon/gguf_shard_utils.h"
 #include "lemon/hf_variants.h"
 #include "lemon/models/model_index.h"
+#include "lemon/models/zerank_defaults.h"
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/path_utils.h"
 #include "lemon/utils/safe_fs.h"
@@ -149,6 +151,16 @@ const std::set<std::string>& reserved_extra_model_ids() {
     return ids;
 }
 
+// Empty when `bare_name` reads as a canonical ID, which no scanned model may claim.
+std::string make_extra_model_name(const std::string& bare_name) {
+    if (parse_canonical_id(bare_name)) {
+        LOG(WARNING, "ModelManager")
+            << "Skipping extra model with reserved canonical prefix: " << bare_name << std::endl;
+        return "";
+    }
+    return std::string(extra_model_prefix) + bare_name;
+}
+
 bool is_draft_gguf_filename(std::string filename) {
     std::transform(filename.begin(), filename.end(), filename.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -184,22 +196,24 @@ std::map<std::string, ModelInfo> ScanCatalog::enumerate(
     if (!search_path.has_filename()) {
         search_path = search_path.parent_path();
     }
-    std::error_code status_ec;
-    const fs::file_status status = fs::status(search_path, status_ec);
-    if (status_ec) {
-        if (status_ec == std::errc::no_such_file_or_directory) {
+    if (!safe_is_directory(search_path)) {
+        std::error_code status_ec;
+        const fs::file_status status = fs::status(search_path, status_ec);
+        if (status_ec) {
+            if (status_ec == std::errc::no_such_file_or_directory) {
+                return discovered;
+            }
+            LOG(ERROR, "ModelManager") << "Cannot inspect extra models directory "
+                                       << extra_models_dir_ << ": "
+                                       << status_ec.message() << std::endl;
             return discovered;
         }
-        LOG(ERROR, "ModelManager") << "Cannot inspect extra models directory "
-                                   << extra_models_dir_ << ": "
-                                   << status_ec.message() << std::endl;
-        return discovered;
-    }
-    if (!fs::is_directory(status)) {
-        // A missing path is allowed because the directory watcher may observe it
-        // later. A non-directory cannot contribute models, but must not affect
-        // the registered model cache either.
-        return discovered;
+        if (!fs::is_directory(status)) {
+            // A missing path is allowed because the directory watcher may observe it
+            // later. A non-directory cannot contribute models, but must not affect
+            // the registered model cache either.
+            return discovered;
+        }
     }
 
     LOG(INFO, "ModelManager") << "Scanning for GGUF models in: " << extra_models_dir_ << std::endl;
@@ -290,13 +304,15 @@ std::map<std::string, ModelInfo> ScanCatalog::enumerate(
         const bool sharded = model_files.size() > 1 &&
             is_gguf_shard_filename(filename, &shard_base);
         const std::string base_name = sharded ? shard_base : gguf_path.stem().string();
-        std::string model_name = std::string(extra_model_prefix) + base_name;
+        const std::string model_name = make_extra_model_name(base_name);
+        if (model_name.empty()) return;
         ModelInfo info = init_info(model_name);
         info.checkpoints["main"] = gguf_path.string();
         info.resolved_paths["main"] = gguf_path.string();
         if (!deployment_label.empty()) {
             add_label_once(info.labels, deployment_label);
         }
+        normalize_zerank_2_labels(info);
         lemon::backends::ensure_deployment_label(info.labels, extra_model_recipe);
         info.type = get_model_type_from_labels(info.labels);
 
@@ -414,6 +430,7 @@ void ScanCatalog::scan_directory(
         dir_name = cache.name;
         qualifier = folder_qualifier = cache.qualifier;
     }
+    if (make_extra_model_name(dir_name).empty()) return;
     const std::string deployment_label = extra_model_deployment_label(dir_path, search_path);
     fs::path main_model_path; // File the old folder-based discovery would have selected.
     std::vector<fs::path> mmproj_files;
@@ -483,7 +500,8 @@ void ScanCatalog::scan_directory(
             const fs::path& path = it->second;
             const std::string variant_name =
                 cache.variant_prefix + visible_extra_variant_name(v);
-            std::string variant_id = std::string(extra_model_prefix) + variant_name;
+            const std::string variant_id = make_extra_model_name(variant_name);
+            if (variant_id.empty()) continue;
 
             ModelInfo info = init_info(variant_id);
             info.checkpoints["main"] = path.string();
@@ -499,6 +517,7 @@ void ScanCatalog::scan_directory(
                 info.resolved_paths["mmproj"] = mmproj_file.string();
                 info.labels.push_back("vision");
             }
+            normalize_zerank_2_labels(info);
             lemon::backends::ensure_deployment_label(info.labels, extra_model_recipe);
             info.type = get_model_type_from_labels(info.labels);
 
@@ -531,6 +550,7 @@ void ScanCatalog::scan_directory(
             info.resolved_paths["mmproj"] = mmproj_file.string();
             info.labels.push_back("vision");
         }
+        normalize_zerank_2_labels(info);
         lemon::backends::ensure_deployment_label(info.labels, extra_model_recipe);
         info.type = get_model_type_from_labels(info.labels);
         add_extra_model(discovered, claimed_names, dir_name, folder_qualifier,

@@ -8,6 +8,7 @@
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/runtime_config.h"
+#include "lemon/server/residency_profiling_gate.h"
 #include "lemon/utils/network_utils.h"
 #include "lemon/websocket_server.h"
 
@@ -38,11 +39,13 @@ constexpr int kBeaconPort = 13305;
 
 } // namespace
 
-HttpListener::HttpListener(RuntimeConfig* config, Router* router, SetupFn setup,
+HttpListener::HttpListener(RuntimeConfig* config, Router* router,
+                           ResidencyProfilingGate* profiling_gate, SetupFn setup,
                            std::function<void()> stop_server, bool api_key_set,
                            bool admin_api_key_set)
     : config_(config),
       router_(router),
+      profiling_gate_(profiling_gate),
       setup_(std::move(setup)),
       stop_server_(std::move(stop_server)),
       api_key_set_(api_key_set),
@@ -348,6 +351,8 @@ void HttpListener::start() {
             break;
         }
 
+        profiling_gate_->open();
+
         start_beacon();
 
         // Wait for listener threads, but check periodically for shutdown or rebind signals.
@@ -379,6 +384,8 @@ void HttpListener::start() {
         if (!rebind_requested_) {
             break;
         }
+
+        profiling_gate_->close_and_drain();
 
         host = config_->host();
         ipv4 = resolve_host_to_ip(AF_INET, host);
@@ -449,6 +456,7 @@ void HttpListener::rebind() {
 
     if (rebind_http && running_) {
         rebind_requested_ = true;
+        profiling_gate_->close();
         udp_beacon_.stopBroadcasting();
         stop_servers();
     }

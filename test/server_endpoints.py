@@ -30,6 +30,8 @@ import time
 import unittest
 import shutil
 import tempfile
+import threading
+from urllib.parse import quote
 import uuid
 import requests
 from openai import NotFoundError
@@ -224,6 +226,19 @@ class EndpointTests(ServerTestBase):
         self.assertIsInstance(model_info["pid"], int)
         self.assertGreater(model_info["pid"], 0)
 
+    def _delete_registered_model(self, model_name):
+        """Delete a registered model and fail on unexpected cleanup results."""
+        response = requests.post(
+            f"{self.base_url}/delete",
+            json={"model_name": model_name},
+            timeout=TIMEOUT_DEFAULT,
+        )
+        self.assertIn(
+            response.status_code,
+            [200, 422],
+            f"Unexpected cleanup response for {model_name}: {response.status_code} {response.text}",
+        )
+
     def _assert_loaded_model_launch_command(self, model_info):
         """Assert /health exposes the command the wrapped backend was started with."""
         self.assertIsNotNone(model_info, "Model should appear in /health")
@@ -263,6 +278,7 @@ class EndpointTests(ServerTestBase):
             "completions",
             "embeddings",
             "models",
+            "pins",
             "models/check-updates",
             "responses",
             "pull",
@@ -1594,6 +1610,313 @@ class EndpointTests(ServerTestBase):
             f"{loaded_after['pid']}"
         )
 
+    def test_012d_pin_loaded_model_and_unpin_without_unloading(self):
+        """Pins apply to an already-loaded model and unpinning does not unload it."""
+        requests.post(
+            f"{self.base_url}/unload",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_DEFAULT,
+        )
+        response = requests.post(
+            f"{self.base_url}/load",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_MODEL_OPERATION,
+        )
+        self.assertEqual(response.status_code, 200)
+
+        try:
+            response = requests.post(
+                f"{self.base_url}/pins",
+                json={"model_name": ENDPOINT_TEST_MODEL},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(response.status_code, 200)
+
+            pins = requests.get(f"{self.base_url}/pins", timeout=TIMEOUT_DEFAULT).json()
+            pin_entry = next(
+                item
+                for item in pins["data"]
+                if item["model_name"] == ENDPOINT_TEST_MODEL
+            )
+            self.assertTrue(pin_entry["loaded"])
+            self.assertIsNone(pin_entry["load_error"])
+
+            loaded = self._get_loaded_model_info(ENDPOINT_TEST_MODEL)
+            self.assertTrue(loaded["pinned"])
+
+            response = requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(response.status_code, 200)
+
+            pins = requests.get(f"{self.base_url}/pins", timeout=TIMEOUT_DEFAULT).json()
+            self.assertNotIn(
+                ENDPOINT_TEST_MODEL,
+                {item["model_name"] for item in pins["data"]},
+            )
+
+            loaded = self._get_loaded_model_info(ENDPOINT_TEST_MODEL)
+            self.assertIsNotNone(loaded)
+            self.assertFalse(loaded["pinned"])
+        finally:
+            requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+
+    def test_012e_pin_model_while_loading(self):
+        """POST /pins accepts a model while its /load request is still running."""
+        requests.post(
+            f"{self.base_url}/unload",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_DEFAULT,
+        )
+
+        load_result = {}
+
+        def load_model():
+            load_result["response"] = requests.post(
+                f"{self.base_url}/load",
+                json={"model_name": ENDPOINT_TEST_MODEL, "ctx_size": 3072},
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+
+        load_thread = threading.Thread(target=load_model)
+        load_thread.start()
+
+        try:
+            pin_response = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                pin_response = requests.post(
+                    f"{self.base_url}/pins",
+                    json={"model_name": ENDPOINT_TEST_MODEL},
+                    timeout=TIMEOUT_DEFAULT,
+                )
+                if pin_response.status_code == 200:
+                    break
+                if not load_thread.is_alive():
+                    break
+                time.sleep(0.05)
+
+            load_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+            self.assertFalse(load_thread.is_alive(), "/load request did not finish")
+            self.assertEqual(load_result["response"].status_code, 200)
+            if pin_response is not None and pin_response.status_code != 200:
+                pin_response = requests.post(
+                    f"{self.base_url}/pins",
+                    json={"model_name": ENDPOINT_TEST_MODEL},
+                    timeout=TIMEOUT_DEFAULT,
+                )
+            self.assertIsNotNone(pin_response)
+            self.assertEqual(pin_response.status_code, 200)
+
+            loaded = self._get_loaded_model_info(ENDPOINT_TEST_MODEL)
+            self.assertTrue(loaded["pinned"])
+        finally:
+            requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            if load_thread.is_alive():
+                load_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+
+    def test_012e_1_concurrent_pin_overrides_explicit_unpinned_load(self):
+        """The latest pin request wins while an explicit unpinned load is active."""
+        requests.post(
+            f"{self.base_url}/unload",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_DEFAULT,
+        )
+        requests.delete(
+            f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+            timeout=TIMEOUT_DEFAULT,
+        )
+
+        load_result = {}
+
+        def load_model():
+            load_result["response"] = requests.post(
+                f"{self.base_url}/load",
+                json={"model_name": ENDPOINT_TEST_MODEL, "pinned": False},
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+
+        load_thread = threading.Thread(target=load_model)
+        load_thread.start()
+
+        try:
+            pin_response = None
+            accepted_while_loading = False
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and load_thread.is_alive():
+                pin_response = requests.post(
+                    f"{self.base_url}/pins",
+                    json={"model_name": ENDPOINT_TEST_MODEL},
+                    timeout=TIMEOUT_DEFAULT,
+                )
+                if pin_response.status_code == 200:
+                    accepted_while_loading = load_thread.is_alive()
+                    break
+                time.sleep(0.05)
+
+            self.assertTrue(
+                accepted_while_loading,
+                "POST /pins was not accepted during the explicit load",
+            )
+            load_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+            self.assertFalse(load_thread.is_alive(), "/load request did not finish")
+            self.assertEqual(load_result["response"].status_code, 200)
+            self.assertTrue(self._get_loaded_model_info(ENDPOINT_TEST_MODEL)["pinned"])
+        finally:
+            requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            if load_thread.is_alive():
+                load_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+
+    def test_012e_2_concurrent_unpin_overrides_explicit_pinned_load(self):
+        """The latest unpin request wins while an explicit pinned load is active."""
+        requests.post(
+            f"{self.base_url}/unload",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_DEFAULT,
+        )
+        requests.delete(
+            f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+            timeout=TIMEOUT_DEFAULT,
+        )
+
+        load_result = {}
+
+        def load_model():
+            load_result["response"] = requests.post(
+                f"{self.base_url}/load",
+                json={"model_name": ENDPOINT_TEST_MODEL, "pinned": True},
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+
+        load_thread = threading.Thread(target=load_model)
+        load_thread.start()
+
+        try:
+            pin_response = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and load_thread.is_alive():
+                pin_response = requests.post(
+                    f"{self.base_url}/pins",
+                    json={"model_name": ENDPOINT_TEST_MODEL},
+                    timeout=TIMEOUT_DEFAULT,
+                )
+                if pin_response.status_code == 200:
+                    break
+                time.sleep(0.05)
+
+            self.assertIsNotNone(pin_response)
+            self.assertEqual(pin_response.status_code, 200)
+            self.assertTrue(load_thread.is_alive(), "load completed before unpin race")
+            unpin_response = requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(unpin_response.status_code, 200)
+
+            load_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+            self.assertFalse(load_thread.is_alive(), "/load request did not finish")
+            self.assertEqual(load_result["response"].status_code, 200)
+            self.assertFalse(self._get_loaded_model_info(ENDPOINT_TEST_MODEL)["pinned"])
+        finally:
+            requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            if load_thread.is_alive():
+                load_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+
+    def test_012e_3_pin_model_while_inference_auto_loads(self):
+        """Inference-triggered loads expose the same nonblocking pin handoff."""
+        requests.post(
+            f"{self.base_url}/unload",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_DEFAULT,
+        )
+        requests.delete(
+            f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+            timeout=TIMEOUT_DEFAULT,
+        )
+
+        inference_result = {}
+
+        def run_inference():
+            inference_result["response"] = requests.post(
+                f"{self.base_url}/chat/completions",
+                json={
+                    "model": ENDPOINT_TEST_MODEL,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 5,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+
+        inference_thread = threading.Thread(target=run_inference)
+        inference_thread.start()
+
+        try:
+            pin_response = None
+            accepted_while_loading = False
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and inference_thread.is_alive():
+                pin_response = requests.post(
+                    f"{self.base_url}/pins",
+                    json={"model_name": ENDPOINT_TEST_MODEL},
+                    timeout=TIMEOUT_DEFAULT,
+                )
+                if pin_response.status_code == 200:
+                    accepted_while_loading = inference_thread.is_alive()
+                    break
+                time.sleep(0.05)
+
+            self.assertTrue(
+                accepted_while_loading,
+                "POST /pins was not accepted during inference auto-load",
+            )
+            inference_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+            self.assertFalse(
+                inference_thread.is_alive(), "inference request did not finish"
+            )
+            self.assertEqual(inference_result["response"].status_code, 200)
+            self.assertTrue(self._get_loaded_model_info(ENDPOINT_TEST_MODEL)["pinned"])
+        finally:
+            requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            if inference_thread.is_alive():
+                inference_thread.join(timeout=TIMEOUT_MODEL_OPERATION)
+
+    def test_012f_pin_rejects_idle_unloaded_model(self):
+        """POST /pins rejects models that are neither loaded nor loading."""
+        requests.post(
+            f"{self.base_url}/unload",
+            json={"model_name": ENDPOINT_TEST_MODEL},
+            timeout=TIMEOUT_DEFAULT,
+        )
+
+        try:
+            response = requests.post(
+                f"{self.base_url}/pins",
+                json={"model_name": ENDPOINT_TEST_MODEL},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(response.status_code, 400)
+        finally:
+            requests.delete(
+                f"{self.base_url}/pins/{quote(ENDPOINT_TEST_MODEL, safe='')}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+
     def _options_url(self, model=ENDPOINT_TEST_MODEL):
         return f"{self.base_url}/models/{model}/options"
 
@@ -2167,18 +2490,10 @@ class EndpointTests(ServerTestBase):
 
         When the server auto-loads a model via an inference endpoint (e.g.
         /v1/chat/completions) it must only forward an explicit allowlist
-        of load-level fields (currently only ctx_size).  Request-scoped
-        fields like temperature, max_tokens, stream, messages, model, etc. must
-        remain invisible to RecipeOptions so they cannot affect subsequent requests.
-
-        Steps:
-          1. Unload the test model.
-          2. Call /v1/chat/completions with a large mix of request-scoped params
-             AND a custom ctx_size.
-          3. Auto-load should only apply ctx_size.
-          4. Verify recipe_options on the loaded model contains ctx_size but
-             none of the request-scoped or recipe-level fields sent alongside."""
-        # Ensure clean slate
+        of load-level fields (currently only ctx_size). Request-scoped fields
+        must remain invisible to RecipeOptions so they cannot affect subsequent
+        requests.
+        """
         requests.post(
             f"{self.base_url}/unload",
             json={"model_name": ENDPOINT_TEST_MODEL},
@@ -3689,23 +4004,54 @@ class EndpointTests(ServerTestBase):
                 f"[OK] Pull preserved merged image_defaults + recipe_options for {model_name}"
             )
         finally:
-            try:
-                requests.post(
-                    f"{self.base_url}/delete",
-                    json={"model_name": model_name},
-                    timeout=TIMEOUT_DEFAULT,
-                )
-            except Exception:
-                pass
+            self._delete_registered_model(model_name)
+
+    def test_021b_local_import_requires_user_namespace(self):
+        """Local imports reject names that cannot form a user-model cache key."""
+        for model_name in ["tiny", f"plain-import-{uuid.uuid4().hex[:8]}"]:
+            response = requests.post(
+                f"{self.base_url}/pull",
+                json={"model_name": model_name, "local_import": True},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(
+                response.status_code,
+                400,
+                f"Expected 400 for local import name {model_name!r}, got "
+                f"{response.status_code}: {response.text}",
+            )
+            self.assertIn("user.", response.json().get("error", ""))
+
+    def test_021b1_local_import_rejects_path_separators(self):
+        """Local imports reject names that can escape their cache directory."""
+        for name_field, model_name in [
+            ("model_name", "user.Escape/Model"),
+            ("model", r"user.Escape\Model"),
+        ]:
+            response = requests.post(
+                f"{self.base_url}/pull",
+                json={name_field: model_name, "local_import": True},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(
+                response.status_code,
+                400,
+                f"Expected 400 for local import name {model_name!r}, got "
+                f"{response.status_code}: {response.text}",
+            )
+            self.assertIn("path separator", response.json().get("error", ""))
 
     def test_021c_naming_spec_pull_rejects_reserved_prefixes(self):
-        """Naming spec: /pull rejects extra.* / builtin.* model names, including
-        as the bare-name part of a user.* alias (e.g. user.builtin.Foo)."""
+        """Naming spec: /pull rejects canonical source prefixes in registrations."""
         for reserved in [
+            "user.",
+            "extra.",
+            "builtin.",
             f"extra.Rejected-{uuid.uuid4().hex[:6]}",
             f"builtin.Rejected-{uuid.uuid4().hex[:6]}",
-            # user.<reserved>.<bare> must also be rejected — otherwise it would
-            # hijack the builtin.<bare> / extra.<bare> alias slot.
+            # user.<source>.<bare> must also be rejected, otherwise it can
+            # hijack a canonical alias slot.
+            f"user.user.Hijack-{uuid.uuid4().hex[:6]}",
             f"user.builtin.Hijack-{uuid.uuid4().hex[:6]}",
             f"user.extra.Hijack-{uuid.uuid4().hex[:6]}",
         ]:
@@ -3726,9 +4072,7 @@ class EndpointTests(ServerTestBase):
                 f"{response.status_code}: {response.text}",
             )
             self.assertIn("reserved", response.text.lower())
-        print(
-            "[OK] /pull rejects extra.*/builtin.* and user.extra.*/user.builtin.* names"
-        )
+        print("[OK] /pull rejects canonical source prefixes in registration names")
 
     def test_021d_naming_spec_builtin_canonical_alias(self):
         """Naming spec: builtin.<name> resolves to the same model as the bare name."""
@@ -3977,14 +4321,7 @@ class EndpointTests(ServerTestBase):
 
             print(f"[OK] user.{ENDPOINT_TEST_MODEL} shadows built-in cleanly")
         finally:
-            try:
-                requests.post(
-                    f"{self.base_url}/delete",
-                    json={"model_name": user_canonical},
-                    timeout=TIMEOUT_DEFAULT,
-                )
-            except Exception:
-                pass
+            self._delete_registered_model(user_canonical)
 
     def test_021j_register_user_collection(self):
         """Register a user-defined collection via POST /pull."""
@@ -6947,14 +7284,7 @@ class EndpointTests(ServerTestBase):
 
             print(f"[OK] unique user.{bare} emits as bare id with no collision")
         finally:
-            try:
-                requests.post(
-                    f"{self.base_url}/delete",
-                    json={"model_name": canonical},
-                    timeout=TIMEOUT_DEFAULT,
-                )
-            except Exception:
-                pass
+            self._delete_registered_model(canonical)
 
     def _set_extra_models_dir(self, value):
         """Swap extra_models_dir via /internal/set; returns the prior value."""
@@ -7223,6 +7553,37 @@ class EndpointTests(ServerTestBase):
             )
 
             print(f"[OK] root GGUF emits stem: {bare}")
+
+    def test_021j_extra_root_gguf_does_not_collide_with_directory(self):
+        """Extra root files and same-stem directory models get distinct IDs."""
+        bare = f"Collision-{uuid.uuid4().hex[:6]}"
+        filename = f"{bare}.gguf"
+        with self._extra_models_dir(ggufs=[filename, f"{bare}/model.gguf"]) as extra:
+            qualified = f"{os.path.basename(extra)}-{bare}"
+            self.assertExtraModelsListed(extra, {bare: filename, qualified: f"{bare}/"})
+            self.assertEqual(
+                self._get_model(bare)["checkpoint"], os.path.join(extra, filename)
+            )
+            self.assertEqual(
+                self._get_model(qualified)["checkpoint"], os.path.join(extra, bare)
+            )
+            print("[OK] root GGUF and directory names do not collide")
+
+    def test_021k_extra_models_skip_reserved_source_prefix_stems(self):
+        """Extra model discovery skips names that would form nested canonical IDs."""
+        reserved_root = f"builtin.ReservedRoot-{uuid.uuid4().hex[:6]}"
+        reserved_dir = f"user.ReservedDir-{uuid.uuid4().hex[:6]}"
+        with self._extra_models_dir(
+            ggufs=[f"{reserved_root}.gguf", f"{reserved_dir}/model.gguf"]
+        ) as extra:
+            self.assertExtraModelsListed(extra, {})
+            for reserved in [reserved_root, f"{reserved_root}.gguf", reserved_dir]:
+                response = requests.get(
+                    f"{self.base_url}/models/{reserved}",
+                    timeout=TIMEOUT_DEFAULT,
+                )
+                self.assertEqual(response.status_code, 404)
+            print("[OK] extra_models_dir skips nested canonical source prefixes")
 
     def test_021t_extra_subdir_multiple_quantization_variants_emit_separate_models(
         self,

@@ -38,15 +38,15 @@ int64_t ModelJson::resolve_context_length(const std::string& model_id, const Mod
     };
 
     if (router_) {
-        const std::string loaded_name = model_manager_->resolve_alias(model_id).value_or(model_id);
-        const int64_t loaded_ctx = ctx_size_of(router_->get_model_recipe_options(loaded_name));
+        const std::string target = model_manager_->resolve_alias(model_id).value_or(model_id);
+        const int64_t loaded_ctx = ctx_size_of(router_->get_model_recipe_options(target));
         if (loaded_ctx > 0) {
             return loaded_ctx;
         }
 
         const RecipeOptions no_request_options(info.recipe, json::object());
-        const int64_t configured_ctx =
-            ctx_size_of(router_->resolve_effective_options(info, no_request_options));
+        const int64_t configured_ctx = ctx_size_of(router_->resolve_effective_options(
+            info, no_request_options, model_manager_->resolve_model_name(target)));
         if (configured_ctx > 0) {
             return configured_ctx;
         }

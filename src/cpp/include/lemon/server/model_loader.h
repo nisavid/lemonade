@@ -14,6 +14,7 @@
 namespace lemon {
 
 class ModelManager;
+class PinService;
 struct ModelInfo;
 
 // Inference routes and the gateways load a model on first use. Keeping that path,
@@ -21,7 +22,7 @@ struct ModelInfo;
 // loads and fails the same way.
 class ModelLoader {
 public:
-    ModelLoader(Router* router, ModelManager* model_manager);
+    ModelLoader(Router* router, ModelManager* model_manager, PinService* pins);
 
     // load_options apply only to a first load, so options set by an explicit /v1/load win.
     // Pass load_options(), never a raw request body, so request-scoped fields stay
@@ -56,6 +57,7 @@ public:
 private:
     Router* router_;
     ModelManager* model_manager_;
+    PinService* pins_;
 };
 
 } // namespace lemon

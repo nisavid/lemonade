@@ -1,6 +1,8 @@
 #include <lemon/models/artifact_resolver.h>
 #include "lemon/hf_variants.h"
 
+#include "lemon/backends/llamacpp_reranking_adapter.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -610,11 +612,10 @@ nlohmann::json fetch_pull_variants(const models::ArtifactSourceResolver& resolve
             case DraftKind::None: break;
         }
     }
-    {
-        std::string id_lower = to_lower(checkpoint);
-        if (id_lower.find("embed") != std::string::npos) add_label_once(labels, "embeddings");
-        if (id_lower.find("rerank") != std::string::npos) add_label_once(labels, "reranking");
-    }
+    std::string id_lower = to_lower(checkpoint);
+    if (id_lower.find("embed") != std::string::npos) add_label_once(labels, "embeddings");
+    if (id_lower.find("rerank") != std::string::npos) add_label_once(labels, "reranking");
+    if (id_lower.find("zerank-2") != std::string::npos) add_label_once(labels, "reranking");
     backends::ensure_deployment_label(labels, "llamacpp");
 
     nlohmann::json out;
@@ -626,6 +627,13 @@ nlohmann::json fetch_pull_variants(const models::ArtifactSourceResolver& resolve
     out["suggested_labels"] = labels;
     out["mmproj_files"] = vset.mmproj_files;
     out["draft_files"] = vset.draft_files;
+    if (id_lower.find("zerank-2") != std::string::npos) {
+        out["recipe_options"] = {
+            {"llamacpp_reranking_adapter", backends::ZEROENTROPY_LOGIT_SCORE_ADAPTER},
+            {"llamacpp_reranking_true_token_id", backends::ZEROENTROPY_TRUE_TOKEN_ID},
+            {"llamacpp_reranking_logit_scale", backends::ZEROENTROPY_LOGIT_SCALE}
+        };
+    }
 
     nlohmann::json variants_json = nlohmann::json::array();
     for (const auto& v : vset.variants) {

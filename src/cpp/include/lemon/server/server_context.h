@@ -10,7 +10,9 @@ class HttpListener;
 class ModelJson;
 class ModelLoader;
 class ModelManager;
+class PinService;
 class RequestMiddleware;
+class ResidencyProfilingGate;
 class RouteRegistry;
 class Router;
 class RuntimeConfig;
@@ -38,9 +40,11 @@ struct ServerContext {
     RouteRegistry* registry = nullptr;
     RequestMiddleware* middleware = nullptr;
     ConfigEffects* config_effects = nullptr;
+    PinService* pins = nullptr;
     ModelLoader* model_loader = nullptr;
     ModelJson* model_json = nullptr;
     DownloadManager* downloads = nullptr;
+    ResidencyProfilingGate* profiling_gate = nullptr;
 };
 
 } // namespace lemon

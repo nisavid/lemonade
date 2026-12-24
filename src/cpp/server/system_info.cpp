@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <stdexcept>
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
@@ -696,6 +697,17 @@ bool SystemInfo::backend_supports_arch(const std::string& recipe,
     return false;
 }
 
+// A malformed *_bin value fails the load that names it. Detection only reports, so
+// it reads such a value as unset instead of losing every recipe on the machine.
+static std::string detected_bin_config_value(const std::string& recipe,
+                                             const std::string& backend) {
+    try {
+        return BackendUtils::get_bin_config_value(recipe, backend);
+    } catch (const std::invalid_argument&) {
+        return "";
+    }
+}
+
 struct NvidiaDriverBlock {
     std::string state;
     std::string message;
@@ -753,7 +765,7 @@ static std::optional<NvidiaDriverBlock> nvidia_driver_block(const RecipeBackendD
 
     bool legacy_cuda = false;
     if (def.recipe == "llamacpp" && def.backend == "cuda") {
-        const auto pin = BackendUtils::get_bin_config_value(def.recipe, def.backend);
+        const auto pin = detected_bin_config_value(def.recipe, def.backend);
         const int build = system_info_detail::llamacpp_cuda_build_number(pin);
         legacy_cuda = utils::looks_like_path(pin) ||
                       (build > 0 && !system_info_detail::llamacpp_cuda_has_sm_all(pin));
@@ -895,7 +907,7 @@ static int version_compare(const std::string& a, const std::string& b) {
 
 // True if the user's *_bin config value for this (recipe, backend) is "latest".
 static bool is_bin_pinned_to_latest(const std::string& recipe, const std::string& backend) {
-    return BackendUtils::get_bin_config_value(recipe, backend) == "latest";
+    return detected_bin_config_value(recipe, backend) == "latest";
 }
 
 static std::string get_expected_backend_version(const std::string& recipe, const std::string& backend) {
@@ -1006,6 +1018,7 @@ json SystemInfo::get_device_dict() {
             json gpu_json = {
                 {"name", amd_igpu.display_name.empty() ? amd_igpu.name : amd_igpu.display_name},
                 {"available", amd_igpu.available},
+                {"gpu_type", "integrated"},
                 {"integrated", true}
             };
             if (amd_igpu.vram_gb > 0) {
@@ -1028,6 +1041,7 @@ json SystemInfo::get_device_dict() {
                 json gpu_json = {
                     {"name", gpu.display_name.empty() ? gpu.name : gpu.display_name},
                     {"available", gpu.available},
+                    {"gpu_type", "discrete"},
                     {"integrated", false}
                 };
                 if (gpu.vram_gb > 0) {
@@ -1399,6 +1413,7 @@ json SystemInfo::build_recipes_info(const json& devices) {
     std::map<std::pair<std::string, std::string>, int> backend_status_priority;
     std::set<std::string> default_backend_installed;
     std::set<std::string> default_backend_external_override;
+    std::set<std::string> default_backend_configured;
 
     auto set_backend_status = [&recipes, &backend_status_priority](
                                 const RecipeBackendDef& def,
@@ -1695,7 +1710,7 @@ json SystemInfo::build_recipes_info(const json& devices) {
             // perpetually emit update_required because the lemonade baseline
             // differs, and a path pin would do the same with no version.txt.
             {
-                std::string user_pin = BackendUtils::get_bin_config_value(def.recipe, def.backend);
+                std::string user_pin = detected_bin_config_value(def.recipe, def.backend);
                 if (!user_pin.empty() && user_pin != "builtin" && user_pin != "latest") {
                     if (utils::looks_like_path(user_pin)) {
                         // User-managed binary; lemonade doesn't track its version.
@@ -1843,10 +1858,23 @@ json SystemInfo::build_recipes_info(const json& devices) {
 
         set_backend_status(def, backend, kCurrentOsUnsupportedPriority);
 
+        // A configured backend that can run here is final. One that cannot leaves the
+        // choice to the preference order below.
+        if (default_backend_configured.count(def.recipe)) {
+            continue;
+        }
         auto configured_default = configured_default_backends.find(def.recipe);
-        if (configured_default != configured_default_backends.end()) {
-            if (def.backend == configured_default->second) {
+        if (configured_default != configured_default_backends.end() &&
+            def.backend == configured_default->second) {
+            if (supported) {
                 recipes[def.recipe]["default_backend"] = def.backend;
+                default_backend_configured.insert(def.recipe);
+            } else {
+                LOG(WARNING, "Server")
+                    << "Configured backend '" << def.backend
+                    << "' for recipe '" << def.recipe
+                    << "' is not supported on this host; falling back to RECIPE_DEFS preference order."
+                    << std::endl;
             }
             continue;
         }

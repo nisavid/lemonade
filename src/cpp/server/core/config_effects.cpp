@@ -1,17 +1,20 @@
 #include "lemon/server/config_effects.h"
 
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/backend_manager.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/logging_config.h"
 #include "lemon/model_manager.h"
 #include "lemon/router.h"
 #include "lemon/runtime_config.h"
 #include "lemon/server.h"
 #include "lemon/server/http_listener.h"
+#include "lemon/server/residency_profiling_gate.h"
 #include "lemon/system_info.h"
 #include "lemon/utils/http_client.h"
 #include "lemon/utils/path_utils.h"
@@ -134,6 +137,16 @@ void ConfigEffects::apply_bin_change(const std::string& section,
         return;
     }
 
+    // A profiling capture holds the Router, so the swap waits for it. A capture provider that
+    // changes the setting itself cannot wait for its own capture: the value stays saved, and
+    // the operator can set it again after the capture exits.
+    const auto suspension = ctx_.profiling_gate->suspend();
+    if (!suspension.held()) {
+        LOG(WARNING, "Server") << "Deferring backend hot-swap until profiling capture exits"
+                               << std::endl;
+        return;
+    }
+
     LOG(INFO, "Server") << "*_bin config changed: " << section << "." << bin_key
                         << " = '" << new_value << "' — hot-swapping "
                         << recipe << ":" << backend << std::endl;
@@ -148,6 +161,7 @@ void ConfigEffects::apply_bin_change(const std::string& section,
     std::vector<Saved> previously_loaded;
     auto loaded = router.get_all_loaded_models();
     std::string backend_option_key = recipe + "_backend";
+    const auto bindings = backends::llamacpp::executable_bindings();
     for (const auto& m : loaded) {
         if (m.value("recipe", "") != recipe) continue;
         std::string mb;
@@ -157,6 +171,8 @@ void ConfigEffects::apply_bin_change(const std::string& section,
         if (!mb.empty() && mb != backend) continue;
         std::string name = m.value("model_name", "");
         if (name.empty()) continue;
+        // A bound model never runs the binary this key selects.
+        if (bindings->bound(ctx_.model_manager->resolve_model_name(name))) continue;
         previously_loaded.push_back({name, router.get_model_recipe_options(name)});
     }
 
@@ -185,8 +201,11 @@ void ConfigEffects::apply_bin_change(const std::string& section,
     // Best-effort reload of previously-loaded models on the new binary.
     for (const auto& s : previously_loaded) {
         try {
+            auto preparation = router.prepare_model_load(
+                s.name, LoadPurpose::UserInference,
+                Router::ExistingModelPolicy::UpdatePinAndResidency);
             auto info = ctx_.model_manager->get_model_info(s.name);
-            router.load_model(s.name, info, s.opts, true);
+            router.load_prepared_model(std::move(preparation), info, s.opts, true);
             LOG(INFO, "Server") << "Reloaded " << s.name << " on new "
                                 << recipe << ":" << backend << " binary" << std::endl;
         } catch (const std::exception& e) {

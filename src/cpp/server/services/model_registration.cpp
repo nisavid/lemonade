@@ -10,11 +10,13 @@
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/backends/backend_registry.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/canonical_id.h"
 #include "lemon/model_manager.h"
 #include "lemon/models/registry_types.h"
 #include "lemon/router.h"
 #include "lemon/server/api_route.h"
+#include "lemon/server/pin_service.h"
 #include "lemon/utils/path_utils.h"
 
 namespace lemon {
@@ -235,7 +237,22 @@ std::string register_model_definition(ServerContext& ctx, const std::string& mod
         require_definition || !recipe.empty() || request_json.contains("checkpoint") ||
         request_json.contains("checkpoints") || request_json.contains("components") ||
         request_json.contains("models");
-    validate_registration_name(model_name, has_definition);
+    validate_registration_name(model_name, has_definition || local_import);
+    if (local_import && model_name.find_first_of("/\\") != std::string::npos) {
+        throw std::invalid_argument(
+            "Local import model names must not contain a path separator. Received: " + model_name);
+    }
+
+    if (request_json.contains("recipe_options") && request_json["recipe_options"].is_object() &&
+        request_json["recipe_options"].contains("llamacpp_backend")) {
+        const std::string conflict = backends::llamacpp::backend_conflict_error(
+            *backends::llamacpp::executable_bindings(),
+            model_manager.resolve_model_name(model_name),
+            request_json["recipe_options"]["llamacpp_backend"]);
+        if (!conflict.empty()) {
+            throw std::invalid_argument(conflict);
+        }
+    }
 
     if (request_json.contains("models") && !allow_embedded_models) {
         throw std::invalid_argument(
@@ -251,10 +268,11 @@ std::string register_model_definition(ServerContext& ctx, const std::string& mod
         return model_name;
     }
 
+    auto runtime_mutation = ctx.router->begin_model_runtime_mutation(model_name);
+
     if (local_import) {
         std::string hf_cache = model_manager.get_hf_cache_dir();
         std::string model_name_clean = model_name.substr(5);
-        std::replace(model_name_clean.begin(), model_name_clean.end(), '/', '-');
         std::string dest_path = hf_cache + "/models--" + model_name_clean;
 
         LOG(INFO, "Server") << "Local import mode - resolving files in: "
@@ -294,16 +312,20 @@ const RouteError kDeleteFailed{
     "locked after the retries, or a failed unload"};
 
 void delete_model_files(ServerContext& ctx, const std::string& model_name) {
-    if (ctx.router->is_model_loaded(model_name)) {
-        LOG(INFO, "Server") << "Model is loaded, unloading before delete: " << model_name << std::endl;
-        ctx.router->unload_model(model_name);
+    if (ctx.router->is_model_tracked(model_name)) {
+        LOG(INFO, "Server") << "Model has runtime state, unloading before delete: " << model_name
+                            << std::endl;
     }
+    auto runtime_mutation = ctx.router->begin_model_runtime_mutation(model_name);
+    // The name stops resolving once the registry entry is gone.
+    const std::string canonical_name = ctx.model_manager->resolve_model_name(model_name);
 
     const int max_retries = 3;
     const int retry_delay_seconds = 5;
     for (int attempt = 0;; ++attempt) {
         try {
             ctx.model_manager->delete_model(model_name);
+            ctx.pins->unpin(canonical_name);
             return;
         } catch (const std::exception& e) {
             const std::string error = e.what();

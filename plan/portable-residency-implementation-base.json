@@ -1,0 +1,1875 @@
+{
+  "implementation_base": {
+    "commit": "0e5b4ad66cc38805a47a65a2bdc8a557d9cbaefb",
+    "tree": "0fc114102b653d0f4296a184f761131cf2a576bf"
+  },
+  "implementation_base_bootstrap": {
+    "checkpoint_commit": "8d667ef66585135d5593dc00c6952741358fa5c2",
+    "checkpoint_tree": "dc38b3ed1748b5f89c4e90a8760dcceacfe9065b",
+    "classification": "implementation_base_bootstrap",
+    "fallback_state": {
+      "authority": "legacy_runtime",
+      "status": "active"
+    },
+    "outputs": [
+      {
+        "path": "plan/portable-residency-implementation-base.json",
+        "sha256": "19b63011b7a6e8f5a1750641c95ec5de143be1ba2100111535a44538ebe3b4ad"
+      }
+    ],
+    "task_id": "TASK-005",
+    "validation_results": [
+      {
+        "command": [
+          "python3",
+          "tools/validate_residency_capability_inventory.py"
+        ],
+        "result": "pass"
+      }
+    ]
+  },
+  "later_cell_issues": [
+    {
+      "issue_id": 39,
+      "promotion_unit_id": "H-VULKAN-ADM-GTT-HOST-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/39"
+    },
+    {
+      "issue_id": 40,
+      "promotion_unit_id": "H-VULKAN-PRE-GTT-HOST-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/40"
+    },
+    {
+      "issue_id": 41,
+      "promotion_unit_id": "H-VULKAN-STA-GTT-HOST-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/41"
+    },
+    {
+      "issue_id": 42,
+      "promotion_unit_id": "H-VULKAN-REC-GTT-HOST-OWN-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/42"
+    },
+    {
+      "issue_id": 43,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-LLM-ADM-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/43"
+    },
+    {
+      "issue_id": 44,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-LLM-LFR-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/44"
+    },
+    {
+      "issue_id": 45,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-LLM-STA-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/45"
+    },
+    {
+      "issue_id": 46,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-LLM-REC-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/46"
+    },
+    {
+      "issue_id": 47,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-LLM-UNL-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/47"
+    },
+    {
+      "issue_id": 48,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-LLM-PIN-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/48"
+    },
+    {
+      "issue_id": 49,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-EMBEDDING-ADM-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/49"
+    },
+    {
+      "issue_id": 50,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-EMBEDDING-LFR-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/50"
+    },
+    {
+      "issue_id": 51,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-EMBEDDING-STA-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/51"
+    },
+    {
+      "issue_id": 52,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-EMBEDDING-REC-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/52"
+    },
+    {
+      "issue_id": 53,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-EMBEDDING-UNL-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/53"
+    },
+    {
+      "issue_id": 54,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-EMBEDDING-PIN-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/54"
+    },
+    {
+      "issue_id": 55,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-TRANSCRIPTION-ADM-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/55"
+    },
+    {
+      "issue_id": 56,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-TRANSCRIPTION-LFR-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/56"
+    },
+    {
+      "issue_id": 57,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-TRANSCRIPTION-STA-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/57"
+    },
+    {
+      "issue_id": 58,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-TRANSCRIPTION-REC-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/58"
+    },
+    {
+      "issue_id": 59,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-TRANSCRIPTION-UNL-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/59"
+    },
+    {
+      "issue_id": 60,
+      "promotion_unit_id": "W-XDNA2-FLM-NPU-TRANSCRIPTION-PIN-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/60"
+    },
+    {
+      "issue_id": 61,
+      "promotion_unit_id": "W-XDNA2-WHISPERCPP-NPU-TRANSCRIPTION-ADM-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/61"
+    },
+    {
+      "issue_id": 62,
+      "promotion_unit_id": "W-XDNA2-WHISPERCPP-NPU-TRANSCRIPTION-LFR-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/62"
+    },
+    {
+      "issue_id": 63,
+      "promotion_unit_id": "W-XDNA2-WHISPERCPP-NPU-TRANSCRIPTION-STA-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/63"
+    },
+    {
+      "issue_id": 64,
+      "promotion_unit_id": "W-XDNA2-WHISPERCPP-NPU-TRANSCRIPTION-REC-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/64"
+    },
+    {
+      "issue_id": 65,
+      "promotion_unit_id": "W-XDNA2-WHISPERCPP-NPU-TRANSCRIPTION-UNL-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/65"
+    },
+    {
+      "issue_id": 66,
+      "promotion_unit_id": "W-XDNA2-WHISPERCPP-NPU-TRANSCRIPTION-PIN-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/66"
+    },
+    {
+      "issue_id": 67,
+      "promotion_unit_id": "W-XDNA2-RYZENAI-LLM-NPU-LLM-ADM-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/67"
+    },
+    {
+      "issue_id": 68,
+      "promotion_unit_id": "W-XDNA2-RYZENAI-LLM-NPU-LLM-LFR-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/68"
+    },
+    {
+      "issue_id": 69,
+      "promotion_unit_id": "W-XDNA2-RYZENAI-LLM-NPU-LLM-STA-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/69"
+    },
+    {
+      "issue_id": 70,
+      "promotion_unit_id": "W-XDNA2-RYZENAI-LLM-NPU-LLM-REC-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/70"
+    },
+    {
+      "issue_id": 71,
+      "promotion_unit_id": "W-XDNA2-RYZENAI-LLM-NPU-LLM-UNL-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/71"
+    },
+    {
+      "issue_id": 72,
+      "promotion_unit_id": "W-XDNA2-RYZENAI-LLM-NPU-LLM-PIN-v1",
+      "url": "https://github.com/nisavid/lemonade/issues/72"
+    }
+  ],
+  "legacy_inventory": [
+    {
+      "blob_sha256": "5aac0b54db5a377bb7e4e0a9adb871b9179943a16c5e76e4586e0b3af93d8a32",
+      "path": "src/cpp/include/lemon/backends/install_staging.h",
+      "symbol": "commit_staged_install"
+    },
+    {
+      "blob_sha256": "3e541f333c44c71017d4375f9af14529287c653b1b042286ae4597c2638e0ca4",
+      "path": "src/cpp/server/server.cpp",
+      "symbol": "void Server::handle_pull("
+    },
+    {
+      "blob_sha256": "ce0bc134dfb621659cab995d0e5bcfd1fa0700427fa3605bed8ae2337d44d426",
+      "path": "src/cpp/server/backends/backend_registry.cpp",
+      "symbol": "const BackendOps* ops_for("
+    },
+    {
+      "blob_sha256": "86ea156341e5bdab7cfeb8163f1f8eff767ae9e67ce95cd9094d18e18b5bce63",
+      "path": "src/cpp/include/lemon/wrapped_server.h",
+      "symbol": "consume_process_handle_for_cleanup"
+    },
+    {
+      "blob_sha256": "2e71cc4f7b58cea71b07b7d1d268774b4755578c83626f89b056106d3a09584e",
+      "path": "src/cpp/include/lemon/runtime_config.h",
+      "symbol": "max_gpu_memory_occupancy_gb"
+    },
+    {
+      "blob_sha256": "d4505318247133e0511e42af4d662d7900f072a1334760db0c00d1329ba2c5d8",
+      "path": "test/cpp/test_routing_helper_reconcile.cpp",
+      "symbol": "test_reclaim_rearms_when_rescued_before_commit"
+    },
+    {
+      "blob_sha256": "7ba8ff406cb7060cfc7178b2ef1f79c1d01a320f98a163cf4633df4ccf84c48b",
+      "path": "src/cpp/server/gpu_memory_planner.cpp",
+      "symbol": "GpuMemoryAdmissionPlan plan_gpu_memory_admission("
+    },
+    {
+      "blob_sha256": "735346e564f435a5d427f2aaaf3586bb0344bb7f8635197cc6797646f429298e",
+      "path": "src/cpp/include/lemon/utils/process_manager.h",
+      "symbol": "struct ProcessHandle"
+    },
+    {
+      "blob_sha256": "3e541f333c44c71017d4375f9af14529287c653b1b042286ae4597c2638e0ca4",
+      "path": "src/cpp/server/server.cpp",
+      "symbol": "auto register_post ="
+    },
+    {
+      "blob_sha256": "108747ce268939151bb9db0a9cd57bfa706d5f5f51e9965156e10f7b5131033c",
+      "path": "src/cpp/include/lemon/backends/backend_ops.h",
+      "symbol": "select_checkpoint_files"
+    },
+    {
+      "blob_sha256": "82e002c17ecb575dccf838c5a6e1755016dab3a16918acab1ab4c6252e309cca",
+      "path": "src/cpp/server/router.cpp",
+      "symbol": "void Router::evict_server("
+    },
+    {
+      "blob_sha256": "b3893b209476c562d2cde4559b2430202b3e5bce09deecfb322a40b7ead41de5",
+      "path": "src/cpp/server/eviction_engine.cpp",
+      "symbol": "void EvictionEngine::evaluate_servers("
+    },
+    {
+      "blob_sha256": "747a6083e8ee4b8c3133da387bf474b84d24e97cd1222a6bd597c283d961115d",
+      "path": "src/cpp/server/global_vram_monitor.cpp",
+      "symbol": "void GlobalVramMonitor::monitor_loop()"
+    },
+    {
+      "blob_sha256": "811f6adbea8497c2ecb55258ca9d469940cdc9ec806e51b589a19ff8c802493f",
+      "path": "src/cpp/include/lemon/router.h",
+      "symbol": "class RoutingHelperReclaimExecutor"
+    },
+    {
+      "blob_sha256": "82e002c17ecb575dccf838c5a6e1755016dab3a16918acab1ab4c6252e309cca",
+      "path": "src/cpp/server/router.cpp",
+      "symbol": "void Router::prune_stale_routing_helpers_locked() {"
+    },
+    {
+      "blob_sha256": "82e002c17ecb575dccf838c5a6e1755016dab3a16918acab1ab4c6252e309cca",
+      "path": "src/cpp/server/router.cpp",
+      "symbol": "bool Router::reclaim_or_defer_helper_locked(WrappedServer* server) {"
+    },
+    {
+      "blob_sha256": "82e002c17ecb575dccf838c5a6e1755016dab3a16918acab1ab4c6252e309cca",
+      "path": "src/cpp/server/router.cpp",
+      "symbol": "void Router::reclaim_stale_helper_if_idle(const std::string& model_name) {"
+    },
+    {
+      "blob_sha256": "82e002c17ecb575dccf838c5a6e1755016dab3a16918acab1ab4c6252e309cca",
+      "path": "src/cpp/server/router.cpp",
+      "symbol": "void Router::install_reclaim_notifier(WrappedServer* server) {"
+    },
+    {
+      "blob_sha256": "86ea156341e5bdab7cfeb8163f1f8eff767ae9e67ce95cd9094d18e18b5bce63",
+      "path": "src/cpp/include/lemon/wrapped_server.h",
+      "symbol": "bool mark_pending_stale_if_busy() {"
+    },
+    {
+      "blob_sha256": "35f195085ff50d495771082a9ee5ce4deb8b2b7ba0dbbb906f89d5e4cf80e3f3",
+      "path": "src/cpp/server/backends/backend_utils.cpp",
+      "symbol": "exe_path = commit_staged_install(staging_dir, install_dir, spec.binary);"
+    }
+  ],
+  "phase_records": [
+    {
+      "phase": 0,
+      "phase_checkpoint_commit": "07da68ec3b025ca9947ca85a87bbea15ce742143",
+      "phase_checkpoint_tree": "f6d33dda819e78ffeb035a8970c3412beff5a91d",
+      "record_digest": "66a17aa059a316743d68776a2180f430639e926cddce33c4882b846086775b9d",
+      "task_evidence": [
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_handoff_smoke"
+            ],
+            "commit": "bdd384efd6588b97757927c04f1d00ae084e0837",
+            "result": "pass",
+            "tree": "a3237fc9d41a4cc41e9c5ee4489d48d8627e0b00"
+          },
+          "outputs": [
+            {
+              "path": "test/test_residency_implementation_handoff.py",
+              "sha256": "aac88f7432fc4c297d96ec83aa3a91285a77d7bbbbe7fe20f6cd123c44976613"
+            },
+            {
+              "path": "test/test_residency_implementation_handoff_smoke.py",
+              "sha256": "08e55d80f4fa3a021c1df59be3ffc4638f9532bcd1ddfdfe493d670ba635b0d6"
+            },
+            {
+              "path": "tools/residency_handoff/__init__.py",
+              "sha256": "a699775b836f334b1b0477b89d9d032e6af8b6e45dfdd7e5d69a8aea6b26c3af"
+            },
+            {
+              "path": "tools/residency_handoff/cli.py",
+              "sha256": "eb47751eba8f4c6e2eaf739912d6fc3faa85f013cb46a46f6016bfabf0119dc5"
+            },
+            {
+              "path": "tools/residency_handoff/contract.py",
+              "sha256": "6b9b73f6371401d9a3e5a27ca368112c8e2a590c8e527682d72a94ea6d547502"
+            },
+            {
+              "path": "tools/residency_handoff/validation.py",
+              "sha256": "7436754e2028e61ab916eadf9975d6351fca4988c8f029704c8fdcb0fca66ac7"
+            },
+            {
+              "path": "tools/validate_residency_implementation_handoff.py",
+              "sha256": "b788d2c23010b23fc1f70b579cd886bd63b9e48792e68cd181fead9860667d3e"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "7c981d8bbdaf46e8ffd40a4e37c2c3e03f347ea93e0b855a2870cbb6cbf71803",
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_handoff_smoke"
+            ],
+            "evidence_commit": "99f7fbcae4cd023d429cdda54a32be6fea21e57f",
+            "evidence_tree": "0865ee907a79de00985727f3c1e3849735631593",
+            "failure_signature": "duplicate object key 'schema'",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-093/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-093/test.patch",
+            "patch_sha256": "2afdf885d289bc7d1d9e3b0dbac1dfbbb83c11dce74b4bbfbb20006104031220",
+            "test_paths": [
+              "test/test_residency_implementation_handoff_smoke.py"
+            ]
+          },
+          "task_base_commit": "8d667ef66585135d5593dc00c6952741358fa5c2",
+          "task_id": "TASK-093"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_base_scout"
+            ],
+            "commit": "c4783e47fd7b781824a5080f796c1ebb16994b25",
+            "result": "pass",
+            "tree": "e3b7510679a28ce489582883cc7d0eec97e1a69e"
+          },
+          "outputs": [
+            {
+              "path": "plan/evidence/phase-0/stable-source-scout.json",
+              "sha256": "7509ef2796c256e436502ce6360ba1361d0f8f8520ebab932534cb06d1f9c1b9"
+            },
+            {
+              "path": "test/test_residency_implementation_base_scout.py",
+              "sha256": "b7e298bb0e2df7429116e61817dc9bbb64f44aca5216ae7fbaf5341c7d8adf8c"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "da04fdf4567a13129856c96ec4e5dc7c86b0d92636df99282417a37ca9c4dcb3",
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_base_scout"
+            ],
+            "evidence_commit": "8dd3b3b51e5db3df56afcdca733e96117860206e",
+            "evidence_tree": "3e9826a68b2141db4b1445075ccee5f68cd7ec7b",
+            "failure_signature": "FileNotFoundError",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-006/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-006/test.patch",
+            "patch_sha256": "0dbb1779dd930fce2494e63d31484e26c8f8b77067b437a423035e0680bd7324",
+            "test_paths": [
+              "test/test_residency_implementation_base_scout.py"
+            ]
+          },
+          "task_base_commit": "bdd384efd6588b97757927c04f1d00ae084e0837",
+          "task_id": "TASK-006"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_later_promotion_roster"
+            ],
+            "commit": "92b9d7b4ed3b47a0cd6d7c7ac25090c6cd61ec1c",
+            "result": "pass",
+            "tree": "9d84202e900cf828ef939f160f4f4ffe2be4cde9"
+          },
+          "outputs": [
+            {
+              "path": "docs/research/hatchery-campaign-parameters.md",
+              "sha256": "676d04d6b1a56b2b4228e9357a2952cf2205fcfb2f8d8f0b5bd7b4f4a9807d1e"
+            },
+            {
+              "path": "docs/research/portable-residency-capability-inventory.json",
+              "sha256": "63abf38e3013457ccedfb203257bb94d02a31746aa3253ea2b00a3883cb2a72f"
+            },
+            {
+              "path": "docs/research/portable-residency-capability-matrix.md",
+              "sha256": "0b9879510458fb61fd699ee8714158e7de1f4e1b8afde37b16e5e81c515918b3"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "bb92cb2e9875c260257e9ebd1b5e8134a7eb5a38c6531c3f0c264c993e9ae872"
+            },
+            {
+              "path": "plan/evidence/phase-0/later-promotion-issues.json",
+              "sha256": "866f627552e3402562e858ec574b993af6140005328cbc91db89400fd9ca3c15"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_cli.py",
+              "sha256": "c804185544a2e14752958c912e8aac2a9cc003646d4b976cf3468b1a2b0770ea"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_compatibility.py",
+              "sha256": "c04369c70fedddb8711bbdcde31c21d44d38eb875ebebde78c75714ad8367a38"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_policy.py",
+              "sha256": "1a68c3270cc0f26c40c1810e2b6b1d67caf61ebf3d9109588db56d1fa93b9914"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_source.py",
+              "sha256": "81a73ce06b8dee75c476e1b2269ffb00bd4aaa386f83c85e834f12aa6af5d667"
+            },
+            {
+              "path": "test/test_residency_later_promotion_roster.py",
+              "sha256": "98d0afb907042112d760682c78ff8b8c01825794ffe0ffe0b35f0b0ec2a5918f"
+            },
+            {
+              "path": "tools/residency_inventory/documents.py",
+              "sha256": "cdbbb7a8e3234c4b8fbb4105135b03157122269209ad837ef3aa8ce49012ee50"
+            },
+            {
+              "path": "tools/residency_inventory/gates.py",
+              "sha256": "3cc2ec21b2df1f15c85e3f9126b5f484ee37fa9b13a4c28ef2a7d1adc08b2214"
+            },
+            {
+              "path": "tools/residency_inventory/later_roster.py",
+              "sha256": "1767453f296d4c38a6f1a9378feb6b8806d5434244355cd5faf35b905a871e57"
+            },
+            {
+              "path": "tools/residency_inventory/platforms.py",
+              "sha256": "4c62cc15899aab773ff26fbbdd89ab32dfcc208dbcbef518017fc776003c3f90"
+            },
+            {
+              "path": "tools/residency_inventory/policy.py",
+              "sha256": "800acd41a7e57062bc3896640081b16b019b3ac5558cd5dd8fe3bf315a374c38"
+            },
+            {
+              "path": "tools/residency_inventory/profile_contracts.py",
+              "sha256": "661a66f1a85e148232902f982f144b03855033293e72b99b54054f843ed21f43"
+            },
+            {
+              "path": "tools/residency_inventory/promotions.py",
+              "sha256": "d30755c6ccabdd19080c4e974e6f66488c15a7f045e83c24b7e795216b0537f6"
+            },
+            {
+              "path": "tools/residency_inventory/schema.py",
+              "sha256": "a5ca0e0c95d5529ce33fb02e16d17985a7368f3a54ef37c58009317079ddd8e7"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "3d82fe9219af78c45e4cdaac4f51d7b75e1e3728a3ce14687200f495e2af1595",
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_later_promotion_roster"
+            ],
+            "evidence_commit": "2c89d578342cdc032d0df73fcbb76bef8dbe7055",
+            "evidence_tree": "eb80a5a90dadb490d4121d1c2f7e249190d668d6",
+            "failure_signature": "AssertionError: 5 != 6",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-007/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-007/test.patch",
+            "patch_sha256": "79917e6893d03ce5a70f7e677ea6b4c43a4c7687dfb33f0bfba51dd7be3012fb",
+            "test_paths": [
+              "test/test_residency_later_promotion_roster.py"
+            ]
+          },
+          "task_base_commit": "c4783e47fd7b781824a5080f796c1ebb16994b25",
+          "task_id": "TASK-007"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_handoff.ResidencyImplementationHandoffCliTest.test_phase_zero_validates_real_git_identity_and_red_green_history"
+            ],
+            "commit": "04739a08e685a7c82f044c83872df7a76a596c3a",
+            "result": "pass",
+            "tree": "af7dbabdfef25dc3187e665905e6a34c7a10b473"
+          },
+          "outputs": [
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "a405b97f11a0aafb72cacf7068c94babe61d3445f8fd80bff015f9edb3411f7e"
+            },
+            {
+              "path": "test/test_residency_implementation_handoff.py",
+              "sha256": "4df02c20eec5302a123a34a87c9e5c288107ebd7a2db50587fc69998230d8bd9"
+            },
+            {
+              "path": "tools/residency_handoff/validation.py",
+              "sha256": "8c25644c533ae7b48cb10606aebe463b070c586461b064328c37d9df6fa0cef0"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "956f17239ad2910a7a252469fb80f1aea4c63eff9ede128efba55e7c240570b2",
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_handoff.ResidencyImplementationHandoffCliTest.test_phase_zero_validates_real_git_identity_and_red_green_history"
+            ],
+            "evidence_commit": "3acb8fd594642c39ba2ed66f129de316ec977d72",
+            "evidence_tree": "21865353728279362b7bf2b3d9c2529f5df16676",
+            "failure_signature": "fatal: not a git repository",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-108/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-108/test.patch",
+            "patch_sha256": "bb02fc0808a9773a28fa9814f423e04a681a91a4e1f3f4ee1045d4df3bbe9733",
+            "test_paths": [
+              "test/test_residency_implementation_handoff.py"
+            ]
+          },
+          "task_base_commit": "92b9d7b4ed3b47a0cd6d7c7ac25090c6cd61ec1c",
+          "task_id": "TASK-108"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_handoff.ResidencyImplementationHandoffCliTest.test_phase_zero_validates_real_git_identity_and_red_green_history"
+            ],
+            "commit": "8bca3ebeb3989d96c2e9168a2cc796db06e21381",
+            "result": "pass",
+            "tree": "9249a7cbbad9b80c707b546c8efe7558c4979f69"
+          },
+          "outputs": [
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "723a30ce3418b2b819f1f8beff78e807074a51dd2ae68e955b546beb9f2bc437"
+            },
+            {
+              "path": "test/test_residency_implementation_handoff.py",
+              "sha256": "247bd2b774918d90e4c04abbe72bcc917ff225378936002e0cac5b655a62a070"
+            },
+            {
+              "path": "tools/residency_handoff/validation.py",
+              "sha256": "0d17b3926a45c71a0c18090dcb2ec011be1cb20c1840bd35e3e2d4b3b0e1aa94"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "43e96b955654ac20d9fd126541019207a256ef44a2049d9e959cb9500592da48",
+            "command": [
+              "python3",
+              "-m",
+              "unittest",
+              "-q",
+              "test.test_residency_implementation_handoff.ResidencyImplementationHandoffCliTest.test_phase_zero_validates_real_git_identity_and_red_green_history"
+            ],
+            "evidence_commit": "452cae84db080b65000d307af7b073cb73da82ad",
+            "evidence_tree": "48ffdb1f66e58b32ff43f7cf24a38cd4574f1032",
+            "failure_signature": "phase_records[0].task_ids must be ['TASK-093', 'TASK-006', 'TASK-007']",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-109/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-109/test.patch",
+            "patch_sha256": "11de2d70dd892b65777023dbcea716b830e2e1aac068ae81a9e5bef5815cd166",
+            "test_paths": [
+              "test/test_residency_implementation_handoff.py"
+            ]
+          },
+          "task_base_commit": "04739a08e685a7c82f044c83872df7a76a596c3a",
+          "task_id": "TASK-109"
+        }
+      ],
+      "task_ids": [
+        "TASK-093",
+        "TASK-006",
+        "TASK-007",
+        "TASK-108",
+        "TASK-109"
+      ]
+    },
+    {
+      "phase": 1,
+      "phase_checkpoint_commit": "57f11f2ecd48b098b74ed378d76a5b5a1382e3d6",
+      "phase_checkpoint_tree": "cc63b184ba13b502078dd75711885175c80ff11e",
+      "record_digest": "bd5f94807c7b470580b2831e1661c7c62d1dedc119a2db02bfe6fed2a7ccfb49",
+      "task_evidence": [
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "test/residency/contract/test_types_public_seam.py"
+            ],
+          "commit": "5ea4d182e4e853d02f984eab293d9c98cc599c40",
+            "result": "pass",
+          "tree": "19008ebb5220fd2296784d775331ca1aa70901ed"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "17af7cb80ab41ac8950855d3f11e44ceb8c63612ddf3cc700178390161c1b3a3"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "fc71962b7c1efdb280c86aa1261439bb4845f1f93225778e14ecc55aaf96154c"
+            },
+            {
+              "path": "src/cpp/include/lemon/residency/types.h",
+              "sha256": "bdaa17034c6f36966979d7bace533f47e696efb9c9244d3c7e5918b7bb03d65d"
+            },
+            {
+              "path": "test/cpp/test_residency_contract_types.cpp",
+              "sha256": "dae73142fcd39d4d9ce1f26e956be86e5762fbe290a3300130fa14d25c64c3d3"
+            },
+            {
+              "path": "test/residency/contract/test_types_public_seam.py",
+              "sha256": "7ab0db4e6faa5d7c495aa642cd608106fb699a33f95d6c7578cfdc1eed6c55c6"
+            },
+            {
+              "path": "test/residency/contract/types_public_seam.cpp",
+              "sha256": "c52340e854bb3e22f317192ed1d2a10073d1897defd128182e07df051f5ca2da"
+            }
+          ],
+          "red_fixture": {
+          "bundle_sha256": "68250a1e4c025729d15e3f3d952fd51776e0841945e858b4b5fffb76254a90e1",
+            "command": [
+              "python3",
+              "test/residency/contract/test_types_public_seam.py"
+            ],
+          "evidence_commit": "217fbcc8849596cd0900e3e8b9c1fa4e96104fba",
+          "evidence_tree": "274bffd95d6321a608cb2b4960b5bfa8bee2f84a",
+            "failure_signature": "TASK-008 public residency type contract is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-008/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-008/test.patch",
+            "patch_sha256": "d3c845771d4ddadea7ae0bcf64fce16d190181ba7ca82a270f27a670e63297e8",
+            "test_paths": [
+              "test/residency/contract/types_public_seam.cpp",
+              "test/residency/contract/test_types_public_seam.py"
+            ]
+          },
+        "task_base_commit": "e7a626685f827ead314743da78d3a8b0daa36334",
+          "task_id": "TASK-008"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "test/residency/contract/test_generated_contract.py"
+            ],
+          "commit": "f225f6f59fb9ab57f15d8f4f4b04eeca7c055256",
+            "result": "pass",
+          "tree": "6e1e8118fc4c87aac598f417569a53c5fc5dbb68"
+          },
+          "outputs": [
+            {
+              "path": "docs/api/schemas/residency/artifact_quarantine_record.schema.json",
+              "sha256": "6646037c89ef0daae03b0a2256766250f9fb32da60b2213b9c01f1b1907126a8"
+            },
+            {
+              "path": "docs/api/schemas/residency/artifact_writer_job_revision.schema.json",
+              "sha256": "3110a6afae304af0e25476fa9532ee5c018bcfdb02c61c08987eff6abcc8663c"
+            },
+            {
+              "path": "docs/api/schemas/residency/artifact_writer_request_result.schema.json",
+              "sha256": "657f99e7ee3d01d1d496562d5a586e54edde33a6d9e1b3dbc01979e27f9a1c6d"
+            },
+            {
+              "path": "docs/api/schemas/residency/authority_transaction_result.schema.json",
+              "sha256": "171c4bceabe4cfa9b3bbc7b8bbdbdd91d64cba19219a1ffd85ebf9b559ebe1fa"
+            },
+            {
+              "path": "docs/api/schemas/residency/coordinator_step_result.schema.json",
+              "sha256": "268da5d1521ade1962a35559b6ab07e44d0bdf91bf70f8a2023a996123951e61"
+            },
+            {
+              "path": "docs/api/schemas/residency/operation_revision.schema.json",
+              "sha256": "9bffbd8b4e0738630963abac9130c73fe5faa249a8287eb177773140ab424f2b"
+            },
+            {
+              "path": "docs/api/schemas/residency/reason.schema.json",
+              "sha256": "96c5a0cd3e6ff976cbbf61abb58a8f58fa51e740ab75782f66c7aa40a1ddfd24"
+            },
+            {
+              "path": "docs/api/schemas/residency/request_error.schema.json",
+              "sha256": "47a669c38510c2a27251092235f65edeff63775bb64cb9b988e36b2315f277bd"
+            },
+            {
+              "path": "docs/api/schemas/residency/residency_profiles.schema.json",
+              "sha256": "0664fdee488c4fb7456f3c4b6110c4c96d5ec6a78b6071cc3fd8d27b5aa7c1cd"
+            },
+            {
+              "path": "docs/api/schemas/residency/resource_diagnostic.schema.json",
+              "sha256": "0484abfa4cb593ba011dfa8f28a6f92a72cde9088547efefd6c422f3d1857feb"
+            },
+            {
+              "path": "docs/api/schemas/residency/response_diagnostic.schema.json",
+              "sha256": "25accc162157b8a86b938420adec2d73eb0884a0a18a3bc658c857007f453b82"
+            },
+            {
+              "path": "docs/api/schemas/residency/staged_import_session_record.schema.json",
+              "sha256": "3c5798768f17d7f436391098494819f683f151ba261fdfc31325974286de4b5a"
+            },
+            {
+              "path": "docs/research/portable-residency-capability-inventory.json",
+              "sha256": "855d91cc1fdb75b15c550d0a6afed759d4d93e2923fa8f64f84f097e9cdcf97b"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "c810773aea6271ef4a5b6ec9d19bb8975366d13a4345c39d0d86fe571df8bdd2"
+            },
+            {
+              "path": "src/cpp/include/lemon/residency/generated_contract.h",
+              "sha256": "d1c2ba7e5f00cfb10b544545999ee5d7609293385da090517beb68d76581a5e5"
+            },
+            {
+              "path": "src/cpp/resources/residency_profiles.json",
+              "sha256": "29823d72251928072fdeb3f6047962b51a9efb4bee9c650c0a5adec35d6a0d29"
+            },
+            {
+              "path": "src/cpp/server/residency/generated_contract.cpp",
+              "sha256": "02948ede3de520f83ff8c5758ae2a2ca721c5a408a95d2c22ce681d77063b274"
+            },
+            {
+              "path": "test/residency/contract/generated/catalog.json",
+              "sha256": "29823d72251928072fdeb3f6047962b51a9efb4bee9c650c0a5adec35d6a0d29"
+            },
+            {
+              "path": "test/residency/contract/generated/http_auth.json",
+              "sha256": "fd9a351b56a28dc4111dbd30f257ed87859d0107af638643742f6462e8dc0b77"
+            },
+            {
+              "path": "test/residency/contract/generated/reasons.json",
+              "sha256": "815d048976cc6ccc2066c5b5b2ea3d50aae4081626f74407c9cd14bf05302353"
+            },
+            {
+              "path": "test/residency/contract/generated/schema_examples.json",
+              "sha256": "e43caa893ecd1bbef42cfe4f3a60f2ec6d08f7694a6d5e33a3d9bfd6236cd78c"
+            },
+            {
+              "path": "test/residency/contract/test_generated_contract.py",
+              "sha256": "b7d7798c4678b5c94084489c00ec3f1603c3e2e4dab1e89ea84274e74373599b"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_contract_registry.py",
+              "sha256": "755f7d40acd734f10d9b9817927a7e57c972bd308dd0bae3c0dcb7dbe0df7871"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_source.py",
+              "sha256": "9f967ee132dbbe8f7e45eae3c11d85b354c7e6ba68d1a44753d4031d1de15a09"
+            },
+            {
+              "path": "test/test_residency_later_promotion_roster.py",
+              "sha256": "48e92b7d34025320fa5b61acfbf530c0a38acce69b93c8f4c75c7d7c8bd85828"
+            },
+            {
+              "path": "tools/generate_residency_contract.py",
+              "sha256": "b077f409d5c0eba173ab01304fc6f9fd09cfa5353f4f667f989bec88d28d6c77"
+            },
+            {
+              "path": "tools/residency_contract/__init__.py",
+              "sha256": "c40f6e1bf5d644a79272672c5a397ccf58577cbacbc3ae6eaaf12502c7798923"
+            },
+            {
+              "path": "tools/residency_contract/generator.py",
+              "sha256": "b5971d3e372ae3751c1f205af9737c572be9663f9f473b8533c181802943708f"
+            },
+            {
+              "path": "tools/residency_contract/schemas.py",
+              "sha256": "7f62fb7d7df07b44ea8567b53e37ab6c6c3db1ea482ecb0e97114eebd5968a6f"
+            },
+            {
+              "path": "tools/residency_contract/validation.py",
+              "sha256": "f44d3a67605314d1d994e40c19d04829ee4bfcfb4106635446f8a1865f88a963"
+            },
+            {
+              "path": "tools/residency_inventory/contract_registry.py",
+              "sha256": "4190527a5065897c42f8b5e42fc572bba6412d8083814c354e667ece47114d1c"
+            },
+            {
+              "path": "tools/residency_inventory/promotions.py",
+              "sha256": "54beed3c1decbb1e1c422972522823457c27fe40aa021de6d90389c79cfcce00"
+            },
+            {
+              "path": "tools/residency_inventory/schema.py",
+              "sha256": "2699eb2fe07da3698210b5ca05c7bb5b50c4fe838a5b9ca6ba0dea913306560f"
+            }
+          ],
+          "red_fixture": {
+          "bundle_sha256": "057a77739b46d6b40af00eec682667f30c800297c8bf5017d827596f024d88d1",
+            "command": [
+              "python3",
+              "test/residency/contract/test_generated_contract.py"
+            ],
+          "evidence_commit": "a5ce18e0cb5ab2c7467acaf629cde8155b3be950",
+          "evidence_tree": "92576dd99a80db33bd11da88584275c8b8c208c2",
+            "failure_signature": "TASK-009 residency contract generator is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-009/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-009/test.patch",
+            "patch_sha256": "2e714d47f1e9ee501d47fad011586c916b4b2ea085db58601bf0e904a00620c3",
+            "test_paths": [
+              "test/residency/contract/test_generated_contract.py"
+            ]
+          },
+        "task_base_commit": "5ea4d182e4e853d02f984eab293d9c98cc599c40",
+          "task_id": "TASK-009"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "test/residency/contract/test_catalog_public_seam.py"
+            ],
+          "commit": "fbd4d3c86d6b88c53c96bcd1eb28a066a03a9a65",
+            "result": "pass",
+          "tree": "89e3195a4a023169f7c85fd02aa21c5d7f52906b"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "bfe8305a5a42f8a20f550800046f4bec5f77b729b758402754ca66f0f3d7331e"
+            },
+            {
+              "path": "docs/api/schemas/residency/residency_profiles.schema.json",
+              "sha256": "ea7a59eba140f1c5cf6b19735092aea2972214565ca540aa4d6105278aab882f"
+            },
+            {
+              "path": "docs/research/portable-residency-capability-inventory.json",
+              "sha256": "bfc28b215486e29391ab64c0471e17edd7965b42b5f591131ad2e325c51f0739"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "54f2b8d6ebe28e06392196365da76b02d32750ee8233bb24b9861120242737a2"
+            },
+            {
+              "path": "src/cpp/include/lemon/residency/catalog.h",
+              "sha256": "5f782ff049743ac01e0a9108e83a604cf57c0f9e8f8e2cc93acfaa4b0796dc24"
+            },
+            {
+              "path": "src/cpp/include/lemon/residency/generated_contract.h",
+              "sha256": "e8e2142202711a97ed8d5b380642454a3f84292a88f30b474d35e7a2a9876b4f"
+            },
+            {
+              "path": "src/cpp/resources/residency_profiles.json",
+              "sha256": "a6dc806b5f69b6c44ec8e373c8880e0ce3f00da4a01a3388d00336d267176e42"
+            },
+            {
+              "path": "src/cpp/server/residency/catalog.cpp",
+              "sha256": "172682ffd2cdc85286a393c97be7fddcf2028ac386581a0eadda5b823469b99e"
+            },
+            {
+              "path": "src/cpp/server/residency/generated_contract.cpp",
+              "sha256": "7da4eaf16cf7a69f1e6fd28d5ec3f76a9e8b02f60f23b868a94aed25715d1b62"
+            },
+            {
+              "path": "test/cpp/test_residency_contract_catalog.cpp",
+              "sha256": "c6df80a50f6f3bf3d3afa2992688a11004111b9bc7904e0ffd4f9aaf3e5fb13d"
+            },
+            {
+              "path": "test/residency/contract/catalog_public_seam.cpp",
+              "sha256": "8cfca6e052b33659fd7b8bce386952d2dc283197e9c77f83baa680d9f51109ba"
+            },
+            {
+              "path": "test/residency/contract/generated/catalog.json",
+              "sha256": "a6dc806b5f69b6c44ec8e373c8880e0ce3f00da4a01a3388d00336d267176e42"
+            },
+            {
+              "path": "test/residency/contract/generated/schema_examples.json",
+              "sha256": "e9704aefbef5dff3cd8c75584897a3f2852862265d8dd3141f22b9d162bc0fcc"
+            },
+            {
+              "path": "test/residency/contract/test_catalog_public_seam.py",
+              "sha256": "52d21a4b5d7bdae0c4f2d92b92ff6779fcaaef1e31a4876ca74569080e42aaf0"
+            },
+            {
+              "path": "test/residency/contract/test_generated_contract.py",
+              "sha256": "c065e23cfa67b54178dd1bb96fff3c286cf6be3d2673b5e42d526e6a912bbedf"
+            },
+            {
+              "path": "test/test_residency_capability_inventory_contract_registry.py",
+              "sha256": "8ed65636d214e1bc8ffee9960ed979a993b4a5ee0c95a12d33f511bfe053b198"
+            },
+            {
+              "path": "tools/residency_contract/generator.py",
+              "sha256": "548b3932661a250e4d4605b9230c3368fe2edf3d575924b307cd7a0c05416766"
+            },
+            {
+              "path": "tools/residency_contract/schemas.py",
+              "sha256": "4b29cbf4e229de85e236197bdb5e4ac8c782697f1b0f0cd538066f9281a728b5"
+            },
+            {
+              "path": "tools/residency_inventory/contract_registry.py",
+              "sha256": "ca04945d27080021cb0e4edda0c0d7e8ba8d9ee8d043ad4960946ebaad6abf3f"
+            }
+          ],
+          "red_fixture": {
+          "bundle_sha256": "0d503482d5e45070f9ab98454ac118b04fa2e4c2f5fa0ebb53c2c5b7c5971a7d",
+            "command": [
+              "python3",
+              "test/residency/contract/test_catalog_public_seam.py"
+            ],
+          "evidence_commit": "444a0cc1441017e9a862a52b0c05cd071b3bd192",
+          "evidence_tree": "d18cab8cf695bd4c95cd7207b063b394c8299d80",
+            "failure_signature": "TASK-010 residency catalog contract is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-010/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-010/test.patch",
+            "patch_sha256": "e31b19d7f54068b3ab7fba1ddc19c79272a4465b025c26c2052999817fd3f3d1",
+            "test_paths": [
+              "test/residency/contract/catalog_public_seam.cpp",
+              "test/residency/contract/test_catalog_public_seam.py"
+            ]
+          },
+        "task_base_commit": "f225f6f59fb9ab57f15d8f4f4b04eeca7c055256",
+          "task_id": "TASK-010"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "test/residency/contract/test_explanations_public_seam.py"
+            ],
+          "commit": "42ddef5ffcf27d4f56e4fd5d431dc1f24aff3405",
+            "result": "pass",
+          "tree": "e225313b9865a4f6d2e7f694475a56aaa40d9636"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "b02e436a1e68c95b82326262d15e1d16c8e4fdec33ef36944eb1e1450dea6b69"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "0c2c009fb87875cd923f6c90ab783cb50ad1abf15fb35e073dfa97e4166d495d"
+            },
+            {
+              "path": "src/cpp/include/lemon/residency/explanations.h",
+              "sha256": "a57bd462a8dca61880ed192cf8c0c9eb6ef67400065463c1aa5c033cf1076103"
+            },
+            {
+              "path": "src/cpp/include/lemon/residency/generated_contract.h",
+              "sha256": "def4a1764639987e092ef498cf735fed2fe25e0c23e767d39ff36add4e159ccc"
+            },
+            {
+              "path": "src/cpp/server/residency/explanations.cpp",
+              "sha256": "b85dffb9f1a4e5491233f2e665bbed64e49fbe59e349868926ca5c7c44c0531a"
+            },
+            {
+              "path": "src/cpp/server/residency/generated_contract.cpp",
+              "sha256": "fc9bcfad865a8e94320d7f378493d97240e220376ed3b5b1b89851c8713040b5"
+            },
+            {
+              "path": "test/cpp/test_residency_contract_explanations.cpp",
+              "sha256": "35004f346968178143eca03b6a864e7d677f8aba671a890e60bbd497b16d23f8"
+            },
+            {
+              "path": "test/residency/contract/explanations_public_seam.cpp",
+              "sha256": "cf33576cfd1fe09858381f54f3bf60935d17fddb1e5ca9cbd0a90082bd14288f"
+            },
+            {
+              "path": "test/residency/contract/test_explanations_public_seam.py",
+              "sha256": "4daa875f277752011b569ef56193ff2441e7e588677a51ba36b5b93375b5e937"
+            },
+            {
+              "path": "test/residency/contract/test_generated_contract.py",
+              "sha256": "1d35552a08f2b1127a7ef27207b7fed5a05bc450340b452b2c0b756b76524d40"
+            },
+            {
+              "path": "tools/residency_contract/generator.py",
+              "sha256": "dc39b75f8179ade1abad4059b977abd1c9eedf760c945482f7135b7f0f8a0a61"
+            }
+          ],
+          "red_fixture": {
+          "bundle_sha256": "b6f6082eeb2e569db5b97603d025fe44a635f0a947f8877546466a9a70201421",
+            "command": [
+              "python3",
+              "test/residency/contract/test_explanations_public_seam.py"
+            ],
+          "evidence_commit": "309bd11654f0a1cc9a81ab8e51edfa12d6a78a2f",
+          "evidence_tree": "0cb9b0def447cff3c148e68de902b0e4e6503344",
+            "failure_signature": "TASK-011 residency explanation contract is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-011/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-011/test.patch",
+            "patch_sha256": "cb738c5b0999fb1f026258adcacc9309c7227c5ec085aed75899672b40793e19",
+            "test_paths": [
+              "test/residency/contract/explanations_public_seam.cpp",
+              "test/residency/contract/test_explanations_public_seam.py"
+            ]
+          },
+        "task_base_commit": "fbd4d3c86d6b88c53c96bcd1eb28a066a03a9a65",
+          "task_id": "TASK-011"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/contract/test_delivery_public_seam.py"
+            ],
+          "commit": "fdc3cec7ec20bcac1f904b5135b23b3ba3cf8b68",
+            "result": "pass",
+          "tree": "2bf439b14a3f390daecab3fba1257a1fb98764ef"
+          },
+          "outputs": [
+            {
+              "path": ".github/actions/install-lemonade-deb/action.yml",
+              "sha256": "5a77dfb702ac084acbc257c525b8e601082109a52ea88b391fa03863df76589f"
+            },
+            {
+              "path": ".github/actions/install-lemonade-server-dmg/action.yml",
+              "sha256": "a578fa22fccb862acb053799677fac3e28b9649d77ad84919fa8a9cd355c5547"
+            },
+            {
+              "path": ".github/actions/install-lemonade-server-msi/action.yml",
+              "sha256": "dd05ecd7f464412c59e3714270f393d173407932fdb06b61a46e3697f59d9b38"
+            },
+            {
+              "path": ".github/actions/smoke-test-embeddable/action.yml",
+              "sha256": "8914e5d50eecfcc90383a48d48b875f79c4ecdc3deb03e48f5a080aefacd3ba2"
+            },
+            {
+              "path": ".github/workflows/cpp_server_build_test_release.yml",
+              "sha256": "a9bc7b002829ba16ae59a3128e175fc84d1d5c17f2976ca956e025199a51fb73"
+            },
+            {
+              "path": ".github/workflows/docs_and_style.yml",
+              "sha256": "05e83e4d23d2b5f4ada08fce85a0e64d2899047058b0f99e22f5f349cb5a1c1b"
+            },
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "172eb06d0551e42651de8125bd45089d31efe12649b86b5232562ac77134f9e7"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "f9905feda9eb509988d8899667cb3bd082d555689ef7765c174d35b16fcdf579"
+            },
+            {
+              "path": "src/cpp/installer/Product.wxs.in",
+              "sha256": "3a7dad096a7f10efb055fa79a0077a4aa5b9502e47aca5388ce6ff8caa03bf6d"
+            },
+            {
+              "path": "test/residency/contract/test_delivery_public_seam.py",
+              "sha256": "3532f37317e8a7ee1b3a928b49b0049cead07ef1cb7e6f33eb2a62ae0724ed35"
+            }
+          ],
+          "red_fixture": {
+          "bundle_sha256": "9e8bfbbd51f3056d0b291369ab657f5f5a271e2c1b424464bc222b5cf026303f",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/contract/test_delivery_public_seam.py"
+            ],
+          "evidence_commit": "ca0e37fd6d97742908e3c26177288cfe1529390e",
+          "evidence_tree": "43e6a41026d93c9fe9a05d5bc93a4d73fa6131c7",
+            "failure_signature": "TASK-012 residency contract delivery wiring is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-012/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-012/test.patch",
+            "patch_sha256": "8d888a56ded4e5ab195a7933fb5c54ab87efd92d069f10c78a94a667875e3fe5",
+            "test_paths": [
+              "test/residency/contract/test_delivery_public_seam.py"
+            ]
+          },
+        "task_base_commit": "42ddef5ffcf27d4f56e4fd5d431dc1f24aff3405",
+          "task_id": "TASK-012"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/contract/test_cross_component_matrix_public_seam.py"
+            ],
+          "commit": "2b35f08ae87879f7eb58d860d7b79899ab3f07e5",
+            "result": "pass",
+          "tree": "d45f1af55a8e4e01e3324e29a42344396a7486fa"
+          },
+          "outputs": [
+            {
+              "path": ".github/actions/install-lemonade-deb/action.yml",
+              "sha256": "bb782081dddbd13751c9fe49b39f3df8a942170a5db7bf39848cf5128a8ef65d"
+            },
+            {
+              "path": ".github/actions/install-lemonade-server-dmg/action.yml",
+              "sha256": "7973da72246d2042b216d1a6217e641fc6d57f13ee8d847f2a193e9a68c6c49b"
+            },
+            {
+              "path": ".github/actions/install-lemonade-server-msi/action.yml",
+              "sha256": "329e76a65e3b40e0549974da82d334f33ec1439dd8c86bc10b141ec25ed46ad4"
+            },
+            {
+              "path": ".github/actions/smoke-test-embeddable/action.yml",
+              "sha256": "1eb688b2c4086aad8a196588ce6573cb0aac82f1021d9e49ad34cb6b1351f39d"
+            },
+            {
+              "path": ".github/workflows/cpp_server_build_test_release.yml",
+              "sha256": "40c2e9d708b25ac95c49a2de3980562c0f1723b10fccc587e64faa4d86044391"
+            },
+            {
+              "path": ".github/workflows/docker-build-smoke-test.yml",
+              "sha256": "555c65ed9a8a2128ac0739c597cfc85782a5f0a63ed0af5aa5f61a608390d4e7"
+            },
+            {
+              "path": ".github/workflows/docs_and_style.yml",
+              "sha256": "e20a248176c15c8f6def91911f21c4d8a5c60cb6fc829048d703a32130cd661f"
+            },
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "6e0154d17504f202c02c30c390bd5bb434e21aca98b49770f07aec825d37f2b0"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "d43032296ba0d37ce42c7c2b48ab8cc5eb9512762109b675f884ff04e4a65303"
+            },
+            {
+              "path": "test/cpp/test_residency_contract_matrix.cpp",
+              "sha256": "c3de0ad0cedb857bf02acbab40ef0f2b6b2aac412fa868511bdf7cea91a15cfb"
+            },
+            {
+              "path": "test/residency/contract/test_cross_component_matrix_public_seam.py",
+              "sha256": "c353711f8d825b6b137d5535b173c40036512687d70f75e3fd2ae5690cfd8de7"
+            }
+          ],
+          "red_fixture": {
+          "bundle_sha256": "c154eebe7f2fb9c197f7c9f5e486eb23a2a1a3a357631948187e3dd2e3fa6d2d",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/contract/test_cross_component_matrix_public_seam.py"
+            ],
+          "evidence_commit": "df5ba71cb82376340709a440ad1d2c6f596dade8",
+          "evidence_tree": "97fd0e61d9cb4feb6bf514ccb7e1fd4ade9c2dfe",
+            "failure_signature": "TASK-013 residency cross-component matrix is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-013/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-013/test.patch",
+            "patch_sha256": "54619de2f3ecdc01c4a56fab82048028c0e36863ad9105286b6db328a03cfdcb",
+            "test_paths": [
+              "test/cpp/test_residency_contract_matrix.cpp",
+              "test/residency/contract/test_cross_component_matrix_public_seam.py"
+            ]
+          },
+        "task_base_commit": "fdc3cec7ec20bcac1f904b5135b23b3ba3cf8b68",
+          "task_id": "TASK-013"
+        }
+      ],
+      "task_ids": [
+        "TASK-008",
+        "TASK-009",
+        "TASK-010",
+        "TASK-011",
+        "TASK-012",
+        "TASK-013"
+      ]
+    },
+    {
+      "phase": 2,
+      "phase_checkpoint_commit": "fe36dc364c94bc9d0e401ef5ba3ed979c858c395",
+      "phase_checkpoint_tree": "e41c06b64500f71357bb3af7e237058c1f8e9ff4",
+      "record_digest": "60c1f808141c4e6a2efe1f341f908ac16dc6754568f8c98e74bcebbda19f2810",
+      "task_evidence": [
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task014_durable_process_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "commit": "e8ddc859387fdff11a9452d60a7e4f1b133537bd",
+            "result": "pass",
+            "tree": "c69f333f16d27c9ebbb6e1e14167b6285e54e784"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "e1fd87c0ad89659ed675bb353d5834a7df56a32d90b7228cc82f820d137083fe"
+            },
+            {
+              "path": "CONTEXT.md",
+              "sha256": "e76bb06da79fc6f1bf9cf74526063148608167a31ef6b138b323aeda52a2cd5b"
+            },
+            {
+              "path": "docs/research/residency-prototype-results/sha256/c004b79e78604e293ba1eaa0daede04f92c86b07d36738825dc61d2a911aafd7.json",
+              "sha256": "c004b79e78604e293ba1eaa0daede04f92c86b07d36738825dc61d2a911aafd7"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "6b27a7860a2b208c9a1bd7b24e46c611dbca2efd568009016e10b60b7b4318e5"
+            },
+            {
+              "path": "test/cpp/test_residency_prototype_task014.cpp",
+              "sha256": "01a8449f392109c04c2ec7defda931eb3750b6f7026052916ad23c4115c7f080"
+            },
+            {
+              "path": "test/residency/prototypes/result_contract.py",
+              "sha256": "0ed023086f4d40938313dbe8d4a34821b70d445e38ecb067e7aa4f6a87d21714"
+            },
+            {
+              "path": "test/residency/prototypes/test_task014_durable_process_public_seam.py",
+              "sha256": "167dc6dde42371be3f34446e4d0b0aed20c4fcd51489e76206ab9db5cdb2d495"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "a7f297e4c8d5f3ba3ef73767233a30f66318239cf63f50f85d6afbb0040c7a72",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task014_durable_process_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "evidence_commit": "1e499675635667d30894e33492398e087f4b3c61",
+            "evidence_tree": "00430a6e634ad4ab9635a76ab4b1a1232425998e",
+            "failure_signature": "TASK-014 durable-root and process-ownership prototype is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-014/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-014/test.patch",
+            "patch_sha256": "df340e294a5c3a8a32ed6005160ac83560f73d932f10c337a43362fbb856b67c",
+            "test_paths": [
+              "test/residency/prototypes/test_task014_durable_process_public_seam.py"
+            ]
+          },
+          "task_base_commit": "63619c3cc45549fd277d0a83802074b54b9f4c24",
+          "task_id": "TASK-014"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task015_hatchery_attribution_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "commit": "b9010857c442ee4108c1a0b2215dc03cecabb770",
+            "result": "pass",
+            "tree": "23035e3182ece7e1d677d1b9ccc7f69ec393607b"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "33b613e3f75513af4ccf4e1004e794b4af69640a13de0064aad432e447a83297"
+            },
+            {
+              "path": "docs/research/residency-prototype-results/sha256/04537eee32c3e78034e5b4450a969f4e32b76ad534e68f64d9dc90e50d5beca6.json",
+              "sha256": "04537eee32c3e78034e5b4450a969f4e32b76ad534e68f64d9dc90e50d5beca6"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "49f66828d1cd78c6918f9b08f993e7d3ec427209be2656218fc36505209de8c9"
+            },
+            {
+              "path": "test/cpp/test_residency_prototype_task015.cpp",
+              "sha256": "6273ba0ae4ac07c03c1a3243d3eefccaed3f189f979ac7e0ac685a9cd2552592"
+            },
+            {
+              "path": "test/residency/prototypes/test_task015_hatchery_attribution_public_seam.py",
+              "sha256": "1657bf7cc781fd00a0250d153443fd0582b692bad2e07bf56a38047578b6f283"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "603eeaa6296a68b44aa9b3a3e6a7764c6d831a919b7abf2e67f0256fb0f1811a",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task015_hatchery_attribution_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "evidence_commit": "99b7d72b0879aef15f05fcce4eb61c6435a8d557",
+            "evidence_tree": "55b0d3495dbe0d62245682dbce2f39686fc3ff78",
+            "failure_signature": "TASK-015 Hatchery causal attribution prototype is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-015/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-015/test.patch",
+            "patch_sha256": "9fed979afcdcc2cd3bd071d502493ef2f7f3f5b0638b155b0ee22d3921485caa",
+            "test_paths": [
+              "test/residency/prototypes/test_task015_hatchery_attribution_public_seam.py"
+            ]
+          },
+          "task_base_commit": "e8ddc859387fdff11a9452d60a7e4f1b133537bd",
+          "task_id": "TASK-015"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task016_llamacpp_rocm_sizing_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "commit": "2435ada864f4d801bef9411356ae32f261826d8d",
+            "result": "pass",
+            "tree": "14a38176c52ecec0145106149dbbd45c3de04ca7"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "7a76c2f1ebd20a3b9ecaf006475ea3f6dc537253a9fb0af4ba943191811c2d1f"
+            },
+            {
+              "path": "docs/research/residency-prototype-results/sha256/30ad03518ea48b1be9de20f99f93e94327f5c2f9a47a3c31de6c90d65f1b8e98.json",
+              "sha256": "30ad03518ea48b1be9de20f99f93e94327f5c2f9a47a3c31de6c90d65f1b8e98"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "a1472f90bc6d43876250f3b6b7b32f657ae4834ecb3d38721ff06f1a8cc79fc2"
+            },
+            {
+              "path": "test/cpp/test_residency_prototype_task016.cpp",
+              "sha256": "eb8e01ab8b216b5e8c53eb73d0773730a62743123d2d02b78f5aa17f7b96e25e"
+            },
+            {
+              "path": "test/residency/prototypes/test_task016_llamacpp_rocm_sizing_public_seam.py",
+              "sha256": "9565ca44aa413f98b3054b4bcd685b876333da2d5c3805490cccf710e11b0f02"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "8f9b1f6c98420227cdc165e77258c88e577ae16d9ee5d7f3fdb52908117d7df1",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task016_llamacpp_rocm_sizing_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "evidence_commit": "552475b5246da57a546ebd31229e9aea57456b2d",
+            "evidence_tree": "52cc96be0603e249dafc959ac45dd1eeb4ec8ae5",
+            "failure_signature": "TASK-016 pure-offline llama.cpp/ROCm sizing prototype is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-016/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-016/test.patch",
+            "patch_sha256": "c49eaf5c7f2851e0ff2cbf19fa79902f5d5d2a11ebee130febe651e82be6d791",
+            "test_paths": [
+              "test/residency/prototypes/test_task016_llamacpp_rocm_sizing_public_seam.py"
+            ]
+          },
+          "task_base_commit": "b9010857c442ee4108c1a0b2215dc03cecabb770",
+          "task_id": "TASK-016"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task017_llamacpp_soft_release_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "commit": "67e4c3ae45ebf3caecb47c5058f005b28cfd15fe",
+            "result": "pass",
+            "tree": "f3378dcd4d95a40a41b80f5b2979d7e0572cbeac"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "751bf9b08a5c295ff24cedb5e65392064defdcce9dda66348bc774d6fba279e5"
+            },
+            {
+              "path": "docs/research/residency-prototype-results/sha256/2e97cd2e1c9aca89b223e97344d30f81f8ba53639b25cf7240a91daf0a1135fe.json",
+              "sha256": "2e97cd2e1c9aca89b223e97344d30f81f8ba53639b25cf7240a91daf0a1135fe"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "881241ccdaaa184709b03e824e2ed038aeef6e83b47897b57fa6913d442cb18e"
+            },
+            {
+              "path": "test/cpp/test_residency_prototype_task017.cpp",
+              "sha256": "c9dfc7d88b47fef2c0831d0238b4337cb26ab2152e11d66b472f33e4bc2512be"
+            },
+            {
+              "path": "test/residency/prototypes/test_task017_llamacpp_soft_release_public_seam.py",
+              "sha256": "6d7e71764497896d06c302642efa381ccd215f59782ea1363a8ec9ad382981da"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "b3c962da6dd995a2a0ed88e0a2e75acc34f049bf37ee090b04434a1dfbfc6e90",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task017_llamacpp_soft_release_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "evidence_commit": "e59811573c3ad46d591b2107c8261dbd10c7e983",
+            "evidence_tree": "2f5ea1e380a82fa8b89696ef2075ec3723eabd1f",
+            "failure_signature": "TASK-017 llama.cpp soft-release prototype is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-017/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-017/test.patch",
+            "patch_sha256": "535b32586abcd5789c6bde69045a0acc002080d2812584781d8e9381eb6e7f2d",
+            "test_paths": [
+              "test/residency/prototypes/test_task017_llamacpp_soft_release_public_seam.py"
+            ]
+          },
+          "task_base_commit": "2435ada864f4d801bef9411356ae32f261826d8d",
+          "task_id": "TASK-017"
+        },
+        {
+          "fallback_state": {
+            "authority": "legacy_runtime",
+            "status": "active"
+          },
+          "green_checkpoint": {
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task018_flm_service_membership_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "commit": "a07f518a9afaf73571eef87b46a657306c3a13bf",
+            "result": "pass",
+            "tree": "20a5a2aeb2021a749f81c203f2c105890e4330b8"
+          },
+          "outputs": [
+            {
+              "path": "CMakeLists.txt",
+              "sha256": "11a915a345b32634f122b69bc354d874383622e78cd216e4259bd16fb39dffc1"
+            },
+            {
+              "path": "docs/research/residency-prototype-results/sha256/51c9923d551ffc5187f21ed2e823bbcb9cd9f018cca5f9ac4a58184c4b411a9f.json",
+              "sha256": "51c9923d551ffc5187f21ed2e823bbcb9cd9f018cca5f9ac4a58184c4b411a9f"
+            },
+            {
+              "path": "plan/architecture-portable-residency-1.md",
+              "sha256": "607a1322d0bee19c7b56301fdb50472ba6cc29c89c6f6ce2de55f981bc3411a1"
+            },
+            {
+              "path": "test/cpp/test_residency_prototype_task018.cpp",
+              "sha256": "d8d115a4e88dd0af628fda5b97539aa076380fd83cb099750ee97d93fa9010c0"
+            },
+            {
+              "path": "test/residency/prototypes/test_replay_modes_public_seam.py",
+              "sha256": "4d8ceae8b514eebffdd4efc35acd3f0ce22728bd60ea3482dfad2f79ba397f2a"
+            },
+            {
+              "path": "test/residency/prototypes/test_task018_flm_service_membership_public_seam.py",
+              "sha256": "a9247350e8ac82790a0cb3a3d103054447e910418bc8d8d920ae175955831065"
+            }
+          ],
+          "red_fixture": {
+            "bundle_sha256": "ab522be3529389912235ec2720801ae6e002eda8e4d47d19d56206d22b7a6835",
+            "command": [
+              "python3",
+              "-S",
+              "test/residency/prototypes/test_task018_flm_service_membership_public_seam.py",
+              "--attest-recorded-observation"
+            ],
+            "evidence_commit": "23e2d828cdd7f2d3e393f451c8c760c7bcac431a",
+            "evidence_tree": "b7ae30bc8d303bc3b6cefb4c012b5bac6a38ea75",
+            "failure_signature": "TASK-018 FLM service-membership and ownership prototype is unavailable",
+            "metadata_path": "plan/evidence/red-fixtures/TASK-018/result.json",
+            "patch_path": "plan/evidence/red-fixtures/TASK-018/test.patch",
+            "patch_sha256": "0e92b865d8a984746eef154f0ded6b6cc8de49eff593af690370fc199b2f6007",
+            "test_paths": [
+              "test/residency/prototypes/test_task018_flm_service_membership_public_seam.py"
+            ]
+          },
+          "task_base_commit": "67e4c3ae45ebf3caecb47c5058f005b28cfd15fe",
+          "task_id": "TASK-018"
+        }
+      ],
+      "task_ids": [
+        "TASK-014",
+        "TASK-015",
+        "TASK-016",
+        "TASK-017",
+        "TASK-018"
+      ]
+    }
+  ],
+  "pre_handoff_records": [
+    {
+      "checkpoint_commit": "915f85018f37e1cb5c580f004fa2ce2ff1905148",
+      "checkpoint_tree": "5a2f5f8b54922afe3538b0fcb746b89036c95ba8",
+      "classification": "research_refresh",
+      "fallback_state": {
+        "authority": "legacy_runtime",
+        "status": "active"
+      },
+      "outputs": [
+        {
+          "path": "docs/research/portable-residency-capability-inventory.json",
+          "sha256": "fd1c6ea3380a816480fb0c10ada4ffbbb027958ae3168f6c819ddf81a801eb30"
+        }
+      ],
+      "source_relation": {
+        "implementation_base_commit": "0e5b4ad66cc38805a47a65a2bdc8a557d9cbaefb",
+        "kind": "implementation_base_ancestor"
+      },
+      "task_id": "TASK-001",
+      "validation_results": [
+        {
+          "command": [
+            "python3",
+            "tools/validate_residency_capability_inventory.py"
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "checkpoint_commit": "915f85018f37e1cb5c580f004fa2ce2ff1905148",
+      "checkpoint_tree": "5a2f5f8b54922afe3538b0fcb746b89036c95ba8",
+      "classification": "research_refresh",
+      "fallback_state": {
+        "authority": "legacy_runtime",
+        "status": "active"
+      },
+      "outputs": [
+        {
+          "path": "docs/research/portable-residency-capability-inventory.json",
+          "sha256": "fd1c6ea3380a816480fb0c10ada4ffbbb027958ae3168f6c819ddf81a801eb30"
+        },
+        {
+          "path": "tools/residency_inventory/source.py",
+          "sha256": "cca8350b2579ad56d2ea56a0b9863fef082761390fe478628fe8cca5366dab76"
+        }
+      ],
+      "source_relation": {
+        "implementation_base_commit": "0e5b4ad66cc38805a47a65a2bdc8a557d9cbaefb",
+        "kind": "implementation_base_ancestor"
+      },
+      "task_id": "TASK-002",
+      "validation_results": [
+        {
+          "command": [
+            "python3",
+            "tools/validate_residency_capability_inventory.py"
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "checkpoint_commit": "915f85018f37e1cb5c580f004fa2ce2ff1905148",
+      "checkpoint_tree": "5a2f5f8b54922afe3538b0fcb746b89036c95ba8",
+      "classification": "research_refresh",
+      "fallback_state": {
+        "authority": "legacy_runtime",
+        "status": "active"
+      },
+      "outputs": [
+        {
+          "path": "test/test_residency_capability_inventory_source.py",
+          "sha256": "2957171b2c21e6dc088c10933f80306657c78bc2da4eb4449db9fdec9528429b"
+        }
+      ],
+      "source_relation": {
+        "implementation_base_commit": "0e5b4ad66cc38805a47a65a2bdc8a557d9cbaefb",
+        "kind": "implementation_base_ancestor"
+      },
+      "task_id": "TASK-003",
+      "validation_results": [
+        {
+          "command": [
+            "python3",
+            "-m",
+            "unittest",
+            "-q",
+            "test.test_residency_capability_inventory_source"
+          ],
+          "result": "pass"
+        }
+      ]
+    },
+    {
+      "checkpoint_commit": "915f85018f37e1cb5c580f004fa2ce2ff1905148",
+      "checkpoint_tree": "5a2f5f8b54922afe3538b0fcb746b89036c95ba8",
+      "classification": "research_refresh",
+      "fallback_state": {
+        "authority": "legacy_runtime",
+        "status": "active"
+      },
+      "outputs": [
+        {
+          "path": "docs/research/hatchery-campaign-parameters.md",
+          "sha256": "9ba5b08b239dc0fb6edd1198aafc33c8909164dca4909510d479d3274655adcc"
+        },
+        {
+          "path": "docs/research/portable-residency-capability-matrix.md",
+          "sha256": "2abea1d3e378c7c76ac58d1e21b2e21200dd6da0fb0513ba4d047863fc462cba"
+        }
+      ],
+      "source_relation": {
+        "implementation_base_commit": "0e5b4ad66cc38805a47a65a2bdc8a557d9cbaefb",
+        "kind": "implementation_base_ancestor"
+      },
+      "task_id": "TASK-004",
+      "validation_results": [
+        {
+          "command": [
+            "python3",
+            "tools/validate_residency_capability_inventory.py",
+            "--render"
+          ],
+          "result": "pass"
+        }
+      ]
+    }
+  ],
+  "research_closure": {
+    "baseline_commit": "a505bbc702cc1fcd44ef73c44defabc98c36d505",
+    "baseline_tree": "ab4933415358c32ab2e912f472e3361542170fbb"
+  },
+  "schema": "portable_residency_implementation_handoff/v1",
+  "scout_runs": [
+    {
+      "commit": "c4783e47fd7b781824a5080f796c1ebb16994b25",
+      "id": "implementation-base-source-scout",
+      "inputs": [
+        {
+          "path": "src/cpp/include/lemon/backends/install_staging.h",
+          "sha256": "5aac0b54db5a377bb7e4e0a9adb871b9179943a16c5e76e4586e0b3af93d8a32"
+        },
+        {
+          "path": "src/cpp/include/lemon/router.h",
+          "sha256": "811f6adbea8497c2ecb55258ca9d469940cdc9ec806e51b589a19ff8c802493f"
+        },
+        {
+          "path": "src/cpp/include/lemon/backends/backend_ops.h",
+          "sha256": "108747ce268939151bb9db0a9cd57bfa706d5f5f51e9965156e10f7b5131033c"
+        },
+        {
+          "path": "src/cpp/include/lemon/runtime_config.h",
+          "sha256": "2e71cc4f7b58cea71b07b7d1d268774b4755578c83626f89b056106d3a09584e"
+        },
+        {
+          "path": "src/cpp/include/lemon/utils/process_manager.h",
+          "sha256": "735346e564f435a5d427f2aaaf3586bb0344bb7f8635197cc6797646f429298e"
+        },
+        {
+          "path": "src/cpp/include/lemon/wrapped_server.h",
+          "sha256": "86ea156341e5bdab7cfeb8163f1f8eff767ae9e67ce95cd9094d18e18b5bce63"
+        },
+        {
+          "path": "src/cpp/server/backends/backend_registry.cpp",
+          "sha256": "ce0bc134dfb621659cab995d0e5bcfd1fa0700427fa3605bed8ae2337d44d426"
+        },
+        {
+          "path": "src/cpp/server/backends/backend_utils.cpp",
+          "sha256": "35f195085ff50d495771082a9ee5ce4deb8b2b7ba0dbbb906f89d5e4cf80e3f3"
+        },
+        {
+          "path": "src/cpp/server/eviction_engine.cpp",
+          "sha256": "b3893b209476c562d2cde4559b2430202b3e5bce09deecfb322a40b7ead41de5"
+        },
+        {
+          "path": "src/cpp/server/global_vram_monitor.cpp",
+          "sha256": "747a6083e8ee4b8c3133da387bf474b84d24e97cd1222a6bd597c283d961115d"
+        },
+        {
+          "path": "src/cpp/server/gpu_memory_planner.cpp",
+          "sha256": "7ba8ff406cb7060cfc7178b2ef1f79c1d01a320f98a163cf4633df4ccf84c48b"
+        },
+        {
+          "path": "src/cpp/server/router.cpp",
+          "sha256": "82e002c17ecb575dccf838c5a6e1755016dab3a16918acab1ab4c6252e309cca"
+        },
+        {
+          "path": "src/cpp/server/server.cpp",
+          "sha256": "3e541f333c44c71017d4375f9af14529287c653b1b042286ae4597c2638e0ca4"
+        },
+        {
+          "path": "test/cpp/test_routing_helper_reconcile.cpp",
+          "sha256": "d4505318247133e0511e42af4d662d7900f072a1334760db0c00d1329ba2c5d8"
+        }
+      ],
+      "outputs": [
+        {
+          "path": "plan/evidence/phase-0/stable-source-scout.json",
+          "sha256": "7509ef2796c256e436502ce6360ba1361d0f8f8520ebab932534cb06d1f9c1b9"
+        },
+        {
+          "path": "test/test_residency_implementation_base_scout.py",
+          "sha256": "b7e298bb0e2df7429116e61817dc9bbb64f44aca5216ae7fbaf5341c7d8adf8c"
+        }
+      ],
+      "tree": "e3b7510679a28ce489582883cc7d0eec97e1a69e"
+    }
+  ],
+  "source_seam_dispositions": [
+    {
+      "disposition": "reused",
+      "id": "artifact_install_commit",
+      "path": "src/cpp/include/lemon/backends/install_staging.h",
+      "symbol": "commit_staged_install"
+    },
+    {
+      "disposition": "adapted",
+      "id": "artifact_pull_import_delete_cleanup",
+      "path": "src/cpp/server/server.cpp",
+      "symbol": "void Server::handle_pull("
+    },
+    {
+      "disposition": "reused",
+      "id": "backend_ops_dispatch",
+      "path": "src/cpp/server/backends/backend_registry.cpp",
+      "symbol": "const BackendOps* ops_for("
+    },
+    {
+      "disposition": "adapted",
+      "id": "backend_process_lifecycle_hooks",
+      "path": "src/cpp/include/lemon/wrapped_server.h",
+      "symbol": "consume_process_handle_for_cleanup"
+    },
+    {
+      "disposition": "adapted",
+      "id": "configuration_and_legacy_keys",
+      "path": "src/cpp/include/lemon/runtime_config.h",
+      "symbol": "max_gpu_memory_occupancy_gb"
+    },
+    {
+      "disposition": "retained",
+      "id": "existing_residency_tests",
+      "path": "test/cpp/test_routing_helper_reconcile.cpp",
+      "symbol": "test_reclaim_rearms_when_rescued_before_commit"
+    },
+    {
+      "disposition": "replaced",
+      "id": "fork_plan_gpu_memory_admission",
+      "path": "src/cpp/server/gpu_memory_planner.cpp",
+      "symbol": "GpuMemoryAdmissionPlan plan_gpu_memory_admission("
+    },
+    {
+      "disposition": "adapted",
+      "id": "process_ownership_and_release",
+      "path": "src/cpp/include/lemon/utils/process_manager.h",
+      "symbol": "struct ProcessHandle"
+    },
+    {
+      "disposition": "adapted",
+      "id": "public_api_route_mappings",
+      "path": "src/cpp/server/server.cpp",
+      "symbol": "auto register_post ="
+    },
+    {
+      "disposition": "reused",
+      "id": "registry_artifact_selection",
+      "path": "src/cpp/include/lemon/backends/backend_ops.h",
+      "symbol": "select_checkpoint_files"
+    },
+    {
+      "disposition": "replaced",
+      "id": "router_eviction_and_retry",
+      "path": "src/cpp/server/router.cpp",
+      "symbol": "void Router::evict_server("
+    },
+    {
+      "disposition": "replaced",
+      "id": "stable_eviction_engine",
+      "path": "src/cpp/server/eviction_engine.cpp",
+      "symbol": "void EvictionEngine::evaluate_servers("
+    },
+    {
+      "disposition": "replaced",
+      "id": "stable_global_vram_monitor",
+      "path": "src/cpp/server/global_vram_monitor.cpp",
+      "symbol": "void GlobalVramMonitor::monitor_loop()"
+    }
+  ],
+  "stable_release": {
+    "local_ref": "refs/heads/upstream-stable",
+    "local_ref_commit": "93aac619a9df474ae1782f4bd45a0a147d6dd4b5",
+    "origin_ref": "refs/remotes/origin/upstream-stable",
+    "origin_ref_commit": "93aac619a9df474ae1782f4bd45a0a147d6dd4b5",
+    "peeled_commit": "93aac619a9df474ae1782f4bd45a0a147d6dd4b5",
+    "release_url": "https://github.com/lemonade-sdk/lemonade/releases/tag/v11.6.0",
+    "tag": "v11.6.0",
+    "tag_object": null
+  }
+}

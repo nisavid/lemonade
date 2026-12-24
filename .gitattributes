@@ -2,3 +2,5 @@
 # Recorded on Windows runners and committed from Linux ones.
 docs/api/*.md text eol=lf
 docs/tools/api_examples_cache.json text eol=lf
+src/cpp/include/lemon/residency/journal.h text eol=lf
+src/cpp/server/residency/journal.cpp text eol=lf

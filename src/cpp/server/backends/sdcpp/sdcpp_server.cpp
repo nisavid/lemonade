@@ -266,8 +266,10 @@ InstallParams SDServer::get_install_params(const std::string& backend, const std
     }
 
     if (resolved_backend == "metal") {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
         params.filename = "sd-" + short_version + "-bin-Darwin-macOS-*-arm64.zip";
+#else
+        throw std::runtime_error("Metal sd.cpp backend is currently supported only on Apple Silicon macOS");
 #endif
     } else if (is_rocm_backend(resolved_backend)) {
         std::string target_arch = SystemInfo::get_rocm_arch();
@@ -335,6 +337,19 @@ SDServer::SDServer(const std::string& log_level, ModelManager* model_manager, Ba
     LOG(DEBUG, "SDServer") << "Created with log_level=" << log_level << std::endl;
 }
 
+std::string SDServer::selected_backend(const RecipeOptions& options) const {
+    std::string backend = options.string_option("sd-cpp_backend").value_or("");
+    if (backend.empty()) {
+        auto supported = SystemInfo::get_supported_backends("sd-cpp");
+        backend = supported.backends.empty() ? "cpu" : supported.backends[0];
+    }
+    return backend;
+}
+
+DeviceType SDServer::effective_device(const RecipeOptions& options) const {
+    return sdcpp::device_for_backend(resolve_sdcpp_backend(selected_backend(options)));
+}
+
 void SDServer::load(const std::string& model_name,
                     const ModelInfo& model_info,
                     const RecipeOptions& options,
@@ -342,24 +357,14 @@ void SDServer::load(const std::string& model_name,
     LOG(INFO, "SDServer") << "Loading model: " << model_name << std::endl;
     LOG(DEBUG, "SDServer") << "Per-model settings: " << options.to_log_string() << std::endl;
 
-    std::string backend = options.string_option("sd-cpp_backend").value_or("");
-    if (backend.empty()) {
-        auto supported = SystemInfo::get_supported_backends("sd-cpp");
-        backend = supported.backends.empty() ? "cpu" : supported.backends[0];
-    }
+    std::string backend = selected_backend(options);
     std::string resolved_backend = resolve_sdcpp_backend(backend);
     std::string sdcpp_args = options.string_option("sdcpp_args").value_or("");
     const std::string selected_device = options.get_option("sd-cpp_device");
 
     RuntimeConfig::validate_backend_choice("sdcpp", backend);
 
-    // Update device type based on the actual backend selected.
-    // The descriptor defaults sd-cpp to CPU; rocm/vulkan/metal/cuda variants are GPU backends.
-    if (backend == "rocm" || backend == "vulkan" || backend == "metal" || backend == "cuda") {
-        device_type_ = DEVICE_GPU;
-    } else {
-        device_type_ = DEVICE_CPU;
-    }
+    device_type_ = sdcpp::device_for_backend(resolved_backend);
 
     backend_manager_->install_backend(sdcpp::spec()->recipe, backend, false, nullptr, load_cancel_flag());
 

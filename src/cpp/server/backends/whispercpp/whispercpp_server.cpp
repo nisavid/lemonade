@@ -82,6 +82,14 @@ WhisperServer::~WhisperServer() {
     }
 }
 
+DeviceType WhisperServer::effective_device(const RecipeOptions& options) const {
+    return whispercpp::device_for_backend(options.get_option("whispercpp_backend"));
+}
+
+SlotPolicy WhisperServer::effective_slot_policy(const RecipeOptions& options) const {
+    return whispercpp::slot_policy_for_backend(options.get_option("whispercpp_backend"));
+}
+
 InstallParams WhisperServer::get_install_params(const std::string& backend, const std::string& version) {
     InstallParams params;
 
@@ -184,13 +192,7 @@ void WhisperServer::load(const std::string& model_name,
 
     // Update device type based on the actual backend selected.
     // The descriptor defaults whispercpp to CPU; npu/vulkan variants use different devices.
-    if (whispercpp_backend == "npu") {
-        device_type_ = DEVICE_NPU;
-    } else if (whispercpp_backend == "vulkan" || whispercpp_backend == "metal") {
-        device_type_ = DEVICE_GPU;
-    } else {
-        device_type_ = DEVICE_CPU;
-    }
+    device_type_ = whispercpp::device_for_backend(whispercpp_backend);
 
     backend_manager_->install_backend(whispercpp::spec()->recipe, whispercpp_backend);
 

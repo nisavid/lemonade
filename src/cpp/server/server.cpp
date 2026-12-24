@@ -7,6 +7,7 @@
 
 #include "lemon/backend_manager.h"
 #include "lemon/backends/backend_utils.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/cloud_provider_registry.h"
 #include "lemon/jobs/job_manager.h"
 #include "lemon/model_manager.h"
@@ -19,7 +20,9 @@
 #include "lemon/server/job_ops.h"
 #include "lemon/server/model_json.h"
 #include "lemon/server/model_loader.h"
+#include "lemon/server/pin_service.h"
 #include "lemon/server/request_middleware.h"
+#include "lemon/server/residency_profiling_gate.h"
 #include "lemon/server/route_registry.h"
 #include "lemon/server/router_dispatch.h"
 #include "lemon/server/web_ui.h"
@@ -167,6 +170,7 @@ void register_openai_images_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_lemonade_models_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_openai_models_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_lemonade_load_routes(RouteRegistry& registry, ServerContext& ctx);
+void register_lemonade_pins_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_lemonade_downloads_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_lemonade_inference_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_lemonade_backends_routes(RouteRegistry& registry, ServerContext& ctx);
@@ -224,7 +228,11 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
 
     router_ = std::make_unique<Router>(config_.get(),
                                        model_manager_.get(),
-                                       backend_manager_.get());
+                                       backend_manager_.get(),
+                                       [this]() {
+                                           return metrics_platform_->get_vram_usage_gb(
+                                               config_->enable_dgpu_gtt());
+                                       });
     router_->set_cloud_registry(cloud_registry_.get());
 
     // When a router collection is added, edited, or removed (via the API or an
@@ -235,13 +243,14 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
 
     // Reconcile once at startup so a helper loaded before the first policy
     // change still validates against an authoritative set (see
-    // Router::load_model). The helper set and its generation come from one
+    // Router::load_prepared_model). The helper set and its generation come from one
     // published snapshot, so they cannot disagree the way two separate reads
     // could.
     model_manager_->notify_models_changed();
 
     model_manager_->on_model_updated([this](const std::string& model_name) {
         if (router_ && router_->is_model_loaded(model_name)) {
+            if (pins_ && pins_->reload_updated_model(model_name)) return;
             LOG(INFO, "Server") << "Evicting updated model from memory: " << model_name << std::endl;
             router_->unload_model(model_name);
         }
@@ -249,7 +258,9 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
 
     metrics_platform_ = create_metrics_platform();
     model_json_ = std::make_unique<ModelJson>(model_manager_.get(), router_.get());
-    model_loader_ = std::make_unique<ModelLoader>(router_.get(), model_manager_.get());
+    pins_ = std::make_unique<PinService>(router_.get(), model_manager_.get(), config_.get(),
+                                         config_dir_);
+    model_loader_ = std::make_unique<ModelLoader>(router_.get(), model_manager_.get(), pins_.get());
     downloads_ = std::make_unique<DownloadManager>();
     backend_manager_->set_download_manager(downloads_.get());
 
@@ -259,6 +270,7 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
     ctx_.cloud_registry = cloud_registry_.get();
     ctx_.metrics = metrics_platform_.get();
     ctx_.model_json = model_json_.get();
+    ctx_.pins = pins_.get();
     ctx_.model_loader = model_loader_.get();
     ctx_.downloads = downloads_.get();
 
@@ -279,6 +291,7 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
     register_lemonade_models_routes(*registry_, ctx_);
     register_openai_models_routes(*registry_, ctx_);
     register_lemonade_load_routes(*registry_, ctx_);
+    register_lemonade_pins_routes(*registry_, ctx_);
     register_lemonade_downloads_routes(*registry_, ctx_);
     register_lemonade_inference_routes(*registry_, ctx_);
     register_lemonade_backends_routes(*registry_, ctx_);
@@ -295,8 +308,12 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
     middleware_ = std::make_unique<RequestMiddleware>(config_.get(), registry_.get());
     ctx_.middleware = middleware_.get();
     web_ui_ = std::make_unique<WebUi>(ctx_);
+    profiling_gate_ = std::make_unique<ResidencyProfilingGate>(
+        *router_, residency::ProfilingTransactionOptions{},
+        [this]() { return listener_->lifecycle_changing(); });
+    ctx_.profiling_gate = profiling_gate_.get();
     listener_ = std::make_unique<HttpListener>(
-        config_.get(), router_.get(),
+        config_.get(), router_.get(), profiling_gate_.get(),
         [this](httplib::Server& server) {
             middleware_->install(server);
             registry_->apply(server);
@@ -307,6 +324,7 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
 
     refresh_model_source();
     start_model_cache_warmup();
+    pins_->start_restore();
 }
 
 Server::~Server() {
@@ -354,6 +372,15 @@ void Server::start_model_cache_warmup() {
             LOG(DEBUG, "Server") << "Warming model list cache..." << std::endl;
             model_manager_->snapshot();
             LOG(DEBUG, "Server") << "Model list cache warmup complete" << std::endl;
+            const auto bindings = backends::llamacpp::executable_bindings();
+            for (const auto& [key, entry] : bindings->entries()) {
+                if (entry.state != backends::llamacpp::BindingState::Unbound &&
+                    !model_manager_->is_cache_key(key)) {
+                    LOG(WARNING, "Server") << "llama.cpp executable binding in "
+                                           << entry.source << " names no known model: '"
+                                           << key << "'" << std::endl;
+                }
+            }
         } catch (const std::exception& e) {
             LOG(WARNING, "Server") << "Model list cache warmup failed: " << e.what() << std::endl;
         } catch (...) {
@@ -404,9 +431,20 @@ void Server::run() {
 }
 
 void Server::stop() {
+    if (!profiling_gate_->shut_down()) {
+        // Cleanup needs the Router that this thread's own capture holds, so the serving
+        // thread does it once the capture returns.
+        LOG(WARNING, "Server") << "Shutdown requested by the profiling capture thread; "
+                                  "cleanup is deferred" << std::endl;
+        set_shutdown_requested(true);
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(stop_mutex_);
     model_source_monitor_->stop();
-    if (listener_->stop()) {
+    const bool was_running = listener_->stop();
+    pins_->stop();
+    if (was_running) {
         job_manager_->shutdown();
         LOG(INFO, "Server") << "Unloading models and stopping backend servers..." << std::endl;
         try {

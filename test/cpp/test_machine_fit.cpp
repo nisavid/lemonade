@@ -26,6 +26,7 @@ using lemon::ModelInfo;
 using lemon::RuntimeConfig;
 using lemon::json;
 using lemon::models::BackendAvailability;
+using lemon::models::device_memory_capacity_gb;
 using lemon::models::device_memory_pool_gb;
 using lemon::models::probe_backend_availability;
 
@@ -64,6 +65,19 @@ static void test_which_memory_counts() {
 
     check("a device that reports no memory offers none",
           device_memory_pool_gb("amd_gpu", json::object(), true) == 0.0);
+}
+
+static void test_capacity_adds_an_integrated_gpus_pools() {
+    check("an integrated GPU's capacity is its VRAM and its aperture together",
+          device_memory_capacity_gb("amd_gpu", device(16.0, 48.0, true), false) == 64.0);
+    check("its largest pool stays the larger of the two",
+          device_memory_pool_gb("amd_gpu", device(16.0, 48.0, true), false) == 48.0);
+    check("a discrete GPU's capacity is its VRAM",
+          device_memory_capacity_gb("amd_gpu", device(24.0, 96.0, false), false) == 24.0);
+    check("the GTT opt-in adds a discrete GPU's aperture to its capacity",
+          device_memory_capacity_gb("amd_gpu", device(24.0, 96.0, false), true) == 120.0);
+    check("a device of another make offers the same capacity as its pool",
+          device_memory_capacity_gb("nvidia_gpu", device(8.0, 64.0, true), false) == 8.0);
 }
 
 static ModelInfo model(const std::string& recipe) {
@@ -109,6 +123,7 @@ static void test_the_probe_answers() {
 
 int run() {
     test_which_memory_counts();
+    test_capacity_adds_an_integrated_gpus_pools();
     test_the_probe_answers();
 
     if (g_failures == 0) {
@@ -262,6 +277,52 @@ static void test_memory_fit_rules() {
           filter_hardware(one, unknown_ram).visible.count("Huge") == 1);
 }
 
+// An integrated GPU can fill its VRAM and its aperture with one model, so a resident
+// model is held against their sum. A streaming backend addresses one pool only.
+static void test_capacity_limits_resident_models_and_the_pool_limits_streaming_ones() {
+    BackendAvailability availability = supported_machine();
+    availability.system_ram_gb = 48.0;
+    availability.largest_mem_pool_gb = 48.0;
+    availability.largest_mem_capacity_gb = 64.0;
+    RecipeAvailability streaming;
+    streaming.streams_model_from_storage = true;
+    availability.recipes["ds4"] = streaming;
+
+    std::map<std::string, ModelInfo> models;
+    models["FitsTheSum"] = model("llamacpp", 50.0);
+    models["OverTheSum"] = model("llamacpp", 65.0);
+    models["StreamsFifty"] = model("ds4", 50.0);
+
+    const FilterResult result = filter_hardware(models, availability);
+    check("a resident model between the largest pool and the capacity stays visible",
+          result.visible.count("FitsTheSum") == 1);
+    check("a resident model over the capacity is hidden",
+          result.visible.count("OverTheSum") == 0);
+    check("a streaming model is still held to the largest pool",
+          result.visible.count("StreamsFifty") == 0);
+}
+
+static void test_own_executable_skips_the_managed_backend_checks() {
+    BackendAvailability availability = supported_machine();
+    availability.recipes["llamacpp"] =
+        RecipeAvailability{"llamacpp is not supported", "llamacpp is not installed", false};
+    availability.models_with_own_executable = {"Bound", "BoundHuge"};
+
+    std::map<std::string, ModelInfo> models;
+    models["Bound"] = model("llamacpp", 1.0);
+    models["BoundHuge"] = model("llamacpp", 900.0);
+    models["Managed"] = model("llamacpp", 1.0);
+
+    const FilterResult result = filter_hardware(models, availability);
+    check("a model bound to its own executable does not need the managed backend",
+          result.visible.count("Bound") == 1);
+    check("a binding does not make a model fit in memory",
+          result.visible.count("BoundHuge") == 0 && cause_for(result, "BoundHuge") &&
+              *cause_for(result, "BoundHuge") == RejectCause::MemoryFit);
+    check("a model without a binding still needs the managed backend",
+          result.visible.count("Managed") == 0);
+}
+
 static void test_streaming_models_filter_on_working_set() {
     BackendAvailability availability = supported_machine();
     RecipeAvailability streaming;
@@ -356,6 +417,8 @@ int run() {
     test_collections_and_cloud_are_always_visible();
     test_backend_missing_rejections();
     test_memory_fit_rules();
+    test_capacity_limits_resident_models_and_the_pool_limits_streaming_ones();
+    test_own_executable_skips_the_managed_backend_checks();
     test_streaming_models_filter_on_working_set();
     test_locally_owned_models_are_exempt();
     test_empty_recipes();

@@ -5,6 +5,7 @@
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/backends/backend_source.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/model_manager.h"
 #include "lemon/model_types.h"
 #include "lemon/parallel_requests.h"
@@ -12,6 +13,7 @@
 #include "lemon/router.h"
 #include "lemon/server/api_route.h"
 #include "lemon/server/model_loader.h"
+#include "lemon/server/pin_service.h"
 #include "lemon/server/shared_args.h"
 
 namespace lemon {
@@ -21,6 +23,10 @@ using json = nlohmann::json;
 using ordered_json = nlohmann::ordered_json;
 
 const RouteError kOnDemandCannotLoad{400, "", "On-demand models cannot be loaded through /v1/load"};
+const RouteError kBackendConflict{
+    400, "invalid_request",
+    "`llamacpp_backend` names a backend other than the executable that `llamacpp.model_executables` "
+    "binds the model to"};
 
 ordered_json load_schema() {
     return ordered_json::parse(R"({
@@ -107,6 +113,18 @@ const RouteArg kMergeArgs{"merge_args", ArgIn::JsonBody, {{"type", json::array({
                           "and architecture `*_args` are dropped, as are the arguments Lemonade adds to "
                           "`llama-server` by default, such as `--parallel 1`. Defaults to `true`."};
 
+void write_backend_conflict(httplib::Response& res, const std::string& model_name,
+                            const std::string& message) {
+    res.status = kBackendConflict.status;
+    res.set_content(json{{"error", {
+                        {"message", message},
+                        {"type", "invalid_request_error"},
+                        {"param", "llamacpp_backend"},
+                        {"code", kBackendConflict.code},
+                        {"requested_model", model_name}
+                    }}}.dump(), "application/json");
+}
+
 class LoadRoute : public ApiRoute {
 public:
     using ApiRoute::ApiRoute;
@@ -182,7 +200,7 @@ public:
         collection_example.format = ResponseFormat::Json;
         collection_example.args = {{"model_name", "LMX-Omni-5.5B-Lite"}};
         s.examples = {example, collection_example};
-        s.errors = join_errors({{kBodyNotJson, kArgMissing, kArgInvalid, kOnDemandCannotLoad, kBackendArgsAdminRequired}, ModelLoader::errors()});
+        s.errors = join_errors({{kBodyNotJson, kArgMissing, kArgInvalid, kOnDemandCannotLoad, kBackendConflict, kBackendArgsAdminRequired}, ModelLoader::errors()});
         s.error_format = ErrorFormat::OpenAi;
         s.request_format = RequestFormat::Json;
         return s;
@@ -204,6 +222,7 @@ public:
         json& request_json = req.body;
 
         backend_source::ScopedOverride source_scope(req.value(kBackendSource, ""));
+        std::optional<PinService::LoadScope> pin_scope;
 
         try {
             // Cloud models are registered at cache build, cloud auth and install, so an
@@ -229,6 +248,26 @@ public:
                                    "On-demand models cannot be loaded through this endpoint.");
                 return;
             }
+
+            // Reject before save_options can persist a backend that the binding overrides.
+            const std::string backend_conflict = backends::llamacpp::backend_conflict_error(
+                *backends::llamacpp::executable_bindings(),
+                model_manager.resolve_model_name(model_name), req.arg(kLlamacppBackend));
+            if (!backend_conflict.empty()) {
+                LOG(ERROR, "Server") << backend_conflict << std::endl;
+                write_backend_conflict(res, model_name, backend_conflict);
+                return;
+            }
+
+            std::optional<Router::PreparedModelLoad> preparation;
+            const auto prepare = [&] {
+                preparation.emplace(ctx_.router->prepare_model_load(
+                    model_name, LoadPurpose::UserInference,
+                    Router::ExistingModelPolicy::ReconcileOptions));
+            };
+            prepare();
+            // A same-model update that this load waited for may have changed the entry.
+            info = model_manager.get_model_info(model_name);
 
             // Omitted options keep saved values; a null masks its saved key for this
             // load only.
@@ -266,9 +305,18 @@ public:
                 info = model_manager.get_model_info(model_name);
             }
 
+            if (!is_model_collection_recipe(info.recipe)) {
+                pin_scope.emplace(ctx_.pins->track_load(model_name));
+            }
+
             if (!model_manager.is_model_downloaded(model_name) && !is_model_collection_recipe(info.recipe)) {
                 LOG(INFO, "Server") << "Model not downloaded, downloading..." << std::endl;
+                // A download that moves a live model's files reloads or unloads it on
+                // this thread, and that waits for every preparation of the model.
+                const bool live = ctx_.router->is_model_loaded(model_name);
+                if (live) preparation.reset();
                 model_manager.download_registered_model(info);
+                if (live) prepare();
                 info = model_manager.get_model_info(model_name);
             }
 
@@ -289,6 +337,7 @@ public:
             }
 
             if (is_omni_collection_recipe(info.recipe) && !info.components.empty()) {
+                ctx_.router->abandon_prepared_model_load(std::move(*preparation));
                 ctx_.model_loader->ensure_collection_loaded(info);
 
                 json response = {
@@ -298,6 +347,7 @@ public:
                 };
                 res.set_content(response.dump(), "application/json");
             } else if (is_router_collection_recipe(info.recipe)) {
+                ctx_.router->abandon_prepared_model_load(std::move(*preparation));
                 // Router collections are virtual: each request is dispatched to one
                 // candidate at request time, which lazy-loads it. Eagerly loading every
                 // candidate would thrash the model LRU, so acknowledge without loading.
@@ -310,9 +360,12 @@ public:
             } else {
                 // Declarative: a no-op when already loaded with matching options; a
                 // reload only when the options differ.
-                ctx_.router->load_model(model_name, info, options, true,
-                                        /*allow_reload_on_option_change=*/true,
-                                        pinned_opt);
+                ctx_.router->load_prepared_model(std::move(*preparation), info, options, true,
+                                                 pinned_opt);
+                if (!pinned_opt.has_value()) {
+                    ctx_.pins->apply_config_pin(model_name);
+                }
+                if (pin_scope) pin_scope->finish();
 
                 json response = {
                     {"status", "success"},
@@ -326,6 +379,9 @@ public:
         } catch (const BackendArgsAuthorizationError& e) {
             write_error(res, req.spec.error_format, kBackendArgsAdminRequired, e.what());
         } catch (const std::exception& e) {
+            // Before recording the failure, which a pin set during the load would clear.
+            pin_scope.reset();
+            ctx_.pins->record_load_failure(model_name, e.what());
             LOG(ERROR, "Server") << "Failed to load model: " << e.what() << std::endl;
             ctx_.model_loader->write_load_error(res, model_name, e.what());
         }

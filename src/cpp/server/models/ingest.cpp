@@ -2,7 +2,9 @@
 #include <lemon/models/ingest.h>
 #include <lemon/models/ingest_collections.h>
 
+#include <lemon/backends/backend_descriptor_registry.h>
 #include <lemon/backends/backend_registry.h>
+#include <lemon/backends/llamacpp/llamacpp_executable_binding.h>
 #include <lemon/routing_policy.h>
 #include <lemon/routing_policy_parser.h>
 #include <lemon/canonical_id.h>
@@ -22,6 +24,7 @@
 #include <lemon/models/routing_parse_options.h>
 #include <lemon/models/registry_documents.h>
 #include <lemon/models/store.h>
+#include <lemon/models/zerank_defaults.h>
 #include <lemon/registry_files.h>
 #include <lemon/runtime_config.h>
 #include <lemon/system_info.h>
@@ -969,7 +972,14 @@ void ModelIngest::pull(const std::string& model_name,
     if (auto* cfg = RuntimeConfig::global()) {
         disable_filtering = cfg->disable_model_filtering();
     }
-    std::string unsupported_reason = SystemInfo::check_recipe_supported(actual_recipe);
+    const bool bound_llamacpp_model =
+        actual_recipe == "llamacpp" &&
+        backends::llamacpp::executable_bindings()
+            ->bound(deps_.store->resolve_name(model_name))
+            .has_value();
+    std::string unsupported_reason = bound_llamacpp_model
+        ? std::string()
+        : SystemInfo::check_recipe_supported(actual_recipe);
     if (!unsupported_reason.empty() && !disable_filtering) {
         throw std::runtime_error(
             "Model '" + model_name + "' cannot be used on this system (recipe: " + actual_recipe + "): " +
@@ -1206,6 +1216,17 @@ static std::pair<std::string, json> user_model_entry(const std::string& model_na
     std::set<std::string> labels = normalized_definition_labels(model_data, &illegal);
     if (!illegal.empty()) {
         throw InvalidModelDefinitionError(describe_illegal_labels(model_name, illegal));
+    }
+
+    if (is_zerank_2_model_id(model_data.value("checkpoint", clean_name)) ||
+        is_zerank_2_model_id(clean_name)) {
+        normalize_zerank_2_labels(labels);
+        illegal = lemon::backends::illegal_deployment_labels(
+            std::vector<std::string>(labels.begin(), labels.end()), recipe);
+        if (!illegal.empty()) {
+            throw InvalidModelDefinitionError(describe_illegal_labels(model_name, illegal));
+        }
+        merge_zeroentropy_logit_score_recipe_options(model_entry["recipe_options"]);
     }
 
     // Unusable values are saved as given and only dropped when read, which

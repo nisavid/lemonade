@@ -104,13 +104,7 @@ public:
             const std::string& config_dir = ctx_.server->config_dir();
             if (!config_dir.empty()) {
                 try {
-                    json user_cfg = ConfigFile::load_raw(config_dir);
-                    if (result.contains("updated") && result["updated"].is_object()) {
-                        user_cfg = utils::JsonUtils::merge(user_cfg, result["updated"]);
-                    }
-                    json defaults = ConfigFile::get_defaults();
-                    utils::JsonUtils::prune_matching(user_cfg, defaults);
-                    ConfigFile::save(config_dir, user_cfg);
+                    ConfigFile::save_overrides(config_dir, result.value("updated", json::object()));
                 } catch (const std::exception& e) {
                     LOG(WARNING, "Server") << "Failed to persist config.json: " << e.what() << std::endl;
                 }

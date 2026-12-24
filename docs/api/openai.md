@@ -2170,6 +2170,8 @@ Requires `LEMONADE_API_KEY` when it is set.
 
 Per-architecture defaults are chosen by the architecture in the model's GGUF metadata, so a model that has not been downloaded yet shows every key with the value it has before those defaults apply.
 
+In every `*_args` option except `flm_args`, which accepts no quotes, an empty quoted value, as in `--foo ''` or `--foo ""`, passes one empty argument to the backend, including when you replay a saved `effective` body to [`/v1/load`](./lemonade.md#post-v1load). An `effective` body saved from an older server may hold `""` that came from an unmatched quote, for any of these backends; replaying it now passes an empty argument, so fix the original options and fetch a new `effective` body before replaying it.
+
 ### Example
 
 === "PowerShell"
@@ -2342,6 +2344,7 @@ A running model keeps its current options until it is next loaded.
 | `400` |  | The body sets `pinned`, which belongs to `/v1/load` and `/internal/pin` |
 | `400` |  | A field not listed above has the wrong JSON type |
 | `400` |  | `ctx_size` is not a positive whole number or `-1`, or a whole-number option has a fractional value |
+| `400` |  | `llamacpp_backend` names a backend other than the executable that `llamacpp.model_executables` binds the model to |
 | `403` | `admin_required` | The request changes backend arguments or a collection manifest source without admin authorization |
 | `404` | `model_not_supported` | The requested model is filtered out on this system, such as an NPU model without an NPU |
 | `404` | `model_not_found` | The requested model is not in the registry |

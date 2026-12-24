@@ -19,6 +19,13 @@ double device_memory_pool_gb(const std::string& device_type,
                              const nlohmann::json& device,
                              bool assume_dgpu_gtt);
 
+// The memory a fully resident model can use on the device. It differs from
+// device_memory_pool_gb() only for an integrated AMD GPU, whose carveout and
+// aperture can hold parts of one model. Admission counts the same capacity.
+double device_memory_capacity_gb(const std::string& device_type,
+                                 const nlohmann::json& device,
+                                 bool assume_dgpu_gtt);
+
 // The machine facts the hardware filter needs, read from configuration and
 // system info so filter_hardware() stays a pure function of its inputs.
 BackendAvailability probe_backend_availability(const std::map<std::string, ModelInfo>& models);

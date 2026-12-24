@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <set>
 #include <string>
@@ -9,7 +10,61 @@
 namespace lemon {
 namespace utils {
 
-inline std::vector<std::string> parse_custom_args(const std::string& custom_args_str, bool keep_quotes = false) {
+inline bool is_negative_numeric_value(const std::string& token) {
+    if (token.size() < 2 || token[0] != '-' || token[1] == '-') {
+        return false;
+    }
+
+    size_t pos = 1;
+    bool saw_digit = false;
+
+    while (pos < token.size() && std::isdigit(static_cast<unsigned char>(token[pos]))) {
+        saw_digit = true;
+        ++pos;
+    }
+
+    if (pos < token.size() && token[pos] == '.') {
+        ++pos;
+        while (pos < token.size() && std::isdigit(static_cast<unsigned char>(token[pos]))) {
+            saw_digit = true;
+            ++pos;
+        }
+    }
+
+    if (!saw_digit) {
+        return false;
+    }
+
+    if (pos < token.size() && (token[pos] == 'e' || token[pos] == 'E')) {
+        ++pos;
+        if (pos < token.size() && (token[pos] == '+' || token[pos] == '-')) {
+            ++pos;
+        }
+
+        bool saw_exponent_digit = false;
+        while (pos < token.size() && std::isdigit(static_cast<unsigned char>(token[pos]))) {
+            saw_exponent_digit = true;
+            ++pos;
+        }
+        if (!saw_exponent_digit) {
+            return false;
+        }
+    }
+
+    return pos == token.size();
+}
+
+inline bool is_custom_arg_flag(const std::string& token) {
+    return !token.empty() && token[0] == '-' && !is_negative_numeric_value(token);
+}
+
+// A balanced empty quoted segment, as in --foo '' or --foo "", is one empty
+// argument, as a shell would pass it.
+// keep_quotes returns tokens already serialized for map_to_args_string:
+// quoted segments come back double-quoted and escaped, so a quoted value is
+// never mistaken for a flag and a merged string parses to the same argv.
+inline std::vector<std::string> parse_custom_args(const std::string& custom_args_str,
+                                                  bool keep_quotes = false) {
     std::vector<std::string> result;
     if (custom_args_str.empty()) {
         return result;
@@ -17,29 +72,60 @@ inline std::vector<std::string> parse_custom_args(const std::string& custom_args
 
     std::string current_arg;
     bool in_quotes = false;
+    bool keep_empty_arg = false;
     char quote_char = '\0';
 
-    for (char c : custom_args_str) {
-        if (!in_quotes && (c == '"' || c == '\'')) {
+    auto append_quoted = [&](char c) {
+        if (keep_quotes && (c == '\\' || c == '"')) {
+            current_arg += '\\';
+        }
+        current_arg += c;
+    };
+
+    for (size_t i = 0; i < custom_args_str.size(); ++i) {
+        char c = custom_args_str[i];
+        if (in_quotes && c == '\\' && i + 1 < custom_args_str.size() &&
+            (custom_args_str[i + 1] == quote_char || custom_args_str[i + 1] == '\\')) {
+            append_quoted(custom_args_str[++i]);
+        } else if (!in_quotes && (c == '"' || c == '\'')) {
             in_quotes = true;
             quote_char = c;
+            if (keep_quotes) {
+                current_arg += '"';
+            }
         } else if (in_quotes && c == quote_char) {
             in_quotes = false;
-            if (keep_quotes) {
-                current_arg = quote_char + current_arg + quote_char;
-            }
+            keep_empty_arg = true;
             quote_char = '\0';
+            if (keep_quotes) {
+                current_arg += '"';
+            }
         } else if (!in_quotes && c == ' ') {
-            if (!current_arg.empty()) {
+            if (!current_arg.empty() || keep_empty_arg) {
                 result.push_back(current_arg);
                 current_arg.clear();
+                keep_empty_arg = false;
             }
+        } else if (in_quotes) {
+            append_quoted(c);
         } else {
             current_arg += c;
         }
     }
 
-    if (!current_arg.empty()) {
+    if (keep_quotes && in_quotes) {
+        const auto separator = current_arg.find_first_of("=\"");
+        const bool inline_value = current_arg[separator] == '=' && is_custom_arg_flag(current_arg);
+        const auto value_start = inline_value ? separator + 1 : 0;
+        if (current_arg.find_first_not_of('"', value_start) == std::string::npos) {
+            // An unfinished empty value still affects merge precedence, but
+            // serializing it with balanced quotes would create an argv element.
+            result.push_back(current_arg.substr(0, value_start));
+            return result;
+        }
+        current_arg += '"';
+    }
+    if (!current_arg.empty() || (keep_empty_arg && !in_quotes)) {
         result.push_back(current_arg);
     }
 
@@ -52,50 +138,13 @@ inline CustomArgsMap build_custom_args_map(const std::vector<std::string>& token
     CustomArgsMap result;
     std::string last_flag;  // Track the most recently seen flag independently of map ordering
 
-    // Detect a complete negative number so it's treated as a value, not a flag.
-    auto is_negative_number = [](const std::string& token) -> bool {
-        if (token.size() < 2 || token[0] != '-') {
-            return false;
-        }
-        size_t i = 1;
-        bool has_digits = false;
-        while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
-            has_digits = true;
-            ++i;
-        }
-        if (i < token.size() && token[i] == '.') {
-            ++i;
-            while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
-                has_digits = true;
-                ++i;
-            }
-        }
-        if (!has_digits) {
-            return false;
-        }
-        if (i < token.size() && (token[i] == 'e' || token[i] == 'E')) {
-            ++i;
-            if (i < token.size() && (token[i] == '-' || token[i] == '+')) {
-                ++i;
-            }
-            bool has_exp_digits = false;
-            while (i < token.size() && token[i] >= '0' && token[i] <= '9') {
-                has_exp_digits = true;
-                ++i;
-            }
-            if (!has_exp_digits) {
-                return false;
-            }
-        }
-        return i == token.size();
-    };
-
     for (const auto& token : tokens) {
-        if (!token.empty() && token[0] == '-' && !is_negative_number(token)) {
+        if (is_custom_arg_flag(token)) {
             // This is a flag; start a new entry. Normalize --flag=value so it
-            // has the same precedence key as --flag value.
-            size_t eq_pos = token.find('=');
-            if (eq_pos != std::string::npos) {
+            // has the same precedence key as --flag value. An '=' inside a
+            // kept quoted segment belongs to the value, not the flag.
+            size_t eq_pos = token.find_first_of("=\"'");
+            if (eq_pos != std::string::npos && token[eq_pos] == '=') {
                 last_flag = token.substr(0, eq_pos);
                 result[last_flag].push_back({token.substr(eq_pos + 1)});
             } else {
@@ -121,7 +170,7 @@ inline std::string validate_custom_args(const std::string& custom_args_str, cons
             flag = flag.substr(0, eq_pos);
         }
 
-        if (!flag.empty() && flag[0] == '-' && reserved_flags.find(flag) != reserved_flags.end()) {
+        if (is_custom_arg_flag(flag) && reserved_flags.find(flag) != reserved_flags.end()) {
             std::string reserved_list;
             for (const auto& reserved_flag : reserved_flags) {
                 if (!reserved_list.empty()) {
@@ -162,6 +211,9 @@ inline std::string map_to_args_string(const CustomArgsMap& m) {
             first = false;
             result += flag;
             for (const auto& v : values) {
+                // Quoted empty values still contain quote bytes. Skip zero-byte
+                // values so replay keeps the same spacing.
+                if (v.empty()) continue;
                 result += " " + v;
             }
         }

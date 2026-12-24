@@ -2,6 +2,7 @@
 #include <functional>
 #include <set>
 
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/model_manager.h"
 #include "lemon/recipe_options.h"
 #include "lemon/server/api_route.h"
@@ -14,7 +15,7 @@ namespace {
 
 using json = nlohmann::json;
 
-// `pinned` is live-process state: Router::load_model keeps a running server's
+// `pinned` is live-process state: Router::load_prepared_model keeps a running server's
 // own pin rather than the resolved one, so a value saved here would not reach a
 // model that is already up. /v1/load and /internal/pin own it.
 bool is_live_process_option(const std::string& key) {
@@ -64,6 +65,11 @@ const RouteError kInvalidOptionValue{
     400, "",
     "`ctx_size` is not a positive whole number or `-1`, or a whole-number option has a fractional value"};
 
+const RouteError kBackendConflict{
+    400, "",
+    "`llamacpp_backend` names a backend other than the executable that `llamacpp.model_executables` "
+    "binds the model to"};
+
 const RouteArg kModelName{"model_name", ArgIn::JsonBody, {{"type", "string"}}, false, Support::Available,
                           "Ignored; the URL names the model. Accepted so `effective` can be posted back as is."};
 
@@ -109,7 +115,8 @@ public:
         example.args = {{"id", "Qwen3-4B-GGUF"}, {"ctx_size", 8192}};
         s.examples = {example};
         s.errors = join_errors({{kBodyNotJson, kArgInvalid, kUnknownOption, kLiveProcessOption,
-                                 kUnlistedFieldInvalid, kInvalidOptionValue, kBackendArgsAdminRequired},
+                                 kUnlistedFieldInvalid, kInvalidOptionValue, kBackendConflict,
+                                 kBackendArgsAdminRequired},
                                 model_options_errors()});
         s.request_format = RequestFormat::Json;
         return s;
@@ -170,6 +177,16 @@ public:
                         return false;
                     }
                     changes[key] = value;
+                }
+
+                if (changes.contains("llamacpp_backend")) {
+                    const std::string conflict = backends::llamacpp::backend_conflict_error(
+                        *backends::llamacpp::executable_bindings(), model_key,
+                        changes["llamacpp_backend"]);
+                    if (!conflict.empty()) {
+                        write_plain_error(r, kBackendConflict, conflict);
+                        return false;
+                    }
                 }
 
                 if (dry_run) {

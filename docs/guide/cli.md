@@ -747,7 +747,7 @@ Pi-only options:
 - For `codex`, launch now injects a Lemonade model provider by default so host/port settings are honored.
 - `--provider` is accepted only by `lemonade launch codex` and is passed directly to Codex as `model_provider`; provider resolution/errors are handled by Codex.
 - To customize recipe options (e.g. context size) for the launched model, configure them ahead of time with `lemonade load <model> ... --save-options`, or with `lemonade config set`.
-- `--agent-args` is parsed and appended to the launched agent command.
+- `--agent-args` is parsed and appended to the launched agent command. An empty quoted value, as in `--flag ''` or `--flag ""`, reaches the agent as one empty argument.
 - Supported agents: `claude`, `codex`, `opencode`, `pi`, `junie`
 - `opencode` uses an auto-managed config file at `~/.config/opencode/opencode.json`.
 - `pi` uses auto-managed config files at `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` (honors `PI_CODING_AGENT_DIR`), plus `mcp.json` with `--mcp`. See [Pi](../integrations/pi.md).
@@ -957,7 +957,7 @@ lemonade telemetry off
 
 The `bench` command measures chat completion performance (TTFT, prefill throughput, and decode tokens-per-second) for one or more models across one or more installed backends, context sizes, and scenario workloads. It sends `POST /api/v1/chat/completions` requests and extracts timing data from the server response.
 
-```
+```bash
 lemonade bench [options] MODEL_NAME [MODEL_NAME ...]
 ```
 
@@ -1104,7 +1104,7 @@ Vision scenarios are excluded by default both because they require a vision-capa
 
 Results are printed as a table grouped by backend. Columns show TTFT (Time To First Token) and TPS (decode Tokens Per Second) with mean, min/max (or p50/p95 when `--runs >= 10`), PP t/s, and peak VRAM usage:
 
-```
+```text
 Benchmark: Qwen3-0.6B-GGUF
 ====================================================================================================
 

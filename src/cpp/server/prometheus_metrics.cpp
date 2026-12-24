@@ -2,6 +2,7 @@
 
 #include "lemon/backends/backend_descriptor_registry.h"
 #include "lemon/utils/url_utils.h"
+#include "lemon/router.h"
 #include "lemon/version.h"
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include <httplib.h>
+#include <nlohmann/json.hpp>
 
 #ifdef _WIN32
     #include <windows.h>

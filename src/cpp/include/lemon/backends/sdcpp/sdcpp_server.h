@@ -26,6 +26,8 @@ public:
                       ModelManager* model_manager,
                       BackendManager* backend_manager);
 
+    DeviceType effective_device(const RecipeOptions& options) const override;
+
     void load(const std::string& model_name,
              const ModelInfo& model_info,
              const RecipeOptions& options,
@@ -50,6 +52,8 @@ public:
         double upscale_factor) override;
 
 private:
+    std::string selected_backend(const RecipeOptions& options) const;
+
     // Precedence and fall-through are documented in build_extra_args().
     // `include_flow_shift` is true for /v1/images/generations and
     // /v1/images/edits; false for /v1/images/variations.

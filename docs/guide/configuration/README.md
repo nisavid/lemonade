@@ -103,6 +103,7 @@ When `lemond` starts, effective configuration is resolved by deep-merging settin
     "hrx_bin": "builtin",
     "prefer_system": true
   },
+  "max_gpu_memory_occupancy_gb": -1.0,
   "max_loaded_models": 1,
   "model_catalogs": [],
   "models_dir": "auto",
@@ -123,6 +124,7 @@ When `lemond` starts, effective configuration is resolved by deep-merging settin
     "cuda_bin": "builtin",
     "vulkan_bin": "builtin"
   },
+  "pinned_models": [],
   "port": 13305,
   "rocm_channel": "stable",
   "rocm_install_method": "auto",
@@ -241,8 +243,10 @@ When `lemond` starts, effective configuration is resolved by deep-merging settin
 | `log_file` | string | "auto" | File logging mode: "auto" (console-only for direct server runs, lemonade-server.log for embedded tray app), "disabled", "enabled", or custom target file path |
 | `log_max_file_size_mb` | int | 10 | Max active log file size in MB before triggering rotation (steady-state footprint bounded to ~`log_max_file_size_mb * (log_max_files + 1)`) |
 | `log_max_files` | int | 5 | Max number of rotated log backup files to retain (.1 through .N); legacy oversized files are rotated into .1 and pruned over cycles |
-| `global_timeout` | int | 600 | Timeout in seconds for HTTP, inference, and readiness checks. sd-cpp image generation, edit, and variation requests are exempt; connection timeouts and client disconnections can still stop them. |
+| `global_timeout` | int | 600 | Default timeout in seconds for HTTP and inference requests, and for vLLM, ds4, and Gufo startup readiness. Streaming uses this as a low-speed window. sd-cpp image generation, edit, and variation requests are exempt; connection timeouts and client disconnections can still stop them. Halogen's startup readiness uses this value only when it is larger than Halogen's own budget. Other backends use their own readiness budgets; llama.cpp polls against a 600-second budget, and the time each health probe takes can make the actual wait longer. |
 | `max_loaded_models` | int | 1 | Max models per type slot. Use -1 for unlimited |
+| `max_gpu_memory_occupancy_gb` | number | -1.0 | Max GPU memory occupancy in GB. Use -1 for auto, which uses detected GPU capacity |
+| `pinned_models` | array | [] | Model IDs to load at startup and protect from automatic eviction |
 | `auto_evict` | bool | false | Enable dynamic VRAM management based on idle time and global GPU memory pressure. Can be overridden per model. |
 | `auto_evict_threshold_pct` | number | 0.90 | Global VRAM fraction at which pressure eviction is evaluated. Must be greater than 0 and at most 1.0; `0.90` means 90%. |
 | `broadcast` | bool | true | Enable or disable UDP broadcasting for server discovery |
@@ -442,11 +446,13 @@ Every `*_bin` key (e.g. `llamacpp.vulkan_bin`, `whispercpp.cpu_bin`, `sdcpp.rocm
 | `""` | Same as `"builtin"`. |
 | `"latest"` | Resolve to the most-recent upstream GitHub release on first install or first status query for that backend, then install on demand. The resolved tag is recorded in `<lemonade-home>/bin/<recipe>/<backend>/version.txt`. |
 | `"b8664"` / `"v1.8.2"` / etc. | A specific upstream release tag. Lemonade downloads that exact version from GitHub. |
-| `"/path/to/bin"` | A directory you populated yourself (e.g. a local build). Lemonade uses the executable inside this directory and never downloads. The path must exist when set. |
+| `"/path/to/executable"` or `"/path/to/bin"` | An executable file you supplied yourself, or the directory that holds it (e.g. a local build). Lemonade runs that executable and never downloads. The path must exist when set; for a file, use the platform's executable name, such as `llama-server.exe` on Windows. |
 
 > Note: the `latest` setting is experimental.
 
 > Note: `llamacpp.rocm_bin` version tags are channel-specific. Each ROCm channel downloads from a different GitHub repository, so you must set the correct `rocm_channel` before pinning `rocm_bin` to a specific tag. See [Pinning to a Specific Version Tag](./llamacpp.md#pinning-to-a-specific-version-tag) for details.
+
+> Note: a model with a per-model llama.cpp executable binding runs its bound `llama-server` and ignores every `llamacpp.*_bin` value. See [Per-Model Executable Bindings](./llamacpp.md#per-model-executable-bindings).
 
 Examples:
 
@@ -458,7 +464,7 @@ lemonade config set llamacpp.vulkan_bin=latest
 lemonade config set llamacpp.vulkan_bin=b8664
 
 # Use your own llama.cpp build
-lemonade config set llamacpp.vulkan_bin=/home/me/llama.cpp/build/bin
+lemonade config set llamacpp.vulkan_bin=/home/me/llama.cpp/build/bin/llama-server
 
 # Revert to the version lemonade ships
 lemonade config set llamacpp.vulkan_bin=builtin

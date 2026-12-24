@@ -26,6 +26,8 @@ public:
                    ModelManager* model_manager,
                    BackendManager* backend_manager);
 
+    DeviceType effective_device(const RecipeOptions& options) const override;
+
     void load(const std::string& model_name,
              const ModelInfo& model_info,
              const RecipeOptions& options,
@@ -66,6 +68,7 @@ private:
     // (when more than one was asked for) and records what /health reports.
     void report_parallel_requests(int requests, int ctx_size);
 
+    bool uses_zeroentropy_reranking_adapter_ = false;
     // llama-server echoes the local .gguf path it was launched with (`-m <path>`)
     // in the OpenAI `model` field. Rewrite it to the client-facing model id so
     // responses don't leak absolute filesystem paths (and usernames).

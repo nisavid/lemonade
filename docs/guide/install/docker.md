@@ -71,7 +71,22 @@ docker run -d \
 
 ### Docker Run with CPU backend
 
-To use the CPU backend, create or modify the `config.json` file in the `lemonade-config` volume:
+To use the CPU backend, create or modify `config.json` inside the `lemonade-config` volume, then start or restart the container. For a named Docker volume, one option is to write the file through a temporary helper container. The server runs as UID 10001, so the helper also gives that user ownership of the file:
+
+```bash
+docker run --rm \
+  -v lemonade-config:/config \
+  alpine sh -c 'cat > /config/config.json <<EOF
+{
+  "llamacpp": {
+    "backend": "cpu"
+  }
+}
+EOF
+chown -R 10001:10001 /config'
+```
+
+The resulting file should contain:
 
 ```json
 {
@@ -96,7 +111,22 @@ docker run -d \
 
 ### Docker Run with AMD GPU Passthrough using ROCm
 
-To use the ROCm backend, create or modify the `config.json` file in the `lemonade-config` volume:
+To use the ROCm backend, create or modify `config.json` inside the `lemonade-config` volume, then start or restart the container. For a named Docker volume, one option is to write the file through a temporary helper container. The server runs as UID 10001, so the helper also gives that user ownership of the file:
+
+```bash
+docker run --rm \
+  -v lemonade-config:/config \
+  alpine sh -c 'cat > /config/config.json <<EOF
+{
+  "llamacpp": {
+    "backend": "rocm"
+  }
+}
+EOF
+chown -R 10001:10001 /config'
+```
+
+The resulting file should contain:
 
 ```json
 {

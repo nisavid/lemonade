@@ -80,6 +80,7 @@ private:
     std::unique_ptr<CloudProviderRegistry> cloud_registry_;
     std::unique_ptr<SystemMetricsPlatform> metrics_platform_;
     std::unique_ptr<ModelJson> model_json_;
+    std::unique_ptr<PinService> pins_;
     std::unique_ptr<ModelLoader> model_loader_;
     std::unique_ptr<DownloadManager> downloads_;
     std::unique_ptr<jobs::JobManager> job_manager_;
@@ -88,6 +89,7 @@ private:
     std::unique_ptr<RouteRegistry> registry_;
     std::unique_ptr<RequestMiddleware> middleware_;
     std::unique_ptr<WebUi> web_ui_;
+    std::unique_ptr<ResidencyProfilingGate> profiling_gate_;
     std::unique_ptr<HttpListener> listener_;
 
     std::thread model_cache_warmup_thread_;

@@ -30,6 +30,13 @@ public:
             "Per-architecture defaults are chosen by the architecture in the model's GGUF "
             "metadata, so a model that has not been downloaded yet shows every key with the "
             "value it has before those defaults apply.",
+            "In every `*_args` option except `flm_args`, which accepts no quotes, an empty quoted "
+            "value, as in `--foo ''` or `--foo \"\"`, passes one empty argument to the backend, "
+            "including when you replay a saved `effective` body to "
+            "[`/v1/load`](./lemonade.md#post-v1load). An `effective` body saved from an older "
+            "server may hold `\"\"` that came from an unmatched quote, for any of these backends; "
+            "replaying it now passes an empty argument, so fix the original options and fetch a "
+            "new `effective` body before replaying it.",
         };
         s.args = {openai::models::kId};
 

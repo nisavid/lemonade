@@ -1,5 +1,6 @@
 #include "lemon/server/job_ops.h"
 
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -7,6 +8,8 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include <lemon/utils/aixlog.hpp>
 
@@ -102,6 +105,46 @@ lemon::jobs::json media_op_result(const std::string& op, lemon::jobs::CancelFlag
         mime_type, response_format, headers);
 }
 
+Router::PreparedModelLoad prepare_job_load(Router& router, const std::string& model,
+                                           lemon::jobs::CancelFlag* cancel) {
+    return router.prepare_model_load(model, LoadPurpose::UserInference,
+                                     Router::ExistingModelPolicy::ReconcileOptions,
+                                     Router::RecoveryResidencyPolicy::ApplyRequested, cancel);
+}
+
+// Takes the router's exclusive slot. A Retry keeps the request, whose fence stops new work from
+// starting, or asks for a new one when the router withdrew it.
+bool acquire_exclusive(Router& router, lemon::jobs::CancelFlag* cancel) {
+    constexpr auto kRetryDelay = std::chrono::milliseconds(25);
+    while (true) {
+        auto request = router.request_exclusive(cancel);
+        while (request.pending()) {
+            const auto result = router.try_begin_exclusive(request, cancel);
+            if (result == Router::ExclusiveAcquireResult::Acquired) return true;
+            if (result != Router::ExclusiveAcquireResult::Retry) return false;
+            std::this_thread::sleep_for(kRetryDelay);
+        }
+        if (request.result() != Router::ExclusiveAcquireResult::Retry) return false;
+        std::this_thread::sleep_for(kRetryDelay);
+    }
+}
+
+// Gives the exclusive slot back when recording the job's state throws.
+class ExclusiveRollback {
+public:
+    explicit ExclusiveRollback(Router& router) : router_(&router) {}
+    ExclusiveRollback(const ExclusiveRollback&) = delete;
+    ExclusiveRollback& operator=(const ExclusiveRollback&) = delete;
+    ~ExclusiveRollback() {
+        if (router_) router_->end_exclusive();
+    }
+
+    void release() noexcept { router_ = nullptr; }
+
+private:
+    Router* router_;
+};
+
 } // namespace
 
 lemon::jobs::OpProviders JobOps::build(ServerContext& ctx) {
@@ -149,8 +192,11 @@ lemon::jobs::OpProviders JobOps::build(ServerContext& ctx) {
         if (!params.contains("model") || !params["model"].is_string())
             throw lemon::jobs::JobError(400, "load requires a 'model' string");
         const std::string model = params["model"].get<std::string>();
-        if (!model_manager->model_exists(model))
+        auto preparation = prepare_job_load(*router, model, &cancel);
+        if (!model_manager->model_exists(model)) {
+            router->abandon_prepared_model_load(std::move(preparation));
             throw lemon::jobs::JobError(404, "unknown model '" + model + "'");
+        }
         if (!model_manager->is_model_downloaded(model))
             throw lemon::jobs::JobError(404, "model '" + model + "' is not downloaded");
         auto info = model_manager->get_model_info(model);
@@ -160,8 +206,8 @@ lemon::jobs::OpProviders JobOps::build(ServerContext& ctx) {
         if (params.contains("pinned") && params["pinned"].is_boolean())
             pinned = params["pinned"].get<bool>();
         try {
-            router->load_model(model, info, options, true, true, pinned,
-                               LoadPurpose::UserInference, &cancel);
+            router->load_prepared_model(std::move(preparation), info, options, true, pinned,
+                                        &cancel);
         } catch (const ModelLoadRefusedException& e) {
             throw lemon::jobs::JobError(400, e.what());
         } catch (const std::exception& e) {
@@ -410,11 +456,13 @@ lemon::jobs::OpProviders JobOps::build(ServerContext& ctx) {
     providers.begin_exclusive = [router, job_states, current_job, state_mutex](
                                     const std::string& job_id,
                                     lemon::jobs::CancelFlag* cancel) -> bool {
-        if (!router->begin_exclusive(cancel)) return false;
+        if (!acquire_exclusive(*router, cancel)) return false;
+        ExclusiveRollback rollback(*router);
         std::lock_guard<std::mutex> lk(*state_mutex);
         if (!job_states->count(job_id))
             (*job_states)[job_id].snapshot = router->snapshot_loaded_models();
         *current_job = job_id;
+        rollback.release();
         return true;
     };
     providers.end_exclusive = [router, current_job, state_mutex] {
@@ -479,13 +527,14 @@ lemon::jobs::OpProviders JobOps::build(ServerContext& ctx) {
                 continue;
             }
             try {
+                auto preparation = prepare_job_load(*router, kv.first, cancel);
                 auto info = model_manager->get_model_info(kv.first);
                 RecipeOptions options(info.recipe, kv.second.value("options", nlohmann::json::object()));
                 std::optional<bool> pinned = std::nullopt;
                 if (kv.second.contains("pinned") && kv.second["pinned"].is_boolean())
                     pinned = kv.second["pinned"].get<bool>();
-                router->load_model(kv.first, info, options, true, true, pinned,
-                                   LoadPurpose::UserInference, cancel);
+                router->load_prepared_model(std::move(preparation), info, options, true, pinned,
+                                            cancel);
                 const int pid = router->loaded_model_pid(kv.first);
                 std::lock_guard<std::mutex> lk(*state_mutex);
                 auto it = job_states->find(job_id);

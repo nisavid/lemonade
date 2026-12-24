@@ -65,6 +65,7 @@
     "hrx_bin": "builtin",
     "prefer_system": true
   },
+  "max_gpu_memory_occupancy_gb": -1.0,
   "max_loaded_models": 1,
   "model_catalogs": [],
   "models_dir": "auto",
@@ -85,6 +86,7 @@
     "cuda_bin": "builtin",
     "vulkan_bin": "builtin"
   },
+  "pinned_models": [],
   "port": 13305,
   "rocm_channel": "stable",
   "rocm_install_method": "auto",

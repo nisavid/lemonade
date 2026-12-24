@@ -334,6 +334,7 @@ class WhisperTests(ServerTestBase):
                 )
                 result = response.json()
                 self.assertIn("error", result)
+                self.assertEqual(result["error"]["type"], "invalid_request_error")
                 self.assertIn(response_format, result["error"]["message"])
                 print(f"[OK] FLM correctly rejected response_format={response_format}")
 

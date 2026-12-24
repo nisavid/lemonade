@@ -6,6 +6,20 @@ namespace lemon {
 namespace backends {
 namespace whispercpp {
 
+inline DeviceType device_for_backend(const std::string& backend) {
+    if (backend == "npu") {
+        return DEVICE_NPU;
+    }
+    if (backend == "vulkan" || backend == "metal" || backend == "rocm") {
+        return DEVICE_GPU;
+    }
+    return DEVICE_CPU;
+}
+
+inline SlotPolicy slot_policy_for_backend(const std::string& backend) {
+    return backend == "npu" ? SlotPolicy::ExclusiveNpu : SlotPolicy::Standard;
+}
+
 // The whispercpp backend descriptor (plain data). Header-only `inline const` so it
 // links into both the lemonade CLI and lemond without a separate source file.
 inline const BackendDescriptor descriptor = {

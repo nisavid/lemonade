@@ -20,7 +20,7 @@ permissions:
 jobs:
   check-news-pr:
     name: News changes are in their own PR
-    if: github.event_name == 'pull_request'
+    if: github.repository == 'lemonade-sdk/lemonade' && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -40,7 +40,7 @@ jobs:
 
   publish-news:
     name: Publish news to lemonade-server.ai
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.repository == 'lemonade-sdk/lemonade' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       contents: write

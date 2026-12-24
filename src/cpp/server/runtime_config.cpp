@@ -15,6 +15,10 @@
 #include <unordered_set>
 #include <utility>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace fs = std::filesystem;
 
 namespace lemon {
@@ -80,33 +84,53 @@ static bool is_backend_variant_key(const std::string& config_section,
     return false;
 }
 
+static bool safe_is_directory(const fs::path& path) {
+#ifdef _WIN32
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    std::error_code ec;
+    return fs::is_directory(path, ec);
+#endif
+}
+
+static void validate_rocm_install_method(const std::string& method) {
+    if (method != "auto" && method != "wheel" && method != "tarball") {
+        throw std::invalid_argument(
+            "'rocm_install_method' must be 'auto', 'wheel', or 'tarball'");
+    }
+}
+
 static void validate_extra_models_dir_access(const std::string& raw_dir) {
     if (raw_dir.empty()) {
         return;
     }
 
     const fs::path dir = utils::path_from_utf8(raw_dir);
-    std::error_code status_ec;
-    const fs::file_status status = fs::status(dir, status_ec);
+    if (!safe_is_directory(dir)) {
+        std::error_code status_ec;
+        const fs::file_status status = fs::status(dir, status_ec);
 
-    // Keep the existing runtime semantics for paths that do not exist yet:
-    // DirectoryWatcher may observe the directory if it is created shortly after
-    // configuration. Permission and I/O failures, however, must not be accepted
-    // as a successful config update.
-    if (status_ec) {
-        if (status_ec == std::errc::no_such_file_or_directory) {
+        // Keep the existing runtime semantics for paths that do not exist yet:
+        // DirectoryWatcher may observe the directory if it is created shortly after
+        // configuration. Permission and I/O failures, however, must not be accepted
+        // as a successful config update.
+        if (status_ec) {
+            if (status_ec == std::errc::no_such_file_or_directory) {
+                return;
+            }
+            throw std::invalid_argument(
+                "'extra_models_dir' is not accessible by the Lemonade server: " +
+                raw_dir + " (" + status_ec.message() + ")");
+        }
+        if (!fs::exists(status)) {
             return;
         }
-        throw std::invalid_argument(
-            "'extra_models_dir' is not accessible by the Lemonade server: " +
-            raw_dir + " (" + status_ec.message() + ")");
-    }
-    if (!fs::exists(status)) {
-        return;
-    }
-    if (!fs::is_directory(status)) {
-        throw std::invalid_argument(
-            "'extra_models_dir' must reference a directory: " + raw_dir);
+        if (!fs::is_directory(status)) {
+            throw std::invalid_argument(
+                "'extra_models_dir' must reference a directory: " + raw_dir);
+        }
     }
 
     // status() can succeed when the process can traverse the path but cannot
@@ -274,7 +298,7 @@ void RuntimeConfig::validate_bin_path(const std::string& config_section,
     //   "latest"  — resolve to the most-recent upstream release at lemond start
     if (value.empty() || value == "builtin" || value == "latest") return;
 
-    // Absolute-path values are treated as user-supplied binary directories and
+    // Absolute-path values are treated as user-supplied executable files and
     // must exist. Relative-looking values intentionally fall through to the
     // version-tag branch so backend pins are not interpreted relative to
     // lemond's launch directory.
@@ -453,6 +477,25 @@ int RuntimeConfig::max_loaded_models() const {
     return config_["max_loaded_models"].get<int>();
 }
 
+std::vector<std::string> RuntimeConfig::pinned_models() const {
+    std::shared_lock lock(mutex_);
+    std::vector<std::string> result;
+    if (!config_.contains("pinned_models") || !config_["pinned_models"].is_array()) {
+        return result;
+    }
+    for (const auto& value : config_["pinned_models"]) {
+        if (value.is_string()) {
+            result.push_back(value.get<std::string>());
+        }
+    }
+    return result;
+}
+
+double RuntimeConfig::max_gpu_memory_occupancy_gb() const {
+    std::shared_lock lock(mutex_);
+    return config_["max_gpu_memory_occupancy_gb"].get<double>();
+}
+
 int64_t RuntimeConfig::download_rate_limit_bytes_per_second() const {
     std::shared_lock lock(mutex_);
     if (!config_.contains("download_rate_limit") || !config_["download_rate_limit"].is_string()) {
@@ -592,7 +635,10 @@ std::string RuntimeConfig::rocm_channel_for_recipe(const std::string& recipe) co
 }
 
 std::string RuntimeConfig::rocm_install_method() const {
-    return get_string_opt("LEMONADE_ROCM_INSTALL_METHOD", {"rocm_install_method"}, "auto");
+    std::string method =
+        get_string_opt("LEMONADE_ROCM_INSTALL_METHOD", {"rocm_install_method"}, "auto");
+    validate_rocm_install_method(method);
+    return method;
 }
 
 bool RuntimeConfig::telemetry_enabled() const {
@@ -768,6 +814,12 @@ std::string RuntimeConfig::backend_string(const std::string& backend,
                                            const std::string& key) const {
     std::shared_lock lock(mutex_);
     const json* value = find_backend_value(config_, backend, key);
+    // A malformed binary selection must fail the load that names it, not fall
+    // back to another binary.
+    if (value != nullptr && !value->is_string() && key.size() >= 4 &&
+        key.compare(key.size() - 4, 4, "_bin") == 0) {
+        throw std::invalid_argument("'" + backend + "." + key + "' must be a string");
+    }
     return value != nullptr && value->is_string() ? value->get<std::string>() : "";
 }
 
@@ -978,6 +1030,24 @@ void RuntimeConfig::validate(const std::string& key, const json& value) const {
             throw std::invalid_argument(
                 "'max_loaded_models' must be -1 (unlimited) or a positive integer");
         }
+    } else if (key == "pinned_models") {
+        if (!value.is_array()) {
+            throw std::invalid_argument("'pinned_models' must be an array");
+        }
+        for (const auto& item : value) {
+            if (!item.is_string() || item.get<std::string>().empty()) {
+                throw std::invalid_argument("'pinned_models' must contain non-empty strings");
+            }
+        }
+    } else if (key == "max_gpu_memory_occupancy_gb") {
+        if (!value.is_number()) {
+            throw std::invalid_argument("'max_gpu_memory_occupancy_gb' must be a number");
+        }
+        double gb = value.get<double>();
+        if (gb == 0.0 || (gb < 0.0 && gb != -1.0)) {
+            throw std::invalid_argument(
+                "'max_gpu_memory_occupancy_gb' must be -1 (auto) or a positive number");
+        }
     } else if (key == "ctx_size") {
         if (!value.is_number_integer()) {
             throw std::invalid_argument("'ctx_size' must be an integer");
@@ -1013,17 +1083,13 @@ void RuntimeConfig::validate(const std::string& key, const json& value) const {
         }
         std::string channel = value.get<std::string>();
         if (channel != "stable" && channel != "nightly") {
-            throw std::invalid_argument("'rocm_channel' must be either 'stable', or 'nightly'");
+            throw std::invalid_argument("'rocm_channel' must be either 'stable' or 'nightly'");
         }
     } else if (key == "rocm_install_method") {
         if (!value.is_string()) {
             throw std::invalid_argument("'rocm_install_method' must be a string");
         }
-        std::string method = value.get<std::string>();
-        if (method != "auto" && method != "wheel" && method != "tarball") {
-            throw std::invalid_argument(
-                "'rocm_install_method' must be 'auto', 'wheel', or 'tarball'");
-        }
+        validate_rocm_install_method(value.get<std::string>());
     } else if (key == "telemetry") {
         if (!value.is_object()) {
             throw std::invalid_argument("'telemetry' must be an object");
@@ -1221,6 +1287,11 @@ void RuntimeConfig::validate(const std::string& key, const json& value) const {
 
 void RuntimeConfig::validate_backend(const std::string& backend, const std::string& key,
                                       const json& value) const {
+    if (backend == "llamacpp" && key == "model_executables") {
+        throw std::invalid_argument(
+            "'llamacpp.model_executables' cannot be changed at runtime; "
+            "edit config.json and restart lemond");
+    }
     if (key == "backend") {
         if (!value.is_string()) {
             throw std::invalid_argument("'" + backend + "." + key + "' must be a string");
@@ -1345,16 +1416,6 @@ void RuntimeConfig::apply_changes(const json& changes, json& applied_diff) {
                         applied_diff["telemetry"][t_key] = t_val;
                     }
                 }
-            }
-        } else if (key == "no_broadcast") {
-            bool bcast = !value.get<bool>();
-            bool prev_effective_bcast = (broadcast_override_.has_value())
-                ? *broadcast_override_
-                : (config_.contains("broadcast") && config_["broadcast"].is_boolean() ? config_["broadcast"].get<bool>() : true);
-            config_["broadcast"] = bcast;
-            broadcast_override_ = std::nullopt;
-            if (prev_effective_bcast != bcast) {
-                applied_diff["broadcast"] = bcast;
             }
         } else if (key == "broadcast") {
             bool bcast = value.get<bool>();

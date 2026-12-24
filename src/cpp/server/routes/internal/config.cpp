@@ -1,5 +1,6 @@
 #include <lemon/utils/aixlog.hpp>
 
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/runtime_config.h"
 #include "lemon/server/api_route.h"
 
@@ -51,7 +52,15 @@ public:
 
     void handle(RouteRequest&, httplib::Response& res) override {
         try {
-            res.set_content(ctx_.config->snapshot().dump(), "application/json");
+            json snap = ctx_.config->snapshot();
+            const auto bindings = backends::llamacpp::executable_bindings();
+            if (!bindings->empty()) {
+                if (!snap.contains("llamacpp") || !snap["llamacpp"].is_object()) {
+                    snap["llamacpp"] = json::object();
+                }
+                snap["llamacpp"]["model_executables"] = bindings->to_json();
+            }
+            res.set_content(snap.dump(), "application/json");
         } catch (const std::exception& e) {
             LOG(ERROR, "Server") << "ERROR in /internal/config: " << e.what() << std::endl;
             write_plain_error(res, kUnexpectedException, e.what());

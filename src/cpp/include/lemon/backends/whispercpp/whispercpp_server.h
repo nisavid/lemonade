@@ -22,6 +22,9 @@ public:
 
     ~WhisperServer() override;
 
+    DeviceType effective_device(const RecipeOptions& options) const override;
+    SlotPolicy effective_slot_policy(const RecipeOptions& options) const override;
+
     void load(const std::string& model_name,
              const ModelInfo& model_info,
              const RecipeOptions& options,

@@ -34,6 +34,11 @@ set(LEMONADE_MSI_VERSION
 message(STATUS "Lemonade version: ${PROJECT_VERSION}")
 
 include(CTest)
+# The heaviest compiles in this tree peak near 1.6 GiB.
+if(NOT DEFINED MEMORY_AWARE_JOB_MIB)
+    set(MEMORY_AWARE_JOB_MIB 1536)
+endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/MemoryAwareJobPools.cmake)
 
 # Aggregate build target for the C++ tests selected by packaging CI.
 # Platform-specific tests add themselves only inside their existing if() block.
@@ -1050,6 +1055,7 @@ set(SOURCES_CORE
     src/cpp/server/jobs/job_ops.cpp
     src/cpp/server/jobs/job_manager.cpp
     src/cpp/server/router.cpp
+    src/cpp/server/gpu_memory_planner.cpp
     src/cpp/server/global_vram_monitor.cpp
     src/cpp/server/eviction_engine.cpp
     src/cpp/server/cli_parser.cpp
@@ -1091,6 +1097,7 @@ set(SOURCES_CORE
     src/cpp/server/models/store_builder.cpp
     src/cpp/server/models/sync_service.cpp
     src/cpp/server/models/update_scan.cpp
+    src/cpp/server/models/zerank_defaults.cpp
     src/cpp/server/models/recipe_options_store.cpp
     src/cpp/server/models/scan_catalog.cpp
     src/cpp/server/models/registry_id.cpp
@@ -1098,6 +1105,19 @@ set(SOURCES_CORE
     src/cpp/server/models/routing_parse_options.cpp
     src/cpp/server/models/registry_repository.cpp
     src/cpp/server/hf_variants.cpp
+    src/cpp/server/residency/catalog.cpp
+    src/cpp/server/residency/claims.cpp
+    src/cpp/server/residency/durable_file_adapter_common.cpp
+    src/cpp/server/residency/durable_local_overlay.cpp
+    src/cpp/server/residency/explanations.cpp
+    src/cpp/server/residency/generated_contract.cpp
+    src/cpp/server/residency/local_overlay.cpp
+    src/cpp/server/residency/profiling_capture_authority.cpp
+    src/cpp/server/residency/profiling_common.cpp
+    src/cpp/server/residency/profiling_differential_input.cpp
+    src/cpp/server/residency/profiling_noise.cpp
+    src/cpp/server/residency/profiling_provider.cpp
+    src/cpp/server/residency/profiling_transaction.cpp
     src/cpp/server/wrapped_server.cpp
     src/cpp/server/server_process.cpp
     src/cpp/server/streaming_proxy.cpp
@@ -1131,6 +1151,7 @@ set(SOURCES_CORE
     src/cpp/server/utils/version_utils.cpp
     src/cpp/server/utils/wmi_helper.cpp
     src/cpp/server/utils/network_beacon.cpp
+    src/cpp/server/backends/llamacpp_reranking_adapter.cpp
     src/cpp/server/utils/tcp_jsonl_client.cpp
     src/cpp/server/backends/backend_utils.cpp
     src/cpp/server/backends/systemone_classify.cpp
@@ -1144,26 +1165,36 @@ set(SOURCES_CORE
 
 # Add platform-specific source files to core
 if(WIN32)
+    list(APPEND SOURCES_CORE src/cpp/server/residency/platform/durable_file_adapter_windows.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/path_windows.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/platform/metrics_windows.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/platform/suspend_stub.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/archive_windows.cpp)
+    list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_containment_stub.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_windows.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/network_windows.cpp)
 elseif(APPLE)
+    list(APPEND SOURCES_CORE src/cpp/server/residency/platform/durable_file_adapter_macos.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/macos_system_info.mm)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/path_macos.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/platform/metrics_macos.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/platform/suspend_stub.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/archive_unix.cpp)
+    list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_containment_stub.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_macos.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/network_unix.cpp)
     set_source_files_properties(src/cpp/server/macos_system_info.mm PROPERTIES LANGUAGE OBJCXX)
 elseif(UNIX)
+    list(APPEND SOURCES_CORE src/cpp/server/residency/platform/durable_file_adapter_posix.cpp)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        list(APPEND SOURCES_CORE src/cpp/server/residency/platform/linux_amd_gtt_point_observation_source.cpp)
+    endif()
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/path_linux.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/platform/metrics_linux.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/platform/suspend_linux.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/archive_unix.cpp)
+    list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_containment_linux.cpp)
+    list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_containment_linux_ops.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/process_linux.cpp)
     list(APPEND SOURCES_CORE src/cpp/server/utils/platform/network_unix.cpp)
 endif()
@@ -1232,6 +1263,9 @@ list(APPEND SOURCES_CORE ${LEMON_BACKEND_DESCRIPTOR_SOURCES} ${LEMON_BACKEND_FAC
 # Server core OBJECT library (shared by lemond and Lemonade.exe)
 # ============================================================
 add_library(lemonade-server-core OBJECT ${SOURCES_CORE})
+target_include_directories(lemonade-server-core PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/residency
+)
 
 # ============================================================
 # lemond executable
@@ -2434,6 +2468,9 @@ add_custom_target(embeddable
         "$<TARGET_FILE_DIR:lemond>/resources/backend_versions.json"
         "${EMBEDDABLE_STAGING_DIR}/resources/"
     COMMAND ${CMAKE_COMMAND} -E copy
+        "$<TARGET_FILE_DIR:lemond>/resources/residency_profiles.json"
+        "${EMBEDDABLE_STAGING_DIR}/resources/"
+    COMMAND ${CMAKE_COMMAND} -E copy
         "$<TARGET_FILE_DIR:lemond>/resources/vllm_model_config.json"
         "${EMBEDDABLE_STAGING_DIR}/resources/"
     COMMAND ${CMAKE_COMMAND} -E copy
@@ -2487,6 +2524,333 @@ if(BUILD_TESTING AND EXISTS "${_CMD_COMMAND_LINE_TEST_SRC}")
     add_cpp_ci_test(CmdCommandLineTest CI ON COMMAND test_cmd_command_line)
 endif()
 
+set(_RESIDENCY_CONTRACT_TYPES_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_contract_types.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_CONTRACT_TYPES_TEST_SRC}")
+    add_executable(test_residency_contract_types
+        test/cpp/test_residency_contract_types.cpp
+    )
+    target_include_directories(test_residency_contract_types PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    add_cpp_ci_test(
+        ResidencyContractTypes
+        CI ON
+        COMMAND test_residency_contract_types
+    )
+endif()
+
+set(_RESIDENCY_JOURNAL_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_journal.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_JOURNAL_TEST_SRC}")
+    add_executable(test_residency_journal
+        ${_RESIDENCY_JOURNAL_TEST_SRC}
+        src/cpp/server/residency/journal.cpp
+    )
+    target_include_directories(test_residency_journal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    target_link_libraries(test_residency_journal PRIVATE
+        lemonade-digest-crypto
+        nlohmann_json::nlohmann_json
+    )
+    add_cpp_ci_test(ResidencyJournal CI ON COMMAND test_residency_journal)
+endif()
+
+set(_RESIDENCY_DIGEST_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_digest.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_DIGEST_TEST_SRC}")
+    add_executable(test_residency_digest
+        ${_RESIDENCY_DIGEST_TEST_SRC}
+        src/cpp/server/residency/profiling_common.cpp
+    )
+    target_include_directories(test_residency_digest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/residency
+    )
+    target_link_libraries(test_residency_digest PRIVATE
+        lemonade-digest-crypto
+        nlohmann_json::nlohmann_json
+    )
+    add_cpp_ci_test(ResidencyDigest CI ON COMMAND test_residency_digest)
+endif()
+
+set(_RESIDENCY_CLAIMS_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_claims.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_CLAIMS_TEST_SRC}")
+    add_executable(test_residency_claims
+        ${_RESIDENCY_CLAIMS_TEST_SRC}
+        src/cpp/server/residency/claims.cpp
+    )
+    target_include_directories(test_residency_claims PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    add_cpp_ci_test(ResidencyClaims CI ON COMMAND test_residency_claims)
+endif()
+
+set(_RESIDENCY_CLAIM_FAMILY_LIMIT_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_claim_family_limit.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_CLAIM_FAMILY_LIMIT_TEST_SRC}")
+    add_executable(test_residency_claim_family_limit
+        ${_RESIDENCY_CLAIM_FAMILY_LIMIT_TEST_SRC}
+        src/cpp/server/residency/claims.cpp
+    )
+    target_include_directories(test_residency_claim_family_limit PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    add_cpp_ci_test(ResidencyClaimFamilyLimit CI ON COMMAND test_residency_claim_family_limit)
+endif()
+
+set(_RESIDENCY_LOCAL_OVERLAY_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_local_overlay.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_LOCAL_OVERLAY_TEST_SRC}")
+    add_executable(test_residency_local_overlay
+        ${_RESIDENCY_LOCAL_OVERLAY_TEST_SRC}
+        src/cpp/server/residency/claims.cpp
+        src/cpp/server/residency/local_overlay.cpp
+    )
+    target_include_directories(test_residency_local_overlay PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    target_link_libraries(test_residency_local_overlay PRIVATE
+        lemonade-digest-crypto
+        nlohmann_json::nlohmann_json
+    )
+    add_cpp_ci_test(
+        ResidencyLocalOverlay
+        CI ON
+        COMMAND test_residency_local_overlay ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+endif()
+
+set(_RESIDENCY_CONTRACT_CATALOG_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_contract_catalog.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_CONTRACT_CATALOG_TEST_SRC}")
+    add_executable(test_residency_contract_catalog
+        test/cpp/test_residency_contract_catalog.cpp
+        src/cpp/server/residency/catalog.cpp
+        src/cpp/server/residency/generated_contract.cpp
+    )
+    target_include_directories(test_residency_contract_catalog PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    target_link_libraries(test_residency_contract_catalog PRIVATE
+        lemonade-digest-crypto
+        nlohmann_json::nlohmann_json
+    )
+    target_compile_definitions(test_residency_contract_catalog PRIVATE
+        RESIDENCY_CATALOG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/resources/residency_profiles.json"
+    )
+    add_cpp_ci_test(
+        ResidencyContractCatalog
+        CI ON
+        COMMAND test_residency_contract_catalog
+    )
+endif()
+
+set(_RESIDENCY_CONTRACT_EXPLANATIONS_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_contract_explanations.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_CONTRACT_EXPLANATIONS_TEST_SRC}")
+    add_executable(test_residency_contract_explanations
+        test/cpp/test_residency_contract_explanations.cpp
+        src/cpp/server/residency/explanations.cpp
+        src/cpp/server/residency/generated_contract.cpp
+    )
+    target_include_directories(test_residency_contract_explanations PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    add_cpp_ci_test(
+        ResidencyContractExplanations
+        CI ON
+        COMMAND test_residency_contract_explanations
+    )
+endif()
+
+set(_RESIDENCY_CONTRACT_MATRIX_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_contract_matrix.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_CONTRACT_MATRIX_TEST_SRC}")
+    add_executable(test_residency_contract_matrix
+        ${_RESIDENCY_CONTRACT_MATRIX_TEST_SRC}
+        src/cpp/server/residency/catalog.cpp
+        src/cpp/server/residency/explanations.cpp
+        src/cpp/server/residency/generated_contract.cpp
+    )
+    target_include_directories(test_residency_contract_matrix PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    target_link_libraries(test_residency_contract_matrix PRIVATE
+        lemonade-digest-crypto
+        nlohmann_json::nlohmann_json
+    )
+    target_compile_definitions(test_residency_contract_matrix PRIVATE
+        RESIDENCY_CATALOG_PATH="${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/resources/residency_profiles.json"
+    )
+    add_cpp_ci_test(
+        ResidencyContractMatrix
+        CI ON
+        COMMAND test_residency_contract_matrix
+    )
+endif()
+
+set(_RESIDENCY_PROTOTYPE_TASK014_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_prototype_task014.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROTOTYPE_TASK014_TEST_SRC}")
+    add_executable(test_residency_prototype_task014
+        ${_RESIDENCY_PROTOTYPE_TASK014_TEST_SRC}
+    )
+    add_cpp_ci_test(ResidencyPrototypeContractTask014 CI ON COMMAND test_residency_prototype_task014)
+    set_tests_properties(ResidencyPrototypeContractTask014 PROPERTIES TIMEOUT 45)
+endif()
+
+set(_RESIDENCY_PROTOTYPE_TASK015_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_prototype_task015.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROTOTYPE_TASK015_TEST_SRC}")
+    add_executable(test_residency_prototype_task015
+        ${_RESIDENCY_PROTOTYPE_TASK015_TEST_SRC}
+    )
+    add_cpp_ci_test(ResidencyPrototypeContractTask015 CI ON COMMAND test_residency_prototype_task015)
+    set_tests_properties(ResidencyPrototypeContractTask015 PROPERTIES TIMEOUT 45)
+endif()
+
+set(_RESIDENCY_PROTOTYPE_TASK016_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_prototype_task016.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROTOTYPE_TASK016_TEST_SRC}")
+    add_executable(test_residency_prototype_task016
+        ${_RESIDENCY_PROTOTYPE_TASK016_TEST_SRC}
+    )
+    add_cpp_ci_test(ResidencyPrototypeContractTask016 CI ON COMMAND test_residency_prototype_task016)
+    set_tests_properties(ResidencyPrototypeContractTask016 PROPERTIES TIMEOUT 45)
+endif()
+
+set(_RESIDENCY_PROTOTYPE_TASK017_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_prototype_task017.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROTOTYPE_TASK017_TEST_SRC}")
+    add_executable(test_residency_prototype_task017
+        ${_RESIDENCY_PROTOTYPE_TASK017_TEST_SRC}
+    )
+    add_cpp_ci_test(ResidencyPrototypeContractTask017 CI ON COMMAND test_residency_prototype_task017)
+    set_tests_properties(ResidencyPrototypeContractTask017 PROPERTIES TIMEOUT 45)
+endif()
+
+set(_RESIDENCY_PROTOTYPE_TASK018_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_prototype_task018.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROTOTYPE_TASK018_TEST_SRC}")
+    add_executable(test_residency_prototype_task018
+        ${_RESIDENCY_PROTOTYPE_TASK018_TEST_SRC}
+    )
+    add_cpp_ci_test(ResidencyPrototypeContractTask018 CI ON COMMAND test_residency_prototype_task018)
+    set_tests_properties(ResidencyPrototypeContractTask018 PROPERTIES TIMEOUT 45)
+endif()
+
+if(BUILD_TESTING AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/residency/recovery/durable_journal_public_seam.cpp")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_package(Threads REQUIRED)
+
+    if(WIN32)
+        set(_TASK020_PLATFORM_SOURCE
+            src/cpp/server/residency/platform/durable_file_adapter_windows.cpp
+        )
+    elseif(APPLE)
+        set(_TASK020_PLATFORM_SOURCE
+            src/cpp/server/residency/platform/durable_file_adapter_macos.cpp
+        )
+    else()
+        set(_TASK020_PLATFORM_SOURCE
+            src/cpp/server/residency/platform/durable_file_adapter_posix.cpp
+        )
+    endif()
+
+    add_executable(test_durable_residency_journal
+        test/residency/recovery/durable_journal_public_seam.cpp
+        test/residency/recovery/journal_persistence_test_support.cpp
+        src/cpp/server/residency/claims.cpp
+        src/cpp/server/residency/durable_journal.cpp
+        src/cpp/server/residency/durable_local_overlay.cpp
+        src/cpp/server/residency/durable_file_adapter_common.cpp
+        src/cpp/server/residency/journal.cpp
+        src/cpp/server/residency/local_overlay.cpp
+        ${_TASK020_PLATFORM_SOURCE}
+    )
+    add_library(test_durable_residency_private_authority_gate OBJECT
+        test/residency/recovery/durable_journal_private_authority_gate.cpp
+    )
+    target_include_directories(test_durable_residency_private_authority_gate PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/residency
+    )
+    add_dependencies(test_durable_residency_journal
+        test_durable_residency_private_authority_gate
+    )
+    target_include_directories(test_durable_residency_journal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/residency
+        ${CMAKE_CURRENT_SOURCE_DIR}/test/residency/recovery
+    )
+    target_link_libraries(test_durable_residency_journal PRIVATE
+        lemonade-digest-crypto
+        nlohmann_json::nlohmann_json
+        Threads::Threads
+    )
+    target_compile_definitions(test_durable_residency_journal PRIVATE
+        LEMONADE_RESIDENCY_DURABLE_TESTING
+    )
+    add_cpp_ci_test(
+        ResidencyDurableJournal
+        CI ON
+        COMMAND ${Python3_EXECUTABLE} test/residency/recovery/test_durable_journal_public_seam.py --existing-executable $<TARGET_FILE:test_durable_residency_journal> --compiler ${CMAKE_CXX_COMPILER} --private-authority-gate $<TARGET_OBJECTS:test_durable_residency_private_authority_gate>
+        DEPENDS test_durable_residency_journal
+    )
+    set_tests_properties(ResidencyDurableJournal PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_durable_local_overlay.cpp")
+        add_executable(test_durable_local_overlay
+            test/cpp/test_durable_local_overlay.cpp
+            test/residency/recovery/journal_persistence_test_support.cpp
+            src/cpp/server/residency/claims.cpp
+            src/cpp/server/residency/durable_file_adapter_common.cpp
+            src/cpp/server/residency/durable_journal.cpp
+            src/cpp/server/residency/durable_local_overlay.cpp
+            src/cpp/server/residency/journal.cpp
+            src/cpp/server/residency/local_overlay.cpp
+            ${_TASK020_PLATFORM_SOURCE}
+        )
+        target_include_directories(test_durable_local_overlay PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/residency
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/residency/recovery
+        )
+        target_link_libraries(test_durable_local_overlay PRIVATE
+            lemonade-digest-crypto
+            nlohmann_json::nlohmann_json
+            Threads::Threads
+        )
+        target_compile_definitions(test_durable_local_overlay PRIVATE
+            LEMONADE_RESIDENCY_DURABLE_TESTING
+        )
+        add_cpp_ci_test(
+            ResidencyDurableLocalOverlay
+            CI ON
+            COMMAND test_durable_local_overlay
+        )
+    endif()
+endif()
+
 # ProcessManager zombie detection and non-mutating reap contract.
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_PROCESS_MANAGER_TEST_SRC
@@ -2496,6 +2860,8 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(test_process_manager
             test/cpp/test_process_manager.cpp
             src/cpp/server/utils/process_manager.cpp
+            src/cpp/server/utils/platform/process_containment_linux.cpp
+            src/cpp/server/utils/platform/process_containment_linux_ops.cpp
             src/cpp/server/utils/platform/process_linux.cpp
         )
         target_include_directories(test_process_manager PRIVATE
@@ -2505,6 +2871,159 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Threads REQUIRED)
         target_link_libraries(test_process_manager PRIVATE Threads::Threads)
         add_cpp_ci_test(ProcessManagerTest CI ON COMMAND test_process_manager)
+    endif()
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_PROCESS_CONTAINMENT_LINUX_INTEGRATION_TEST_SRC
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_process_containment_linux_integration.cpp"
+    )
+    if(EXISTS "${_PROCESS_CONTAINMENT_LINUX_INTEGRATION_TEST_SRC}")
+        add_executable(test_process_containment_linux_integration
+            test/cpp/test_process_containment_linux_integration.cpp
+            src/cpp/server/utils/process_manager.cpp
+            src/cpp/server/utils/platform/process_containment_linux.cpp
+            src/cpp/server/utils/platform/process_containment_linux_ops.cpp
+            src/cpp/server/utils/platform/process_linux.cpp
+        )
+        target_include_directories(test_process_containment_linux_integration PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/utils
+            ${CMAKE_CURRENT_BINARY_DIR}/include
+        )
+        find_package(Threads REQUIRED)
+        target_link_libraries(test_process_containment_linux_integration PRIVATE Threads::Threads)
+        add_cpp_ci_test(
+            ProcessContainmentLinuxIntegration
+            CI OFF
+            COMMAND test_process_containment_linux_integration
+        )
+        set_tests_properties(ProcessContainmentLinuxIntegration PROPERTIES
+            SKIP_RETURN_CODE 77
+        )
+    endif()
+endif()
+
+if(BUILD_TESTING
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_process_containment.cpp"
+   AND (WIN32 OR APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    if(WIN32)
+        set(_PROCESS_CONTAINMENT_TEST_PLATFORM_SOURCES
+            src/cpp/server/utils/platform/process_containment_stub.cpp
+            src/cpp/server/utils/platform/process_windows.cpp
+        )
+    elseif(APPLE)
+        set(_PROCESS_CONTAINMENT_TEST_PLATFORM_SOURCES
+            src/cpp/server/utils/platform/process_containment_stub.cpp
+            src/cpp/server/utils/platform/process_macos.cpp
+        )
+    else()
+        set(_PROCESS_CONTAINMENT_TEST_PLATFORM_SOURCES
+            src/cpp/server/utils/platform/process_containment_linux.cpp
+            src/cpp/server/utils/platform/process_containment_linux_ops.cpp
+            src/cpp/server/utils/platform/process_linux.cpp
+        )
+    endif()
+
+    add_executable(test_process_containment
+        test/cpp/test_process_containment.cpp
+        src/cpp/server/utils/process_manager.cpp
+        ${_PROCESS_CONTAINMENT_TEST_PLATFORM_SOURCES}
+    )
+    target_include_directories(test_process_containment PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/utils
+        ${CMAKE_CURRENT_BINARY_DIR}/include
+    )
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_process_containment PRIVATE Threads::Threads)
+    if(WIN32)
+        target_link_libraries(test_process_containment PRIVATE ws2_32)
+    endif()
+    add_cpp_ci_test(
+        ProcessContainmentTest
+        CI ON
+        COMMAND test_process_containment
+    )
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_PROCESS_CONTAINMENT_LINUX_DETERMINISTIC_TEST_SRC
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_process_containment_linux_deterministic.cpp"
+    )
+    if(EXISTS "${_PROCESS_CONTAINMENT_LINUX_DETERMINISTIC_TEST_SRC}")
+        add_executable(test_process_containment_linux_deterministic
+            test/cpp/test_process_containment_linux_deterministic.cpp
+            test/cpp/test_process_containment_linux_deterministic_races.cpp
+            test/cpp/process_containment_linux_fake_ops.cpp
+            src/cpp/server/utils/process_manager.cpp
+            src/cpp/server/utils/platform/process_containment_linux.cpp
+            src/cpp/server/utils/platform/process_linux.cpp
+        )
+        target_include_directories(test_process_containment_linux_deterministic PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/utils
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/cpp
+            ${CMAKE_CURRENT_BINARY_DIR}/include
+        )
+        find_package(Threads REQUIRED)
+        target_link_libraries(test_process_containment_linux_deterministic PRIVATE Threads::Threads)
+        add_cpp_ci_test(
+            ProcessContainmentLinuxDeterministic
+            CI ON
+            COMMAND test_process_containment_linux_deterministic
+        )
+    endif()
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_LINUX_AMD_GTT_POINT_OBSERVATION_SOURCE_TEST_SRC
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_linux_amd_gtt_point_observation_source.cpp"
+    )
+    if(EXISTS "${_LINUX_AMD_GTT_POINT_OBSERVATION_SOURCE_TEST_SRC}")
+        add_executable(test_linux_amd_gtt_point_observation_source
+            ${_LINUX_AMD_GTT_POINT_OBSERVATION_SOURCE_TEST_SRC}
+            src/cpp/server/residency/platform/linux_amd_gtt_point_observation_source.cpp
+            src/cpp/server/residency/profiling_common.cpp
+            src/cpp/server/residency/profiling_provider.cpp
+            src/cpp/server/utils/process_manager.cpp
+            src/cpp/server/utils/platform/process_containment_linux.cpp
+            src/cpp/server/utils/platform/process_containment_linux_ops.cpp
+            src/cpp/server/utils/platform/process_linux.cpp
+        )
+        target_include_directories(test_linux_amd_gtt_point_observation_source PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/residency
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/server/utils
+        )
+        find_package(Threads REQUIRED)
+        target_link_libraries(test_linux_amd_gtt_point_observation_source PRIVATE
+            lemonade-digest-crypto
+            Threads::Threads
+        )
+        add_cpp_ci_test(
+            LinuxAmdGttPointObservationSource
+            CI ON
+            COMMAND test_linux_amd_gtt_point_observation_source
+        )
+    endif()
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_SYSTEM_METRICS_LINUX_TEST_SRC
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_system_metrics_linux.cpp"
+    )
+    if(EXISTS "${_SYSTEM_METRICS_LINUX_TEST_SRC}")
+        add_executable(test_system_metrics_linux
+            test/cpp/test_system_metrics_linux.cpp
+            src/cpp/server/platform/metrics_linux.cpp
+        )
+        target_include_directories(test_system_metrics_linux PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+            ${LIBDRM_INCLUDE_DIRS}
+        )
+        target_link_directories(test_system_metrics_linux PRIVATE ${LIBDRM_LIBRARY_DIRS})
+        target_link_libraries(test_system_metrics_linux PRIVATE ${LIBDRM_LIBRARIES})
+        add_cpp_ci_test(SystemMetricsLinuxTest CI ON COMMAND test_system_metrics_linux)
     endif()
 endif()
 
@@ -2608,6 +3127,16 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/test/server_backend_args_auth.py"
             --server-binary "$<TARGET_FILE:lemond>"
         DEPENDS lemond
+    )
+endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_cpp_ci_test(PersistentPinsHttpTest CI ON
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/server_pins.py"
+            --server-binary "$<TARGET_FILE:lemond>"
+        DEPENDS lemond
+        TIMEOUT 300
     )
 endif()
 
@@ -2778,9 +3307,23 @@ if(BUILD_TESTING AND EXISTS "${_MODEL_RESIDENCY_TEST_SRC}")
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
         ${CMAKE_CURRENT_BINARY_DIR}/include
     )
+    target_link_libraries(test_model_residency PRIVATE nlohmann_json::nlohmann_json)
 
     include(CTest)
     add_cpp_ci_test(ModelResidencyTest CI ON COMMAND test_model_residency)
+endif()
+
+set(_MODEL_LOAD_TRACKER_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_model_load_tracker.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_MODEL_LOAD_TRACKER_TEST_SRC}")
+    add_executable(test_model_load_tracker
+        test/cpp/test_model_load_tracker.cpp
+    )
+    target_include_directories(test_model_load_tracker PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
+    )
+    add_cpp_ci_test(ModelLoadTrackerTest CI ON COMMAND test_model_load_tracker)
 endif()
 
 # Pure version-resolution policy test (lemon::resolve_latest_pin). Header-only
@@ -2803,8 +3346,8 @@ if(BUILD_TESTING AND EXISTS "${_LATEST_FALLBACK_TEST_SRC}")
     add_cpp_ci_test(LatestVersionFallbackTest CI ON COMMAND test_latest_version_fallback)
 endif()
 
-# Label-to-deployment-mode mapping (lemon::get_model_type_from_labels). Header-only,
-# so the test links nothing beyond the standard library.
+# Label-to-deployment-mode mapping (lemon::get_model_type_from_labels). Header-only;
+# nlohmann_json is linked only for its include path (via backend_descriptor.h).
 set(_MODEL_TYPE_CLASSIFIER_TEST_SRC
     "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_model_type_classifier.cpp"
 )
@@ -2816,6 +3359,7 @@ if(BUILD_TESTING AND EXISTS "${_MODEL_TYPE_CLASSIFIER_TEST_SRC}")
         ${CMAKE_CURRENT_SOURCE_DIR}/src/cpp/include
         ${CMAKE_CURRENT_BINARY_DIR}/include
     )
+    target_link_libraries(test_model_type_classifier PRIVATE nlohmann_json::nlohmann_json)
 
     include(CTest)
     add_cpp_ci_test(ModelTypeClassifierTest CI ON COMMAND test_model_type_classifier)
@@ -3975,6 +4519,13 @@ if(BUILD_TESTING AND EXISTS "${_CONFIG_MERGING_TEST_SRC}")
     add_cpp_ci_test(ConfigMergingTest CI ON COMMAND test_config_merging)
 endif()
 
+set(_PIN_CONFIG_PERSISTENCE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_pin_config_persistence.cpp")
+if(BUILD_TESTING AND EXISTS "${_PIN_CONFIG_PERSISTENCE_TEST_SRC}")
+    add_executable(test_pin_config_persistence test/cpp/test_pin_config_persistence.cpp)
+    target_link_libraries(test_pin_config_persistence PRIVATE lemonade-server-core)
+    add_cpp_ci_test(PinConfigPersistenceTest CI ON COMMAND test_pin_config_persistence)
+endif()
+
 set(_CONFIG_DISCOVERY_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_config_discovery.cpp")
 if(BUILD_TESTING AND EXISTS "${_CONFIG_DISCOVERY_TEST_SRC}")
     add_executable(test_config_discovery test/cpp/test_config_discovery.cpp)
@@ -4077,6 +4628,14 @@ if(BUILD_TESTING AND EXISTS "${_ROCM_ROOT_TEST_SRC}")
     add_executable(test_rocm_root_resolution test/cpp/test_rocm_root_resolution.cpp)
     target_link_libraries(test_rocm_root_resolution PRIVATE lemonade-server-core)
     add_cpp_ci_test(RocmRootResolutionTest CI OFF COMMAND test_rocm_root_resolution)
+endif()
+
+set(_THEROCK_RUNTIME_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_therock_runtime.cpp")
+if(BUILD_TESTING AND EXISTS "${_THEROCK_RUNTIME_TEST_SRC}")
+    add_executable(test_therock_runtime test/cpp/test_therock_runtime.cpp)
+    target_link_libraries(test_therock_runtime PRIVATE lemonade-server-core)
+    add_dependencies(test_therock_runtime copy_resources)
+    add_cpp_ci_test(TheRockRuntimeTest CI ON COMMAND test_therock_runtime)
 endif()
 
 set(_GPU_ENV_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_backend_utils_gpu_env.cpp")
@@ -4437,6 +4996,203 @@ if(BUILD_TESTING)
     set_tests_properties(HttplibDetection_polluted_target_fatal PROPERTIES WILL_FAIL TRUE)
     add_cpp_ci_test(HttplibDetection_wolfssl_target CI OFF COMMAND ${CMAKE_COMMAND} -B ${CMAKE_CURRENT_BINARY_DIR}/test_httplib_wolfssl_target -S ${CMAKE_CURRENT_SOURCE_DIR}/test/cmake -DTEST_CASE=wolfssl_target -DDETECTION_MACRO_PATH=${CMAKE_SOURCE_DIR}/cmake/DetectSystemHttplib.cmake)
 endif()
+include(${CMAKE_CURRENT_SOURCE_DIR}/test/cmake/memory_aware_job_pools/tests.cmake OPTIONAL)
+
+set(_GPU_MEMORY_PLANNER_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_gpu_memory_planner.cpp")
+if(BUILD_TESTING AND EXISTS "${_GPU_MEMORY_PLANNER_TEST_SRC}")
+    add_executable(
+        test_gpu_memory_planner
+        test/cpp/test_gpu_memory_planner.cpp
+        src/cpp/server/gpu_memory_planner.cpp)
+    target_include_directories(test_gpu_memory_planner PRIVATE src/cpp/include)
+    target_link_libraries(test_gpu_memory_planner PRIVATE nlohmann_json::nlohmann_json)
+    add_cpp_ci_test(GpuMemoryPlannerTest CI ON COMMAND test_gpu_memory_planner)
+endif()
+
+set(_ROUTER_MODEL_LIFECYCLE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_router_model_lifecycle.cpp")
+if(BUILD_TESTING AND EXISTS "${_ROUTER_MODEL_LIFECYCLE_TEST_SRC}")
+    add_executable(test_router_model_lifecycle test/cpp/test_router_model_lifecycle.cpp)
+    target_link_libraries(test_router_model_lifecycle PRIVATE lemonade-server-core)
+    add_cpp_ci_test(RouterModelLifecycleTest CI ON COMMAND test_router_model_lifecycle)
+    set_tests_properties(RouterModelLifecycleTest PROPERTIES TIMEOUT 30)
+endif()
+
+set(_ROUTER_ADMISSION_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_router_admission.cpp")
+if(BUILD_TESTING AND EXISTS "${_ROUTER_ADMISSION_TEST_SRC}")
+    add_executable(test_router_admission test/cpp/test_router_admission.cpp)
+    target_link_libraries(test_router_admission PRIVATE lemonade-server-core)
+    add_cpp_ci_test(RouterAdmissionTest CI ON COMMAND test_router_admission)
+endif()
+
+set(_LOAD_ROUTE_UPDATE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_load_route_update.cpp")
+if(BUILD_TESTING AND EXISTS "${_LOAD_ROUTE_UPDATE_TEST_SRC}")
+    add_executable(test_load_route_update test/cpp/test_load_route_update.cpp)
+    target_link_libraries(test_load_route_update PRIVATE lemonade-server-core)
+    add_dependencies(test_load_route_update copy_resources)
+    add_cpp_ci_test(LoadRouteUpdateTest CI ON COMMAND test_load_route_update)
+endif()
+
+set(_RESIDENCY_PROFILING_NOISE_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_noise.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_NOISE_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_noise
+        test/cpp/test_residency_profiling_noise.cpp
+    )
+    target_link_libraries(test_residency_profiling_noise PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingNoise
+        CI ON
+        COMMAND test_residency_profiling_noise
+    )
+    set_tests_properties(
+        ResidencyProfilingNoise PROPERTIES TIMEOUT 30
+    )
+endif()
+
+set(_RESIDENCY_PROFILING_NOISE_TREND_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_noise_trend.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_NOISE_TREND_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_noise_trend
+        test/cpp/test_residency_profiling_noise_trend.cpp
+    )
+    target_link_libraries(test_residency_profiling_noise_trend PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingNoiseTrend
+        CI ON
+        COMMAND test_residency_profiling_noise_trend
+    )
+    set_tests_properties(
+        ResidencyProfilingNoiseTrend PROPERTIES TIMEOUT 30
+    )
+endif()
+
+set(_RESIDENCY_PROFILING_NOISE_PROVENANCE_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_noise_provenance.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_NOISE_PROVENANCE_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_noise_provenance
+        test/cpp/test_residency_profiling_noise_provenance.cpp
+    )
+    target_link_libraries(test_residency_profiling_noise_provenance PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingNoiseProvenance
+        CI ON
+        COMMAND test_residency_profiling_noise_provenance
+    )
+    set_tests_properties(
+        ResidencyProfilingNoiseProvenance PROPERTIES TIMEOUT 30
+    )
+endif()
+
+set(_RESIDENCY_PROFILING_DIFFERENTIAL_INPUT_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_differential_input.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_DIFFERENTIAL_INPUT_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_differential_input
+        test/cpp/test_residency_profiling_differential_input.cpp
+    )
+    target_link_libraries(test_residency_profiling_differential_input PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingDifferentialInput
+        CI ON
+        COMMAND test_residency_profiling_differential_input
+    )
+    set_tests_properties(
+        ResidencyProfilingDifferentialInput PROPERTIES TIMEOUT 30
+    )
+endif()
+
+set(_RESIDENCY_PROFILING_TRANSACTION_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_transaction.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_TRANSACTION_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_transaction
+        test/cpp/test_residency_profiling_transaction.cpp
+    )
+    target_link_libraries(test_residency_profiling_transaction PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingTransaction
+        CI ON
+        COMMAND test_residency_profiling_transaction
+    )
+    set_tests_properties(ResidencyProfilingTransaction PROPERTIES TIMEOUT 30)
+endif()
+
+set(_RESIDENCY_PROFILING_PROVIDER_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_provider.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_PROVIDER_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_provider
+        test/cpp/test_residency_profiling_provider.cpp
+    )
+    target_link_libraries(test_residency_profiling_provider PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingProvider
+        CI ON
+        COMMAND test_residency_profiling_provider
+    )
+    set_tests_properties(ResidencyProfilingProvider PROPERTIES TIMEOUT 30)
+endif()
+
+set(_RESIDENCY_PROFILING_INTERVAL_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_interval.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_INTERVAL_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_interval
+        test/cpp/test_residency_profiling_interval.cpp
+    )
+    target_link_libraries(test_residency_profiling_interval PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingInterval
+        CI ON
+        COMMAND test_residency_profiling_interval
+    )
+    set_tests_properties(ResidencyProfilingInterval PROPERTIES TIMEOUT 30)
+endif()
+
+set(_RESIDENCY_PROFILING_CAPTURE_AUTHORITY_TEST_SRC
+    "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_residency_profiling_capture_authority.cpp"
+)
+if(BUILD_TESTING AND EXISTS "${_RESIDENCY_PROFILING_CAPTURE_AUTHORITY_TEST_SRC}")
+    add_executable(
+        test_residency_profiling_capture_authority
+        test/cpp/test_residency_profiling_capture_authority.cpp
+    )
+    target_link_libraries(test_residency_profiling_capture_authority PRIVATE
+        lemonade-server-core
+    )
+    add_cpp_ci_test(
+        ResidencyProfilingCaptureAuthority
+        CI ON
+        COMMAND test_residency_profiling_capture_authority
+    )
+    set_tests_properties(
+        ResidencyProfilingCaptureAuthority PROPERTIES TIMEOUT 30
+    )
+endif()
 
 # Routing-helper reconciliation: durable needed-set + non-blocking prune that
 # skips busy/pinned helpers, plus a policy-update-vs-busy concurrency race.
@@ -4481,4 +5237,12 @@ if(BUILD_TESTING AND EXISTS "${_MODEL_SYNC_TEST_SRC}")
 
     include(CTest)
     add_cpp_ci_test(ModelSyncServiceTest CI ON COMMAND test_model_sync_service)
+endif()
+
+set(_LLAMACPP_EXECUTABLE_BINDING_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_llamacpp_executable_binding.cpp")
+if(BUILD_TESTING AND EXISTS "${_LLAMACPP_EXECUTABLE_BINDING_TEST_SRC}")
+    add_executable(test_llamacpp_executable_binding test/cpp/test_llamacpp_executable_binding.cpp)
+    target_link_libraries(test_llamacpp_executable_binding PRIVATE lemonade-server-core)
+    add_dependencies(test_llamacpp_executable_binding copy_resources)
+    add_cpp_ci_test(LlamaCppExecutableBindingTest CI ON COMMAND test_llamacpp_executable_binding)
 endif()

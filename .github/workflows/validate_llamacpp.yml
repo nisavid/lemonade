@@ -15,8 +15,8 @@ on:
     - cron: "0 16 * * 0"
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'pull_request' && 'pr' || github.run_id }}
@@ -1200,6 +1200,7 @@ jobs:
       contents: write
       pull-requests: write
     if: >-
+      github.repository == 'lemonade-sdk/lemonade' &&
       always() &&
       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
       needs.get-latest-releases.result == 'success' &&

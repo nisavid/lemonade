@@ -25,6 +25,7 @@
 #include <lemon/models/store_snapshot.h>
 #include <lemon/models/routing_parse_options.h>
 #include <lemon/models/model_index.h>
+#include <lemon/models/zerank_defaults.h>
 #include <lemon/routing_policy_parser.h>
 #include <lemon/utils/backend_args.h>
 #include <lemon/utils/json_utils.h>
@@ -582,6 +583,11 @@ models::CatalogSetDeps ModelManager::make_catalog_deps(
         if (!illegal.empty()) {
             return describe_illegal_labels(info.model_name, illegal);
         }
+        models::normalize_zerank_2_labels(info);
+        illegal = lemon::backends::illegal_deployment_labels(info.labels, info.recipe);
+        if (!illegal.empty()) {
+            return describe_illegal_labels(info.model_name, illegal);
+        }
         lemon::backends::ensure_deployment_label(info.labels, info.recipe);
         return std::string();
     };
@@ -965,6 +971,10 @@ std::string ModelManager::get_public_model_name(const std::string& model_name) {
 
 bool ModelManager::model_exists(const std::string& model_name) {
     return store_.exists(model_name);
+}
+
+bool ModelManager::is_cache_key(const std::string& cache_key) {
+    return snapshot()->find(cache_key) != nullptr;
 }
 
 std::optional<std::string> ModelManager::validate_collection_request(

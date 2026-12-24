@@ -6,6 +6,14 @@ namespace lemon {
 namespace backends {
 namespace sdcpp {
 
+inline DeviceType device_for_backend(const std::string& backend) {
+    if (backend == "vulkan" || backend == "metal" || backend == "cuda" ||
+        backend == "rocm" || backend.rfind("rocm-", 0) == 0) {
+        return DEVICE_GPU;
+    }
+    return DEVICE_CPU;
+}
+
 // The sdcpp backend descriptor (plain data). Header-only `inline const` so it
 // links into both the lemonade CLI and lemond without a separate source file.
 inline const BackendDescriptor descriptor = {

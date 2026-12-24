@@ -1,6 +1,7 @@
 #pragma once
 
 #include <map>
+#include <set>
 #include <string>
 
 namespace lemon {
@@ -24,7 +25,10 @@ struct BackendAvailability {
     bool assume_dgpu_gtt = false;
 
     double system_ram_gb = 0.0;
+    // One pool, which is what a backend that streams its model can address.
     double largest_mem_pool_gb = 0.0;
+    // All the pools of one device together, which is what a resident model can fill.
+    double largest_mem_capacity_gb = 0.0;
 
     // Named in the filter reason text, not used to decide anything.
     std::string processor = "Unknown";
@@ -33,6 +37,9 @@ struct BackendAvailability {
     std::map<std::string, RecipeAvailability> recipes;
     std::map<std::string, std::string> model_unsupported_reasons;
     std::map<std::string, double> model_memory_pools;
+    // Models with an executable binding, valid or not: they do not need the managed
+    // backend, so its support on this machine does not decide their visibility.
+    std::set<std::string> models_with_own_executable;
 
 // An unknown recipe counts as supported.
     const RecipeAvailability& recipe(const std::string& name) const {

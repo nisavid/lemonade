@@ -6,6 +6,10 @@ namespace lemon {
 namespace backends {
 namespace llamacpp {
 
+inline DeviceType device_for_backend(const std::string& backend) {
+    return backend == "cpu" || backend == "system" ? DEVICE_CPU : DEVICE_GPU;
+}
+
 // The llamacpp backend descriptor (plain data). Header-only `inline const` so it
 // links into both the lemonade CLI and lemond without a separate source file.
 inline const BackendDescriptor descriptor = {
@@ -32,6 +36,12 @@ inline const BackendDescriptor descriptor = {
         {"parallel_requests", "--parallel-requests", 0, "SIZE",
          "Chat requests that run at the same time in total, each with the full context size (1-8; 0 = backend default, usually one); reload required",
          "Llama.cpp Backend Options"},
+        {"llamacpp_reranking_adapter", "", "", "ARGS",
+         "Reranking response adapter", "Llama.cpp Reranking Options"},
+        {"llamacpp_reranking_true_token_id", "", -1, "SIZE",
+         "Token ID representing a relevant document", "Llama.cpp Reranking Options"},
+        {"llamacpp_reranking_logit_scale", "", 5.0, "SIZE",
+         "Logit scale for reranking relevance scores", "Llama.cpp Reranking Options"},
     },
     /*support*/ {
         {"system", BackendTier::Core, BackendFormat::Native, {"linux"}, {{"cpu", {"x86_64", "arm64"}}}, "x86_64/ARM64 CPU, GPU"},

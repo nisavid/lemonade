@@ -21,6 +21,7 @@
 #include <cctype>
 
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 
 #ifdef HAVE_LIBCAP
 #include <sys/capability.h>
@@ -186,6 +187,9 @@ pid_t LinuxProcessPlatform::spawn_process(
     int stdout_pipe[2],
     int stderr_pipe[2]) {
 
+    const bool parent_thread_is_process_leader =
+        static_cast<pid_t>(syscall(SYS_gettid)) == getpid();
+
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -194,7 +198,11 @@ pid_t LinuxProcessPlatform::spawn_process(
 
     if (pid == 0) {
         // Child process
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        // Linux sends this signal when the forking thread exits, even if the
+        // parent process remains alive.
+        if (parent_thread_is_process_leader) {
+            prctl(PR_SET_PDEATHSIG, SIGTERM);
+        }
 
         if (!working_dir.empty()) {
             chdir(working_dir.c_str());

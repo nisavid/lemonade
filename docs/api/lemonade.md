@@ -14,6 +14,9 @@ We have designed a set of Lemonade-specific endpoints to enable client applicati
 | `POST` | [`/v1/models/check-updates`](#post-v1modelscheck-updates) | Manually check downloaded models for upstream updates |
 | `POST` | [`/v1/models/register`](#post-v1modelsregister) | Register or update a user model definition without downloading it |
 | `POST` | [`/v1/pull`](#post-v1pull) | Install a model |
+| `GET` | [`/v1/pins`](#get-v1pins) | List persistent model pins |
+| `POST` | [`/v1/pins`](#post-v1pins) | Pin a model persistently |
+| `DELETE` | [`/v1/pins/{model_name}`](#delete-v1pinsmodel_name) | Remove a persistent model pin |
 | `GET` | [`/v1/downloads`](#get-v1downloads) | List server-owned download jobs |
 | `POST` | [`/v1/downloads/control`](#post-v1downloadscontrol) | Pause, cancel, or remove server-owned download jobs |
 | `GET` | [`/v1/registry/search`](#get-v1registrysearch) | Search Hugging Face or ModelScope for model repositories |
@@ -635,6 +638,161 @@ A `progress` event reports one file; a `complete` event follows the last one, an
 | `503` | `registry_unavailable` | Without `stream`, the model registry rate-limits or is temporarily unavailable; the `Retry-After` header and the body's `upstream_status_code` carry the details |
 <!-- END GENERATED: lemonade.pull -->
 
+<!-- BEGIN GENERATED: lemonade.pins_list -->
+## `GET /v1/pins`
+<sub>![Status](https://img.shields.io/badge/status-fully_available-green)</sub>
+
+Lists the models in the `pinned_models` setting of `config.json`. Lemonade loads them when it starts, and never unloads a loaded one to make room for another model. A model pinned only for its current process, with [`POST /v1/load`](#post-v1load) or [`POST /internal/pin`](./internal.md#post-internalpin), is not listed.
+
+Requires `LEMONADE_API_KEY` when it is set.
+
+### Parameters
+
+This endpoint does not take any parameters.
+
+### Example
+
+=== "PowerShell"
+
+    ```powershell
+    Invoke-WebRequest -Uri "http://localhost:13305/v1/pins"
+    ```
+
+=== "Bash"
+
+    ```bash
+    curl http://localhost:13305/v1/pins
+    ```
+
+**Response:** `200 OK`
+
+```json
+{"data": [{"model_name": "Qwen3-0.6B-GGUF", "loaded": true, "load_error": null}]}
+```
+
+### Response format
+
+- `data` - One entry per pinned model.
+  - `model_name` - The pinned model.
+  - `loaded` - Whether the model is loaded now.
+  - `load_error` - Why the model's last load failed, or `null`.
+
+### Errors
+
+| Status | When |
+|--------|------|
+| `500` | The request fails unexpectedly |
+<!-- END GENERATED: lemonade.pins_list -->
+
+<!-- BEGIN GENERATED: lemonade.pins_create -->
+## `POST /v1/pins`
+<sub>![Status](https://img.shields.io/badge/status-fully_available-green)</sub>
+
+Pins a loaded or loading model and adds it to the `pinned_models` setting of `config.json`, so Lemonade loads it again when it restarts. A pinned model is never unloaded to make room for another one.
+
+Requires `LEMONADE_API_KEY` when it is set.
+
+### Parameters
+
+| Parameter | Required | Description | Status |
+|-----------|----------|-------------|--------|
+| `model_name` or `model` | Yes | [Lemonade Server model name](https://lemonade-server.ai/models.html). | <sub>![Status](https://img.shields.io/badge/available-green)</sub> |
+
+### Example
+
+=== "PowerShell"
+
+    ```powershell
+    Invoke-WebRequest `
+      -Uri "http://localhost:13305/v1/pins" `
+      -Method POST `
+      -Headers @{ "Content-Type" = "application/json" } `
+      -Body '{"model_name": "Qwen3-0.6B-GGUF"}'
+    ```
+
+=== "Bash"
+
+    ```bash
+    curl http://localhost:13305/v1/pins \
+      -H "Content-Type: application/json" \
+      -d '{"model_name": "Qwen3-0.6B-GGUF"}'
+    ```
+
+**Response:** `200 OK`
+
+```json
+{"status": "success", "model_name": "Qwen3-0.6B-GGUF"}
+```
+
+### Response format
+
+- `status` - Always `success`.
+- `model_name` - The pinned model.
+
+### Errors
+
+| Status | Code | When |
+|--------|------|------|
+| `400` | `invalid_json` | The body is not a JSON object |
+| `400` | `missing_argument` | A required argument is missing |
+| `400` | `invalid_argument` | An argument or a value nested in it has the wrong JSON type, or a value its schema does not list |
+| `400` |  | The model is a collection; pin its loaded components instead |
+| `400` | `model_not_loaded_or_loading` | The model is neither loaded, loading, nor awaiting an automatic reload |
+| `404` | `model_not_supported` | The requested model is filtered out on this system, such as an NPU model without an NPU |
+| `404` | `model_not_found` | The requested model is not in the registry |
+| `500` |  | The request fails unexpectedly |
+<!-- END GENERATED: lemonade.pins_create -->
+
+<!-- BEGIN GENERATED: lemonade.pins_delete -->
+## `DELETE /v1/pins/{model_name}`
+<sub>![Status](https://img.shields.io/badge/status-fully_available-green)</sub>
+
+Removes a model from the `pinned_models` setting of `config.json` and unpins its running process. The model stays loaded, and may be unloaded later to make room for another one. Succeeds when the model is not pinned.
+
+Requires `LEMONADE_API_KEY` when it is set.
+
+### Parameters
+
+| Parameter | Required | Description | Status |
+|-----------|----------|-------------|--------|
+| `model_name` (path) | Yes | The pinned model, as listed by [`GET /v1/pins`](#get-v1pins). Percent-encode characters that a URL path reserves. | <sub>![Status](https://img.shields.io/badge/available-green)</sub> |
+
+A `pinned: true` saved as a recipe option with [`POST /v1/load`](#post-v1load) is kept: the model's next load pins it again.
+
+### Example
+
+=== "PowerShell"
+
+    ```powershell
+    Invoke-WebRequest `
+      -Uri "http://localhost:13305/v1/pins/Qwen3-0.6B-GGUF" `
+      -Method DELETE
+    ```
+
+=== "Bash"
+
+    ```bash
+    curl -X DELETE http://localhost:13305/v1/pins/Qwen3-0.6B-GGUF
+    ```
+
+**Response:** `200 OK`
+
+```json
+{"status": "success", "model_name": "Qwen3-0.6B-GGUF"}
+```
+
+### Response format
+
+- `status` - Always `success`.
+- `model_name` - The unpinned model.
+
+### Errors
+
+| Status | When |
+|--------|------|
+| `500` | The request fails unexpectedly |
+<!-- END GENERATED: lemonade.pins_delete -->
+
 <!-- BEGIN GENERATED: lemonade.downloads -->
 ## `GET /v1/downloads`
 <sub>![Status](https://img.shields.io/badge/status-fully_available-green)</sub>
@@ -1252,6 +1410,7 @@ A collection, which has no checkpoint of its own.
 | `400` | `missing_argument` | A required argument is missing |
 | `400` | `invalid_argument` | An argument or a value nested in it has the wrong JSON type, or a value its schema does not list |
 | `400` |  | On-demand models cannot be loaded through /v1/load |
+| `400` | `invalid_request` | `llamacpp_backend` names a backend other than the executable that `llamacpp.model_executables` binds the model to |
 | `400` | `model_load_refused` | The backend refuses the requested model as it is registered, before it starts anything, such as a decision model whose GGUF type the bundled llama.cpp does not support |
 | `403` | `admin_required` | The request changes backend arguments or a collection manifest source without admin authorization |
 | `404` | `model_not_supported` | The requested model is filtered out on this system, such as an NPU model without an NPU |

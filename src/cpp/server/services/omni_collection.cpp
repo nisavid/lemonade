@@ -48,13 +48,17 @@ void run_omni_collection(ServerContext& ctx, RouteRequest& req, httplib::Respons
                             << info.model_name << std::endl;
         ApiRoute::stream_response(
             req, res,
-            [request = req.body, info, router, model_manager, ensure_loaded](
+            [request = req.body, info, router, model_manager, loader, ensure_loaded](
                 const std::string&, httplib::DataSink& sink) {
                 CollectionOrchestrator orchestrator(*router, *model_manager, ensure_loaded);
                 try {
                     orchestrator.chat_completion_stream(request, info, sink);
                 } catch (const std::exception& e) {
                     LOG(ERROR, "Server") << "Collection streaming failed: " << e.what() << std::endl;
+                    const std::string frames =
+                        "data: " + loader->model_error(info.model_name, e.what()).dump() +
+                        "\n\ndata: [DONE]\n\n";
+                    sink.write(frames.data(), frames.size());
                 }
             });
         return;

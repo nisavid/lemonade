@@ -3,6 +3,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,6 +85,63 @@ void legacy_pin() {
     check(lemon::utils::parse_custom_args(cleaned) ==
               std::vector<std::string>({"--system-prompt-file", "/a b/p.txt", "--temp", "1"}),
           "quoted values survive when the pin is dropped");
+}
+
+void legacy_pin_beside_quotes() {
+    using parallel::drop_legacy_parallel_pin;
+    check(drop_legacy_parallel_pin("--flag '' --parallel 1") == "--flag ''",
+          "an empty value before the pin is kept");
+    check(drop_legacy_parallel_pin("--flag \"\" -np 1") == "--flag \"\"",
+          "an empty double-quoted value before the pin is kept");
+    check(drop_legacy_parallel_pin("--parallel 1 '' --x") == "'' --x",
+          "an empty argument after the pin is kept");
+    check(drop_legacy_parallel_pin("--parallel=1 '' --y") == "'' --y",
+          "an empty argument after --parallel=1 is kept");
+    check(drop_legacy_parallel_pin("--parallel '' 1") == "--parallel '' 1",
+          "an empty value is not the pin's 1");
+
+    const std::string escaped_quote = "--system-prompt \"a \\\" --parallel 1 b\"";
+    check(drop_legacy_parallel_pin(escaped_quote) == escaped_quote,
+          "an escaped quote does not end the value that holds the pin's text");
+    const std::string escaped_json = "--chat-template-kwargs \"{\\\"note\\\": \\\"it's\\\"}\"";
+    check(drop_legacy_parallel_pin(escaped_json + " --parallel 1") == escaped_json,
+          "the pin after an escaped JSON value is cut and the value stays as written");
+}
+
+std::vector<std::string> without_pins(const std::vector<std::string>& tokens) {
+    std::vector<std::string> kept;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        if ((tokens[i] == "--parallel" || tokens[i] == "-np") && i + 1 < tokens.size() &&
+            tokens[i + 1] == "1") {
+            ++i;
+            continue;
+        }
+        if (tokens[i] != "--parallel=1" && tokens[i] != "-np=1") kept.push_back(tokens[i]);
+    }
+    return kept;
+}
+
+// Whatever the string holds, dropping the pin removes the pin's tokens and no others,
+// as the parser that builds the backend's argv reads them.
+void legacy_pin_matches_the_parser() {
+    const std::vector<std::string> pieces = {
+        " ", " ", " ", "'", "\"", "\\", "1", "a", "=", "--x", "--parallel", "-np",
+        "--parallel 1", " --parallel 1 ", "-np 1", "--parallel=1", "-np=1", "''", "\"\"",
+    };
+    std::mt19937 random(20261224);
+    std::uniform_int_distribution<std::size_t> piece(0, pieces.size() - 1);
+    std::uniform_int_distribution<int> length(0, 12);
+    for (int round = 0; round < 200000; ++round) {
+        std::string args;
+        for (int n = length(random); n > 0; --n) args += pieces[piece(random)];
+        const auto expected = without_pins(lemon::utils::parse_custom_args(args));
+        const std::string cleaned = parallel::drop_legacy_parallel_pin(args);
+        if (lemon::utils::parse_custom_args(cleaned) != expected) {
+            std::cerr << "  input:  [" << args << "]\n  result: [" << cleaned << "]\n";
+            check(false, "dropping the pin leaves every other argument as the parser reads it");
+            return;
+        }
+    }
 }
 
 void contexts() {
@@ -211,6 +269,8 @@ void launch_arguments() {
 int main() {
     option();
     legacy_pin();
+    legacy_pin_beside_quotes();
+    legacy_pin_matches_the_parser();
     contexts();
     verification();
     reports();

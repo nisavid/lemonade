@@ -1,22 +1,24 @@
+#include <lemon/amdxdna_accel.h>
 #include <lemon/system_metrics_platform.h>
+
+#include "amd_gpu_type.h"
+#include "nvidia_metrics.h"
+
 #include <algorithm>
-#include <fstream>
-#include <sstream>
-#include <filesystem>
-#include <cstring>
-#include <vector>
-#include <utility>
 #include <chrono>
+#include <cmath>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <libdrm/drm.h>
 #include <map>
 #include <mutex>
-#include "nvidia_metrics.h"
-#include "amd_gpu_type.h"
-#include <cmath>
-#include <fcntl.h>
-#include <unistd.h>
+#include <sstream>
 #include <sys/ioctl.h>
-#include <libdrm/drm.h>
-#include <lemon/amdxdna_accel.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -130,6 +132,29 @@ std::vector<GpuDeviceMetrics> query_amd_gpu_metrics() {
 
 } // namespace
 
+double aggregate_linux_gpu_memory_usage_gb(
+    const std::vector<LinuxGpuMemoryUsageSample>& samples,
+    bool enable_discrete_gpu_gtt) {
+    bool found_memory_info = false;
+    uint64_t total_memory_bytes = 0;
+
+    for (const auto& sample : samples) {
+        if (!sample.vram_used_bytes && !sample.gtt_used_bytes) {
+            continue;
+        }
+
+        found_memory_info = true;
+        total_memory_bytes += sample.vram_used_bytes.value_or(0);
+        if (!sample.is_discrete_gpu || enable_discrete_gpu_gtt) {
+            total_memory_bytes += sample.gtt_used_bytes.value_or(0);
+        }
+    }
+
+    return found_memory_info
+        ? total_memory_bytes / (1024.0 * 1024.0 * 1024.0)
+        : -1.0;
+}
+
 class LinuxMetricsPlatform : public SystemMetricsPlatform {
 public:
     const char* get_platform_name() const override {
@@ -226,6 +251,52 @@ public:
         auto nvidia = query_nvidia_gpu_metrics();
         devices.insert(devices.end(), nvidia.begin(), nvidia.end());
         return gpu_tracker_.update(devices);
+    }
+
+    // Memory in use on every AMD GPU together, for the GPU memory budget. The
+    // no-argument form reports the primary GPU alone.
+    double get_vram_usage_gb(bool enable_discrete_gpu_gtt) override {
+        try {
+            std::string drm_path = "/sys/class/drm";
+
+            if (!fs::exists(drm_path)) {
+                return -1.0;
+            }
+
+            std::vector<LinuxGpuMemoryUsageSample> samples;
+
+            for (const auto& entry : fs::directory_iterator(drm_path)) {
+                std::string card_name = entry.path().filename().string();
+                if (card_name.find("card") != 0 || card_name.find("-") != std::string::npos) {
+                    continue;
+                }
+
+                std::string device_path = entry.path().string() + "/device";
+                LinuxGpuMemoryUsageSample sample;
+                sample.is_discrete_gpu = fs::exists(device_path + "/board_info");
+
+                std::ifstream vram_file(device_path + "/mem_info_vram_used");
+                if (vram_file.is_open()) {
+                    uint64_t vram_used = 0;
+                    vram_file >> vram_used;
+                    sample.vram_used_bytes = vram_used;
+                }
+
+                std::ifstream gtt_file(device_path + "/mem_info_gtt_used");
+                if (gtt_file.is_open()) {
+                    uint64_t gtt_used = 0;
+                    gtt_file >> gtt_used;
+                    sample.gtt_used_bytes = gtt_used;
+                }
+
+                samples.push_back(sample);
+            }
+
+            return aggregate_linux_gpu_memory_usage_gb(
+                samples, enable_discrete_gpu_gtt);
+        } catch (...) {
+            return -1.0;
+        }
     }
 
     double get_npu_utilization() override {

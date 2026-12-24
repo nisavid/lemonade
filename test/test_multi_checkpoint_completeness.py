@@ -1,6 +1,7 @@
 import json
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -32,12 +33,28 @@ class TestMultiCheckpointCompleteness(unittest.TestCase):
         self.stop_server()
         shutil.rmtree(self.tmp_dir)
 
+    def list_row_for_model(self, output, model_id):
+        row = next((line for line in output.splitlines() if model_id in line), None)
+        self.assertIsNotNone(
+            row, f"Model {model_id} not found in CLI output:\n{output}"
+        )
+        return row
+
+    def write_stub_gguf(self, path):
+        with open(path, "wb") as f:
+            f.write(b"GGUF")
+            f.write(struct.pack("<I", 3))  # version
+            f.write(struct.pack("<Q", 0))  # tensor_count
+            f.write(struct.pack("<Q", 0))  # kv_count
+
     def start_server(self, capture_output=False):
         self.stop_server()
         env = os.environ.copy()
         # Ensure it doesn't use the real HF cache
         env["HF_HUB_CACHE"] = os.path.join(self.tmp_dir, "hf")
         os.makedirs(env["HF_HUB_CACHE"], exist_ok=True)
+        env["XDG_RUNTIME_DIR"] = os.path.join(self.tmp_dir, "xdg-runtime")
+        os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
 
         stdout = subprocess.PIPE if capture_output else subprocess.DEVNULL
         stderr = subprocess.PIPE if capture_output else subprocess.DEVNULL
@@ -49,11 +66,11 @@ class TestMultiCheckpointCompleteness(unittest.TestCase):
             text=True,
             env=env,
         )
-        for i in range(30):
+        for _ in range(30):
             try:
                 requests.get(f"http://localhost:{self.port}/api/v1/models", timeout=1)
                 break
-            except:
+            except requests.RequestException:
                 time.sleep(1)
         else:
             self.fail("Server timed out")
@@ -65,7 +82,7 @@ class TestMultiCheckpointCompleteness(unittest.TestCase):
                 stdout, stderr = self.server_proc.communicate(timeout=5)
                 self.server_stdout = stdout if stdout else ""
                 self.server_stderr = stderr if stderr else ""
-            except:
+            except subprocess.TimeoutExpired:
                 self.server_proc.kill()
                 stdout, stderr = self.server_proc.communicate()
                 self.server_stdout = stdout if stdout else ""
@@ -90,8 +107,7 @@ class TestMultiCheckpointCompleteness(unittest.TestCase):
         with open(os.path.join(self.tmp_dir, "user_models.json"), "w") as f:
             json.dump(user_models, f)
 
-        with open(path1, "wb") as f:
-            f.write(b"GGUF")
+        self.write_stub_gguf(path1)
 
         self.start_server(capture_output=True)
 
@@ -101,11 +117,7 @@ class TestMultiCheckpointCompleteness(unittest.TestCase):
             text=True,
         )
         self.assertEqual(list_result.returncode, 0, list_result.stderr)
-        component_rows = [
-            line for line in list_result.stdout.splitlines() if comp_id in line
-        ]
-        self.assertTrue(component_rows, list_result.stdout)
-        self.assertIn("No", component_rows[0])
+        self.assertIn("No", self.list_row_for_model(list_result.stdout, comp_id))
 
         subprocess.run(
             [self.cli_bin, "--port", str(self.port), "pull", coll_id],

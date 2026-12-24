@@ -859,6 +859,14 @@ sys.exit(0)
 
     def test_045_config_set_broadcast(self):
         """Verify that CLI config set can modify broadcast setting, and client CLI works with --discovery / --no-discovery."""
+        response = requests.get(
+            f"http://localhost:{PORT}/internal/config",
+            headers=_auth_headers(),
+            timeout=10,
+        )
+        self.assertEqual(response.status_code, 200)
+        prior_broadcast = response.json().get("broadcast", True)
+
         try:
             # 1. Set broadcast to false using the CLI config set
             result = self.assertCommandSucceeds(
@@ -917,8 +925,15 @@ sys.exit(0)
                 ]
             )
         finally:
-            # Restore default
-            run_cli_command(["--port", str(PORT), "config", "set", "broadcast=true"])
+            run_cli_command(
+                [
+                    "--port",
+                    str(PORT),
+                    "config",
+                    "set",
+                    f"broadcast={str(prior_broadcast).lower()}",
+                ]
+            )
 
     # =============================================================================
     # Pull Tests
@@ -1778,6 +1793,80 @@ sys.exit(0)
             self.assertIn("never", argv)
             self.assertIn("--custom", argv)
             self.assertIn("a b", argv)
+
+    def test_102j_launch_unknown_agent_with_provider_names_the_agent(self):
+        """An unknown agent is the error to report, not a misused --provider."""
+        result = self.assertCommandFails(
+            ["launch", "no-such-agent", "--provider", "x"], timeout=TIMEOUT_DEFAULT
+        )
+        output = result.stdout + result.stderr
+        self.assertIn("no-such-agent", output)
+        self.assertNotIn("--provider is only supported", output)
+
+    def test_102i_launch_recipe_env_var_bindings_preserved(self):
+        """Launch should continue honoring hidden recipe env vars like LEMONADE_CTX_SIZE."""
+        if IS_WINDOWS:
+            self.skipTest(WINDOWS_LAUNCH_STUB_SKIP_REASON)
+
+        with tempfile.TemporaryDirectory(prefix="lemonade-launch-stub-") as temp_dir:
+            capture_path = os.path.join(temp_dir, "claude_capture_ctx_env.json")
+            self._write_fake_agent(temp_dir, "claude", capture_path)
+            env = self._build_stubbed_agent_env(temp_dir)
+            env["LEMONADE_CTX_SIZE"] = "2048"
+
+            result = run_cli_command(
+                [
+                    "launch",
+                    "claude",
+                    "--model",
+                    ENDPOINT_TEST_MODEL,
+                ],
+                timeout=TIMEOUT_DEFAULT,
+                env=env,
+            )
+
+            self.assertEqual(result.returncode, 0)
+            self.assertTrue(
+                os.path.exists(capture_path),
+                "Fake claude binary was not executed",
+            )
+
+            deadline = time.time() + TIMEOUT_MODEL_OPERATION
+            loaded_model = None
+            while time.time() < deadline:
+                try:
+                    response = requests.get(
+                        f"http://127.0.0.1:{PORT}/api/v1/health",
+                        headers=_auth_headers(),
+                        timeout=TIMEOUT_DEFAULT,
+                    )
+                    if response.status_code != 200:
+                        time.sleep(1)
+                        continue
+                    health_data = response.json()
+                except (requests.RequestException, ValueError):
+                    time.sleep(1)
+                    continue
+                loaded_model = next(
+                    (
+                        model
+                        for model in health_data.get("all_models_loaded", [])
+                        if model.get("model_name") == ENDPOINT_TEST_MODEL
+                    ),
+                    None,
+                )
+                recipe_options = (loaded_model or {}).get("recipe_options", {})
+                if recipe_options.get("ctx_size") == 2048:
+                    break
+                time.sleep(1)
+
+            self.assertIsNotNone(
+                loaded_model, f"Model {ENDPOINT_TEST_MODEL} should be loaded"
+            )
+            self.assertEqual(
+                loaded_model.get("recipe_options", {}).get("ctx_size"),
+                2048,
+            )
 
     def test_103_launch_explicit_model_with_repo_flags_is_deterministic(self):
         """Explicit model should skip import flow even when repo flags are present."""

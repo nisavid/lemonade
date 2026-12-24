@@ -24,9 +24,14 @@ on:
         required: false
         default: false
         type: boolean
+      probe_windows_durable_convergence:
+        description: 'Run the opt-in Windows durable namespace convergence assertion'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
   actions: read  # Required for SignPath to read workflow/job details
 
 concurrency:
@@ -74,7 +79,9 @@ jobs:
 
   source-tarball:
     name: Build Source Tarball
-    if: startsWith(github.ref, 'refs/heads/release-v') || startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      github.repository == 'lemonade-sdk/lemonade' &&
+      (startsWith(github.ref, 'refs/heads/release-v') || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.get_version.outputs.version }}
@@ -130,7 +137,7 @@ jobs:
         uses: ./.github/actions/install-wix
 
       - name: Cache FetchContent dependencies
-        uses: actions/cache@v5
+        uses: actions/cache@v4
         with:
           path: build/_deps
           # vs2026 marker: VS 2022-built _deps are generator-incompatible with the
@@ -197,6 +204,71 @@ jobs:
 
           if ($failures.Count -gt 0) { exit 1 }
           Write-Host "Build and packaging successful!" -ForegroundColor Green
+
+      - name: Build durable residency tests on Windows
+        id: build-durable-residency-tests
+        shell: PowerShell
+        run: |
+          cmake --build build --config Release --target test_durable_residency_journal test_durable_local_overlay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run durable residency tests on Windows
+        id: run-durable-residency-tests
+        shell: PowerShell
+        run: |
+          ctest --test-dir build -C Release --no-tests=error --output-on-failure -R "^(ResidencyDurableJournal|ResidencyDurableLocalOverlay)$"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Diagnose durable residency test failure on Windows
+        if: failure() && steps.run-durable-residency-tests.outcome == 'failure'
+        shell: PowerShell
+        run: |
+          $diagnostic_exit = 0
+          $diagnostics = @(
+            "$PWD/build/Release/test_durable_residency_journal.exe",
+            "$PWD/build/Release/test_durable_local_overlay.exe"
+          )
+          foreach ($diagnostic in $diagnostics) {
+            if (-not (Test-Path $diagnostic)) {
+              $diagnostic_exit = 1
+              continue
+            }
+            & $diagnostic
+            if ($LASTEXITCODE -ne 0) {
+              $diagnostic_exit = $LASTEXITCODE
+            }
+          }
+          if ($diagnostic_exit -ne 0) { exit $diagnostic_exit }
+
+      - name: Probe Windows durable namespace convergence
+        if: >-
+          always() && github.event_name == 'workflow_dispatch' &&
+          inputs.probe_windows_durable_convergence == true &&
+          steps.build-durable-residency-tests.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          git rev-parse HEAD
+          $exe = "$PWD/build/Release/test_durable_residency_journal.exe"
+          $log = "$PWD/windows-fixed-namespace-reproducer.log"
+          & $exe --reproduce-windows-fixed-namespace-stage-race 2>&1 | Tee-Object -FilePath $log
+          $reproducer_exit = $LASTEXITCODE
+          "exit_code=$reproducer_exit" | Tee-Object -FilePath $log -Append
+          "log_sha256=$((Get-FileHash -Algorithm SHA256 $log).Hash.ToLowerInvariant())"
+          exit $reproducer_exit
+
+      - name: Preserve Windows durable namespace probe evidence
+        if: >-
+          always() && github.event_name == 'workflow_dispatch' &&
+          inputs.probe_windows_durable_convergence == true &&
+          steps.build-durable-residency-tests.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: Windows_Durable_Namespace_Probe
+          path: windows-fixed-namespace-reproducer.log
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Upload Lemonade Server Installers
         uses: actions/upload-artifact@v7
@@ -381,7 +453,9 @@ jobs:
     runs-on: windows-latest
     needs: bundle-windows-unsigned
     # Sign on tag pushes (releases) or when manually enabled via workflow_dispatch
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.enable_signing == true
+    if: >-
+      github.repository == 'lemonade-sdk/lemonade' &&
+      (startsWith(github.ref, 'refs/tags/v') || inputs.enable_signing == true)
     steps:
       - name: Sign Windows release files with SignPath
         uses: signpath/github-action-submit-signing-request@v2
@@ -1196,6 +1270,13 @@ jobs:
           echo "Archive contents:"
           tar tzf "$ARCHIVE"
           ls -lh "$ARCHIVE"
+
+      - name: Run durable residency journal test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build --preset default --target test_durable_residency_journal
+          ctest --test-dir build --output-on-failure --no-tests=error -R '^ResidencyDurableJournal$'
 
       - name: Upload embeddable archive
         uses: actions/upload-artifact@v4
@@ -2044,6 +2125,10 @@ jobs:
     env:
       LEMONADE_VERSION: ${{ needs.build-lemonade-rpm.outputs.version }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
       - name: Download Lemonade .rpm Package
         uses: actions/download-artifact@v7
         with:
@@ -2053,7 +2138,7 @@ jobs:
       - name: Install and verify Lemonade (.rpm)
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           RPM_FILE="lemonade-server-${LEMONADE_VERSION}-fc${{ matrix.fedora-version }}.${{ matrix.rpm-arch }}.rpm"
 
@@ -2063,7 +2148,13 @@ jobs:
               exit 1
           fi
 
-          dnf install -y shadow-utils "$RPM_FILE"
+          CATALOG_MEMBER="/opt/share/lemonade-server/resources/residency_profiles.json"
+          CATALOG_MEMBERS=$(rpm -qpl "$RPM_FILE" | grep -E '(^|/)residency_profiles\.json$')
+          CATALOG_MEMBER_COUNT=$(printf '%s\n' "$CATALOG_MEMBERS" | wc -l)
+          test "$CATALOG_MEMBER_COUNT" -eq 1
+          test "$CATALOG_MEMBERS" = "$CATALOG_MEMBER"
+
+          dnf install -y shadow-utils diffutils "$RPM_FILE"
 
           echo "Installed package information:"
           rpm -qi lemonade-server
@@ -2073,10 +2164,17 @@ jobs:
 
           test -f /opt/bin/lemonade
           test -f /opt/bin/lemond
+          test -f /opt/share/lemonade-server/resources/residency_profiles.json
+          CATALOG_FILES=$(find "/opt" -type f -name 'residency_profiles.json')
+          CATALOG_FILE_COUNT=$(printf '%s\n' "$CATALOG_FILES" | wc -l)
+          test "$CATALOG_FILE_COUNT" -eq 1
+          test "$CATALOG_FILES" = "/opt/share/lemonade-server/resources/residency_profiles.json"
+          cmp -s "$CATALOG_FILES" "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json"
 
           /opt/bin/lemonade --version
           /opt/bin/lemond --version
 
+          rpm -qpl "$RPM_FILE" | grep -Fx "/opt/share/lemonade-server/resources/residency_profiles.json"
           rpm -qpl "$RPM_FILE" | grep -Fx "/usr/lib/systemd/user/lemond.service"
           rpm -qpl --dump "$RPM_FILE" \
             | grep -E '^/usr/lib/systemd/user/lemond\.service ' \
@@ -2222,6 +2320,10 @@ jobs:
     env:
       LEMONADE_VERSION: ${{ needs.build-lemonade-embeddable-windows.outputs.version }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
       - name: Download embeddable archive
         uses: actions/download-artifact@v4
         with:
@@ -2234,7 +2336,36 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $archiveDir = "lemonade-embeddable-$($env:LEMONADE_VERSION)-windows-x64"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead("$archiveDir.zip")
+          try {
+              $catalogArchivePath = "$archiveDir/resources/residency_profiles.json"
+              $catalogEntries = @($archive.Entries | Where-Object { [System.IO.Path]::GetFileName($_.FullName) -eq "residency_profiles.json" })
+              if ($catalogEntries.Count -ne 1) {
+                  throw "Expected exactly one residency catalog in $archiveDir.zip; found $($catalogEntries.Count)."
+              }
+              if ($catalogEntries[0].FullName -ne $catalogArchivePath) {
+                  throw "Residency catalog is not at $catalogArchivePath in $archiveDir.zip."
+              }
+          } finally {
+              $archive.Dispose()
+          }
           Expand-Archive -Path "$archiveDir.zip" -DestinationPath .
+
+          $catalogFiles = @(Get-ChildItem -LiteralPath $archiveDir -Recurse -File -Filter "residency_profiles.json")
+          if ($catalogFiles.Count -ne 1) {
+              throw "Expected exactly one residency catalog under $archiveDir; found $($catalogFiles.Count)."
+          }
+          $canonicalCatalog = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path "$archiveDir\resources\residency_profiles.json"))
+          if ($catalogFiles[0].FullName -ne $canonicalCatalog) {
+              throw "Residency catalog is not at $canonicalCatalog."
+          }
+          $sourceCatalog = Join-Path $env:GITHUB_WORKSPACE "src\cpp\resources\residency_profiles.json"
+          $packagedHash = (Get-FileHash -LiteralPath $catalogFiles[0].FullName -Algorithm SHA256).Hash
+          $sourceHash = (Get-FileHash -LiteralPath $sourceCatalog -Algorithm SHA256).Hash
+          if ($packagedHash -ne $sourceHash) {
+              throw "Extracted residency catalog bytes differ from the source catalog."
+          }
 
           # Verify expected files
           $expected = @(
@@ -2245,6 +2376,7 @@ jobs:
               "$archiveDir\resources\server_models.json",
               "$archiveDir\resources\backend_versions.json",
               "$archiveDir\resources\defaults.json",
+              "$archiveDir\resources\residency_profiles.json",
               "$archiveDir\resources\toolDefinitions.json"
           )
           $failures = @()
@@ -2596,6 +2728,13 @@ jobs:
           .venv/bin/python -m test.utils.reset_server_state --best-effort --label "ubuntu eviction"
           .venv/bin/python test/server_eviction.py --wrapped-server llamacpp --backend cpu --cli-binary lemonade
 
+      - name: Test pinning
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          .venv/bin/python -m test.utils.reset_server_state --best-effort --label "ubuntu pinning"
+          .venv/bin/python test/server_pinning.py --wrapped-server llamacpp --backend cpu --cli-binary lemonade
+
       # Must run last: its tearDown stops lemond via /internal/shutdown to
       # launch its own instance, and nothing after it can rely on the server.
       - name: Test llamacpp-system
@@ -2604,6 +2743,13 @@ jobs:
         run: |
           .venv/bin/python -m test.utils.reset_server_state --best-effort --label "ubuntu llamacpp-system"
           .venv/bin/python test/test_llamacpp_system_backend.py --cli-binary lemonade
+
+      # Runs its own lemond on an OS-assigned port, so it needs no shared server.
+      - name: Test llamacpp executable bindings
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          .venv/bin/python test/test_llamacpp_executable_bindings.py --cli-binary lemonade
 
       - name: Capture and upload server logs
         if: always()
@@ -3259,7 +3405,9 @@ jobs:
     # A stable tag points at a commit that already had a candidate build, so its artifacts
     # exist and describe the same commit range; regenerating them would only reword what the
     # release admin already read. The release job tolerates this job being skipped.
-    if: startsWith(github.ref, 'refs/heads/release-v')
+    if: >-
+      github.repository == 'lemonade-sdk/lemonade' &&
+      startsWith(github.ref, 'refs/heads/release-v')
     runs-on: [self-hosted, stx-halo, Linux, X64, lemon-prod]
     timeout-minutes: 180
     # The workflow-level grant is `contents: write` and nothing else. repo-manager reads this
@@ -3313,10 +3461,13 @@ jobs:
     # Candidates skip sign-windows-release, so a plain `needs` would skip this
     # job too; check the results explicitly instead.
     if: >-
+      github.repository == 'lemonade-sdk/lemonade' &&
       !cancelled() &&
       (startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release-v')) &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled')
+    permissions:
+      contents: write
     env:
       LEMONADE_VERSION: ${{ needs.build-lemonade-rpm.outputs.version }}
       # A release branch build is a candidate: published unsigned as a prerelease

@@ -9,6 +9,7 @@
 #include "lemon/server.h"
 #include "lemon/server/api_route.h"
 #include "lemon/server/download_manager.h"
+#include "lemon/server/residency_profiling_gate.h"
 
 namespace lemon {
 namespace {
@@ -53,6 +54,8 @@ public:
 
     void handle(RouteRequest&, httplib::Response& res) override {
         LOG(INFO, "Server") << "Shutdown request received" << std::endl;
+
+        ctx_.profiling_gate->close();
 
         // Child processes (llama-server, etc.) must be gone before the caller proceeds,
         // or they outlive lemond as zombies.

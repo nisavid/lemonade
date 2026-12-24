@@ -31,8 +31,10 @@ namespace {
 // Kokoro doesn't expose backend selection through RuntimeConfig; we resolve it
 // from the host platform so each OS gets the right binary archive.
 std::string default_kokoro_backend() {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
     return "metal";
+#elif defined(__APPLE__)
+    throw std::runtime_error("[KokoroServer] Kokoro is supported only on Apple Silicon macOS");
 #else
     return "cpu";
 #endif
@@ -48,10 +50,14 @@ InstallParams KokoroServer::get_install_params(const std::string& backend, const
         params.filename = "kokoros-windows-x86_64.tar.gz";
 #elif defined(__linux__)
         params.filename = "kokoros-linux-x86_64.tar.gz";
+#else
+        throw std::runtime_error("CPU kokoros backend is currently supported only on Windows and Linux");
 #endif
     } else if (backend == "metal") {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
         params.filename = "kokoros-darwin-arm64-metal.tar.gz";
+#else
+        throw std::runtime_error("Metal kokoros backend is currently supported only on Apple Silicon macOS");
 #endif
     } else {
         throw std::runtime_error("[KokoroServer] Unknown kokoros backend: " + backend);

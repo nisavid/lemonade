@@ -19,6 +19,7 @@ concurrency:
 
 jobs:
   notify:
+    if: github.repository == 'lemonade-sdk/lemonade'
     runs-on: ubuntu-latest
     permissions:
       issues: write

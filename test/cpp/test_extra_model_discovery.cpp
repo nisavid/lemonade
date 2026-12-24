@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -490,6 +491,46 @@ static void test_loom_bundle_payload_is_not_a_model() {
     fs::remove_all(dir);
 }
 
+// A file and a folder that share a name are two models, and neither hides the other.
+static void test_root_file_beside_a_folder_of_the_same_name() {
+    fs::path dir = make_temp_dir();
+    touch(dir / "twin.gguf");
+    touch(dir / "twin" / "weights.gguf");
+
+    ScanCatalog manager = ScanCatalog::for_dir(dir.string());
+    auto models = manager.enumerate({});
+
+    std::set<std::string> files;
+    for (const auto& [id, info] : models) {
+        files.insert(fs::path(info.resolved_path()).filename().string());
+    }
+    check("a root file and a folder of the same name give two models", models.size() == 2);
+    check("both keep their own file",
+          files == std::set<std::string>{"twin.gguf", "weights.gguf"});
+    const ModelInfo* root_file = find_model(models, "extra.twin");
+    check("the root file keeps the short id",
+          root_file != nullptr &&
+              fs::path(root_file->resolved_path()).filename() == "twin.gguf");
+
+    fs::remove_all(dir);
+}
+
+// "user.x" names a registered model, so a scanned file must not claim it.
+static void test_reserved_source_prefix_stems_are_skipped() {
+    fs::path dir = make_temp_dir();
+    touch(dir / "user.claimed.gguf");
+    touch(dir / "builtin.claimed.gguf");
+    touch(dir / "extra.claimed.gguf");
+    touch(dir / "plain.gguf");
+
+    ScanCatalog manager = ScanCatalog::for_dir(dir.string());
+    auto models = manager.enumerate({});
+    check("only the file without a source prefix is listed",
+          models.size() == 1 && find_model(models, "extra.plain") != nullptr);
+
+    fs::remove_all(dir);
+}
+
 int main() {
     test_root_files();
     test_split_variant_folder();
@@ -512,6 +553,8 @@ int main() {
     test_discovery_is_independent_of_creation_order();
     test_qualified_id_skips_kept_folder_name();
     test_loom_bundle_payload_is_not_a_model();
+    test_root_file_beside_a_folder_of_the_same_name();
+    test_reserved_source_prefix_stems_are_skipped();
 
     if (g_failures == 0) {
         std::printf("All extra model discovery tests passed.\n");

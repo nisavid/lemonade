@@ -856,6 +856,10 @@ void check_system_backend() {
                       .find("loom-serve not found in PATH") != std::string::npos &&
               missing_bin["loom"].value("default_backend", "") == "hrx");
 
+    const json missing_configured = build_recipes(empty_bin, strix_devices, "system", true);
+    check("A configured loom:system that cannot run falls back to a backend that can",
+          missing_configured["loom"].value("default_backend", "") == "hrx");
+
     const json unsupported_gpu = build_recipes(system_bin, cpu_only_devices, "auto", true);
     check("loom:system stays unsupported when no supported AMD GPU is present",
           unsupported_gpu["loom"]["backends"]["system"].value("state", "") == "unsupported");

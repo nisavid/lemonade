@@ -2,6 +2,8 @@
 
 #include <lemon/backends/backend_descriptor_registry.h>
 #include <lemon/backends/backend_registry.h>
+#include <lemon/backends/llamacpp/llamacpp_executable_binding.h>
+#include <lemon/gpu_memory_planner.h>
 #include <lemon/models/model_info.h>
 #include <lemon/runtime_config.h>
 #include <lemon/system_info.h>
@@ -94,6 +96,16 @@ double device_memory_pool_gb(const std::string& device_type, const nlohmann::jso
     return memory_of_device(device, behavior);
 }
 
+double device_memory_capacity_gb(const std::string& device_type, const nlohmann::json& device,
+                                 bool assume_dgpu_gtt) {
+    if (device_type != "amd_gpu") {
+        return device_memory_pool_gb(device_type, device, assume_dgpu_gtt);
+    }
+    return gpu_memory_capacity_from_pools_gb(
+        device.value("vram_gb", 0.0), device.value("virtual_mem_gb", 0.0),
+        device.value("integrated", true), assume_dgpu_gtt);
+}
+
 // Resolves everything the hardware filter needs from configuration and system
 // info. Keeping the reads here is what lets filter_hardware() stay a pure
 // function of its inputs instead of reaching into backend and system headers.
@@ -139,6 +151,9 @@ BackendAvailability probe_backend_availability(
             curr_mem_pool_gb = device_memory_pool_gb(dev_type, dev, availability.assume_dgpu_gtt);
             largest_mem_pool_gb = largest_mem_pool_gb < curr_mem_pool_gb ? curr_mem_pool_gb
                                                                          : largest_mem_pool_gb;
+            availability.largest_mem_capacity_gb = std::max(
+                availability.largest_mem_capacity_gb,
+                device_memory_capacity_gb(dev_type, dev, availability.assume_dgpu_gtt));
         }
     }
     availability.largest_mem_pool_gb = largest_mem_pool_gb;
@@ -158,9 +173,8 @@ BackendAvailability probe_backend_availability(
 
     static bool debug_printed = false;
     if (!debug_printed) {
-        double max_model_size_gb = largest_mem_pool_gb > (system_ram_gb * 0.8)
-                                       ? largest_mem_pool_gb
-                                       : (system_ram_gb * 0.8);
+        const double max_model_size_gb =
+            std::max(availability.largest_mem_capacity_gb, system_ram_gb * 0.8);
         LOG(INFO, "ModelManager") << "Backend availability:" << std::endl;
         LOG(INFO, "ModelManager") << "  - NPU hardware: " << (npu_available ? "Yes" : "No")
                                   << std::endl;
@@ -210,8 +224,18 @@ BackendAvailability probe_backend_availability(
         debug_printed = true;
     }
 
+    // Rejected entries (and, under a map-level error, all llama.cpp entries) stay
+    // listed so loads report the configuration error instead of "model not found".
+    const auto bindings = backends::llamacpp::executable_bindings();
     for (const auto& [name, info] : models) {
         const std::string& recipe = info.recipe;
+        if (recipe == "llamacpp") {
+            const auto* entry = bindings->find(name);
+            if (!bindings->map_error().empty() ||
+                (entry && entry->state != backends::llamacpp::BindingState::Unbound)) {
+                availability.models_with_own_executable.insert(name);
+            }
+        }
         if (const auto* ops = backends::ops_for(recipe)) {
             const auto backends = ops->model_backends(info);
             if (backends && backends->empty()) {

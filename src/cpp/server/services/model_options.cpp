@@ -9,6 +9,7 @@
 
 #include "lemon/auto_tune.h"
 #include "lemon/backends/backend_descriptor_registry.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/backends/llamacpp/llamacpp_rulehead.h"
 #include "lemon/backends/llamacpp/llamacpp_systemone.h"
 #include "lemon/model_manager.h"
@@ -80,12 +81,13 @@ void respond_with_model_options(ServerContext& ctx, const std::string& id,
         if (mutation && !mutation(model_key, info, res)) return;
 
         const RecipeOptions no_request_options(info.recipe, json::object());
-        RecipeOptions effective = ctx.router->resolve_effective_options(info, no_request_options);
+        RecipeOptions effective = ctx.router->resolve_effective_options(info, no_request_options, model_key);
 
         const json opts = model_manager.options(model_key);
         ModelInfo without_saved = info;
         without_saved.recipe_options = RecipeOptions(info.recipe, opts["defaults"]);
-        RecipeOptions defaults = ctx.router->resolve_effective_options(without_saved, no_request_options);
+        RecipeOptions defaults = ctx.router->resolve_effective_options(
+            without_saved, no_request_options, model_key);
 
         // `effective` and `defaults` double as replayable /v1/load bodies.
         json effective_json = resolve_all_recipe_options(effective);
@@ -100,7 +102,11 @@ void respond_with_model_options(ServerContext& ctx, const std::string& id,
         } else {
             int64_t auto_ctx = -1;
             try {
-                auto_ctx = per_request_auto_ctx_size(effective, info);
+                AutoCtxSource source;
+                source.managed_build =
+                    !backends::llamacpp::executable_bindings()->bound(model_key);
+                auto_ctx = per_request_auto_ctx_size(effective, info,
+                                                     /*allow_cuda_install=*/false, source);
             } catch (const std::invalid_argument&) {
                 // The load reports why; the options view shows the context as unresolved.
             }

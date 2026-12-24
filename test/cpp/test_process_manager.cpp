@@ -4,6 +4,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <string>
@@ -14,6 +15,8 @@
 
 using lemon::utils::ProcessHandle;
 using lemon::utils::ProcessManager;
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -86,7 +89,19 @@ void kill_and_reap(pid_t pid) {
 
 } // namespace
 
-int main() {
+int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string(argv[1]) == "--transient-thread-child") {
+        std::ofstream ready_file(argv[2]);
+        if (!ready_file) {
+            return 2;
+        }
+        ready_file << "ready";
+        ready_file.close();
+        for (;;) {
+            pause();
+        }
+    }
+
     {
         const pid_t child = spawn_exiting_child(42);
         check("fork exited child", child > 0);
@@ -119,6 +134,37 @@ int main() {
                   ProcessManager::reap_process(handle) == -1);
             kill_and_reap(child);
         }
+    }
+
+    {
+        ProcessHandle child = make_handle(-1);
+        bool child_ready = false;
+        const fs::path ready_path = fs::temp_directory_path() /
+            ("lemonade-process-parent-" + std::to_string(getpid()));
+        const std::string test_executable = argv[0];
+        unlink(ready_path.c_str());
+        std::thread launcher([&child, &child_ready, &ready_path, &test_executable]() {
+            child = ProcessManager::start_process(
+                test_executable,
+                {"--transient-thread-child", ready_path.string()});
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            do {
+                if (access(ready_path.c_str(), F_OK) == 0) {
+                    child_ready = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } while (std::chrono::steady_clock::now() < deadline);
+        });
+        launcher.join();
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check("transient-thread child reaches exec", child_ready);
+        check("child launched by transient thread stays alive",
+              ProcessManager::is_running(child));
+        kill_and_reap(child.pid);
+        unlink(ready_path.c_str());
     }
 
     check("is_running() rejects PID 0",

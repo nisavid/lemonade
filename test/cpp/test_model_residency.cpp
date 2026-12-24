@@ -2,20 +2,28 @@
 // Compile manually with:
 //   g++ -std=c++17 -I src/cpp/include test/cpp/test_model_residency.cpp -o test_model_residency
 
+#include "lemon/backends/llamacpp/llamacpp.h"
+#include "lemon/backends/whispercpp/whispercpp.h"
 #include "lemon/model_residency.h"
 
 #include <cstdio>
+#include <vector>
 
 using lemon::LoadPurpose;
 using lemon::ModelType;
+using lemon::AdmissionEvictionCandidate;
 using lemon::ResidencyClass;
+using lemon::is_automatic_eviction_candidate;
 using lemon::load_purpose_for_residency_class;
+using lemon::plan_admission_evictions;
 using lemon::residency_class_for_load_purpose;
 using lemon::residency_class_to_string;
 using lemon::residency_limit;
 using lemon::residency_pool_to_string;
 using lemon::same_residency_pool;
 using lemon::should_reject_residency_displacement;
+using lemon::backends::whispercpp::device_for_backend;
+using lemon::backends::whispercpp::slot_policy_for_backend;
 
 static int failures = 0;
 
@@ -75,6 +83,40 @@ int main() {
           !should_reject_residency_displacement(
               ResidencyClass::Standard,
               ResidencyClass::Standard));
+
+    check("whispercpp npu variant resolves exclusive NPU admission",
+          device_for_backend("npu") == lemon::DEVICE_NPU &&
+              slot_policy_for_backend("npu") == lemon::SlotPolicy::ExclusiveNpu);
+    check("whispercpp cpu variant keeps standard CPU admission",
+          device_for_backend("cpu") == lemon::DEVICE_CPU &&
+              slot_policy_for_backend("cpu") == lemon::SlotPolicy::Standard);
+    check("llamacpp cpu and system variants resolve CPU admission",
+          lemon::backends::llamacpp::device_for_backend("cpu") == lemon::DEVICE_CPU &&
+              lemon::backends::llamacpp::device_for_backend("system") == lemon::DEVICE_CPU);
+    check("llamacpp accelerator variants resolve GPU admission",
+          lemon::backends::llamacpp::device_for_backend("vulkan") == lemon::DEVICE_GPU &&
+              lemon::backends::llamacpp::device_for_backend("rocm-stable") == lemon::DEVICE_GPU);
+
+    const auto protected_plan = plan_admission_evictions({
+        {"npu-victim", false, false},
+        {"count-victim", true, false},
+    });
+    check("complete admission rejects before returning any eviction",
+          !protected_plan.can_admit &&
+              protected_plan.models_to_evict.empty() &&
+              protected_plan.blocked_model == "count-victim");
+    check("automatic eviction requires an idle unpinned resident",
+          is_automatic_eviction_candidate(false, false) &&
+              !is_automatic_eviction_candidate(true, false) &&
+              !is_automatic_eviction_candidate(false, true));
+    const auto busy_plan = plan_admission_evictions({
+        {"idle-npu-victim", false, false},
+        {"busy-gpu-victim", false, true},
+    });
+    check("in-use victim rejects the complete admission without eviction",
+          !busy_plan.can_admit &&
+              busy_plan.models_to_evict.empty() &&
+              busy_plan.blocked_model == "busy-gpu-victim");
 
     check("health class string is stable",
           residency_class_to_string(ResidencyClass::RoutingHelper) ==

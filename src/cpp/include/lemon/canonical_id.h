@@ -76,13 +76,19 @@ inline std::optional<CanonicalId> parse_canonical_id(const std::string& id) {
     static constexpr const char EXTRA_PREFIX[] = "extra.";
     static constexpr const char BUILTIN_PREFIX[] = "builtin.";
     if (id.rfind(USER_PREFIX, 0) == 0) {
-        return CanonicalId{ModelSource::Registered, id.substr(sizeof(USER_PREFIX) - 1)};
+        std::string bare_name = id.substr(sizeof(USER_PREFIX) - 1);
+        if (bare_name.empty()) return std::nullopt;
+        return CanonicalId{ModelSource::Registered, bare_name};
     }
     if (id.rfind(EXTRA_PREFIX, 0) == 0) {
-        return CanonicalId{ModelSource::Imported, id.substr(sizeof(EXTRA_PREFIX) - 1)};
+        std::string bare_name = id.substr(sizeof(EXTRA_PREFIX) - 1);
+        if (bare_name.empty()) return std::nullopt;
+        return CanonicalId{ModelSource::Imported, bare_name};
     }
     if (id.rfind(BUILTIN_PREFIX, 0) == 0) {
-        return CanonicalId{ModelSource::Builtin, id.substr(sizeof(BUILTIN_PREFIX) - 1)};
+        std::string bare_name = id.substr(sizeof(BUILTIN_PREFIX) - 1);
+        if (bare_name.empty()) return std::nullopt;
+        return CanonicalId{ModelSource::Builtin, bare_name};
     }
     return std::nullopt;
 }
@@ -104,21 +110,19 @@ inline bool is_reserved_for_registration(ModelSource source) {
 }
 
 // Reject a registration name when its source token is reserved, OR when it's a
-// user.* alias whose bare-name part itself begins with a reserved source token
-// (e.g. user.builtin.Foo, user.extra.Foo). The latter would otherwise hijack
-// the builtin.<bare> / extra.<bare> alias slot in the public-alias map and
-// break the spec's "builtin.X always means built-in X" contract.
+// user.* alias whose bare-name part itself begins with any canonical source
+// token (e.g. user.builtin.Foo, user.extra.Foo, user.user.Foo). The latter
+// would otherwise hijack a canonical alias slot in the public-alias map.
 inline bool is_reserved_registration_name(const std::string& model_name) {
     auto canon = parse_canonical_id(model_name);
     if (!canon) {
-        return false;
+        return model_name == "user." || model_name == "extra." || model_name == "builtin.";
     }
     if (is_reserved_for_registration(canon->source)) {
         return true;
     }
     if (canon->source == ModelSource::Registered) {
-        if (auto inner = parse_canonical_id(canon->bare_name);
-            inner && is_reserved_for_registration(inner->source)) {
+        if (parse_canonical_id(canon->bare_name)) {
             return true;
         }
     }

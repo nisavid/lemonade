@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iomanip>
 #include <optional>
 #include <sstream>
@@ -95,6 +96,30 @@ static double get_used_memory_gb(DeviceType device_type) {
     if (ram_used > 0) return ram_used;
 
     return 0.0;
+}
+
+/// Replaces the live probe of free memory (in GiB) for a device, a GPU vendor,
+/// and a device selection.
+using AvailableMemorySampler =
+    std::function<double(DeviceType, GpuMemoryVendor, const std::string&)>;
+
+struct GpuMemoryTarget {
+    GpuMemoryVendor vendor = GpuMemoryVendor::Any;
+    std::string device;
+};
+
+/// The GPU vendor and device selected by a recipe's `<recipe>_backend` and
+/// `<recipe>_device` options, for get_available_memory_gb.
+inline GpuMemoryTarget gpu_memory_target_for_options(const RecipeOptions& options) {
+    const std::string recipe = options.get_recipe();
+    const json backend_json = options.get_option(recipe + "_backend");
+    const json device_json = options.get_option(recipe + "_device");
+    const std::string backend =
+        backend_json.is_string() ? backend_json.get<std::string>() : std::string();
+    GpuMemoryTarget target;
+    if (device_json.is_string()) target.device = device_json.get<std::string>();
+    target.vendor = gpu_memory_vendor_for_target(backend, target.device);
+    return target;
 }
 
 /// Extract available memory (in GB) for the device targeted by the model.
@@ -506,6 +531,12 @@ inline bool is_encoder_decision_model(const ModelInfo& model_info) {
            model_info.max_context_window > 0;
 }
 
+/// True when llama.cpp accepts more than one parallel request for the model.
+/// LlamaCppServer::load refuses the rest, whatever their memory would allow.
+inline bool llamacpp_serves_parallel_requests(const ModelInfo& model_info) {
+    return model_info.type == ModelType::LLM && !has_label(model_info.labels, "systemone");
+}
+
 /// See llamacpp_rulehead.h. Its GGUF declares the base model's 128000-token
 /// window, not what the router trained on.
 inline bool is_rule_head_router_model(const ModelInfo& model_info) {
@@ -537,7 +568,9 @@ namespace auto_tune_detail {
 
 inline int64_t resolve_auto_ctx_size_for(const RecipeOptions& effective_options,
                                          const ModelInfo& model_info,
-                                         const AutoContextGpuSplit* gpu_split) {
+                                         const AutoContextGpuSplit* gpu_split,
+                                         bool managed_build,
+                                         const AvailableMemorySampler& sampler = {}) {
     const std::string recipe = effective_options.get_recipe().empty()
         ? model_info.recipe
         : effective_options.get_recipe();
@@ -581,6 +614,9 @@ inline int64_t resolve_auto_ctx_size_for(const RecipeOptions& effective_options,
     double available_gb = 0.0;
     if (gpu_split) {
         for (double free_gib : gpu_split->device_free_gib) available_gb += free_gib;
+    } else if (sampler) {
+        available_gb = sampler(sized_info.device,
+                               gpu_memory_vendor_for_target(backend, device), device);
     } else {
         available_gb = get_available_memory_gb(
             sized_info.device, gpu_memory_vendor_for_target(backend, device), device,
@@ -607,7 +643,7 @@ inline int64_t resolve_auto_ctx_size_for(const RecipeOptions& effective_options,
     }
 
     const json hrx_args = effective_options.get_option("hrx_args");
-    const bool bounded_swa = bounded_swa_runtime_compatible_for_recipe(
+    const bool bounded_swa = managed_build && bounded_swa_runtime_compatible_for_recipe(
         recipe, llama_args_str,
         hrx_args.is_string() ? hrx_args.get<std::string>() : "", backend);
     const double kv_bytes_ratio = auto_context_llamacpp_kv_bytes_ratio(
@@ -833,7 +869,8 @@ inline std::optional<int64_t> auto_context_multi_gpu_estimate(
     const auto split = auto_context_multi_gpu_split(options, model_info);
     if (!split) return std::nullopt;
     const AutoContextGpuSplit budget = split->budget_split();
-    const int64_t ctx = auto_tune_detail::resolve_auto_ctx_size_for(options, model_info, &budget);
+    const int64_t ctx = auto_tune_detail::resolve_auto_ctx_size_for(
+        options, model_info, &budget, /*managed_build=*/true);
     if (ctx <= 0) return std::nullopt;
     LOG(DEBUG, "AutoTune") << llamacpp_gpu_api_name(split->api) << " split over "
                            << split->device_count() << " GPUs (" << std::fixed
@@ -851,12 +888,25 @@ struct AutoCtxResolution {
     int64_t value() const { return split && *split > single ? *split : single; }
 };
 
+/// What an auto context is sized from.
+struct AutoCtxSource {
+    // Replaces the live probe of free memory when set.
+    AvailableMemorySampler sampler;
+    // False for a model bound to an executable of its own. The multi-GPU split,
+    // a pending CUDA install, and the bounded sliding-window cache describe the
+    // build Lemonade manages, which such a model never runs, so its context comes
+    // from the single pool alone and is charged for the full cache.
+    bool managed_build = true;
+};
+
 inline AutoCtxResolution resolve_auto_ctx_size_detailed(const RecipeOptions& effective_options,
-                                                        const ModelInfo& model_info) {
+                                                        const ModelInfo& model_info,
+                                                        const AutoCtxSource& source = {}) {
     AutoCtxResolution result;
     result.single = auto_tune_detail::resolve_auto_ctx_size_for(
-        effective_options, model_info, nullptr);
-    if (result.single != -2)
+        effective_options, model_info, nullptr, source.managed_build, source.sampler);
+    // The split reads the host's own GPUs, which an injected sampler replaces.
+    if (result.single != -2 && source.managed_build && !source.sampler)
         result.split = auto_context_multi_gpu_estimate(effective_options, model_info);
     return result;
 }
@@ -868,8 +918,9 @@ inline AutoCtxResolution resolve_auto_ctx_size_detailed(const RecipeOptions& eff
 /// A llama.cpp layer split (CUDA, ROCm, Vulkan) or a vLLM tensor-parallel group is sized
 /// from all of its GPUs.
 inline int64_t resolve_auto_ctx_size(const RecipeOptions& effective_options,
-                                      const ModelInfo& model_info) {
-    return resolve_auto_ctx_size_detailed(effective_options, model_info).value();
+                                      const ModelInfo& model_info,
+                                      const AutoCtxSource& source = {}) {
+    return resolve_auto_ctx_size_detailed(effective_options, model_info, source).value();
 }
 
 /// resolve_auto_ctx_size for one request: with parallel_requests on llama.cpp or
@@ -877,8 +928,9 @@ inline int64_t resolve_auto_ctx_size(const RecipeOptions& effective_options,
 /// the budget. Throws std::invalid_argument when a share would be too small.
 inline int64_t per_request_auto_ctx_size(const RecipeOptions& effective_options,
                                          const ModelInfo& model_info,
-                                         bool allow_cuda_install = false) {
-    const int64_t total = resolve_auto_ctx_size(effective_options, model_info);
+                                         bool allow_cuda_install = false,
+                                         const AutoCtxSource& source = {}) {
+    const int64_t total = resolve_auto_ctx_size(effective_options, model_info, source);
     const std::string recipe = effective_options.get_recipe().empty()
         ? model_info.recipe
         : effective_options.get_recipe();
@@ -887,7 +939,7 @@ inline int64_t per_request_auto_ctx_size(const RecipeOptions& effective_options,
     try {
         return parallel::per_request_auto_context(total, requests);
     } catch (const std::invalid_argument&) {
-        if (allow_cuda_install && recipe == "llamacpp") {
+        if (allow_cuda_install && source.managed_build && recipe == "llamacpp") {
             bool pending = false;
             auto_context_llamacpp_split(effective_options, model_info, &pending);
             if (pending) return -1;  // Keep auto sizing until install_backend completes.

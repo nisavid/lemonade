@@ -9,6 +9,7 @@
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/models/model_info.h"
+#include "lemon/model_manager.h"
 #include "lemon/router.h"
 #include "lemon/server/api_route.h"
 #include "lemon/server/image_responses.h"
@@ -198,8 +199,11 @@ protected:
             const auto model = ctx_.router->try_get_model_info(req.model);
             if (model) {
                 const RecipeOptions no_request_options(model->recipe, json::object());
-                const json cap = ctx_.router->resolve_effective_options(*model, no_request_options)
-                                     .get_option("soft_pixel_cap");
+                const json cap =
+                    ctx_.router
+                        ->resolve_effective_options(*model, no_request_options,
+                                                    ctx_.model_manager->resolve_model_name(req.model))
+                        .get_option("soft_pixel_cap");
                 if (cap.is_number() && cap.get<std::int64_t>() > 0) {
                     soft_pixel_cap = cap.get<std::uint64_t>();
                 }

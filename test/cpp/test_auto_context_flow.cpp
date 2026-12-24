@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -38,6 +39,36 @@ static int64_t resolve(const ModelInfo& info, double free_gib,
                        double kv_bytes_ratio = 1.0) {
     return compute_auto_context_size(info, free_gib, false, false, -1.0,
                                      bounded_swa, kv_bytes_ratio);
+}
+
+static void unset_env(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
+// Gemma 3 27B Q4: five of six layers slide over a 1024-token window.
+static ModelInfo gemma3_fixture() {
+    auto info = fixture("llamacpp", 15.4, DEVICE_GPU);
+    info.max_context_window = 131072;
+    info.gguf.architecture = "gemma3";
+    info.gguf.block_count = 62;
+    info.gguf.head_count = 32;
+    info.gguf.embedding_length = 5376;
+    info.gguf.sliding_window = 1024;
+    info.gguf.head_count_kv_per_layer.assign(62, 16);
+    info.gguf.head_count_kv = 62 * 16;
+    return info;
+}
+
+static int64_t resolve_auto(const ModelInfo& info, double free_gib, bool managed_build) {
+    const AutoCtxSource source{
+        [free_gib](DeviceType, GpuMemoryVendor, const std::string&) { return free_gib; },
+        managed_build};
+    const RecipeOptions options("llamacpp", {{"llamacpp_backend", "vulkan"}});
+    return resolve_auto_ctx_size(options, info, source);
 }
 
 int main() {
@@ -204,6 +235,26 @@ int main() {
     CHECK(auto_context_llamacpp_device("vllm", "", "none").empty());
     const auto npu_model = fixture("flm", 3.0, DEVICE_NPU);
     CHECK(auto_context_device(npu_model, "flm", "", "") == DEVICE_NPU);
+
+    // The bounded sliding-window cache is a property of the build Lemonade
+    // manages. An executable the user bound to the model is charged for the full
+    // cache, whatever backend name it carries.
+    for (const char* name : {"LLAMA_ARG_N_PARALLEL", "LLAMA_ARG_SWA_FULL", "LLAMA_ARG_UBATCH",
+                             "LLAMA_ARG_CACHE_TYPE_K", "LLAMA_ARG_CACHE_TYPE_V",
+                             "LLAMA_ARG_KV_UNIFIED", "LLAMA_ARG_DEVICE"}) {
+        unset_env(name);
+    }
+    const auto gemma3 = gemma3_fixture();
+    const int64_t managed_ctx = resolve_auto(gemma3, 23.4, /*managed_build=*/true);
+    const int64_t bound_ctx = resolve_auto(gemma3, 23.4, /*managed_build=*/false);
+    CHECK(managed_ctx == resolve(gemma3, 23.4, /*bounded_swa=*/true));
+    CHECK(bound_ctx == resolve(gemma3, 23.4, /*bounded_swa=*/false));
+    CHECK(bound_ctx > 0 && bound_ctx < managed_ctx);
+    CHECK(managed_ctx < gemma3.max_context_window);
+
+    // Without a sliding window, both builds get the same context.
+    CHECK(resolve_auto(short_ctx, 4.646484375, /*managed_build=*/true) == 1200);
+    CHECK(resolve_auto(short_ctx, 4.646484375, /*managed_build=*/false) == 1200);
 
     // Recipes with uses_ctx_size=false (such as loom and cloud) manage their
     // own context window; auto-tune must not run or inject a synthetic ctx_size.

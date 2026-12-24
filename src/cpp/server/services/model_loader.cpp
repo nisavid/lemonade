@@ -7,14 +7,15 @@
 
 #include "lemon/backends/backend_ops.h"
 #include "lemon/model_manager.h"
+#include "lemon/server/pin_service.h"
 #include "lemon/system_info.h"
 
 namespace lemon {
 
 using json = nlohmann::json;
 
-ModelLoader::ModelLoader(Router* router, ModelManager* model_manager)
-    : router_(router), model_manager_(model_manager) {}
+ModelLoader::ModelLoader(Router* router, ModelManager* model_manager, PinService* pins)
+    : router_(router), model_manager_(model_manager), pins_(pins) {}
 
 json ModelLoader::load_options(const json& ctx_size) {
     json result = json::object();
@@ -29,7 +30,10 @@ void ModelLoader::ensure_loaded(const std::string& requested_model, const json& 
     // A live process follows its current use without a reload: routing work
     // promotes it to RoutingHelper, while direct inference demotes it into the
     // counted Standard pool. Destination-pool admission remains authoritative.
-    if (router_->ensure_loaded_model_residency(requested_model, load_purpose, cancel)) {
+    auto preparation = router_->prepare_model_load(
+        requested_model, load_purpose, Router::ExistingModelPolicy::ReuseExisting,
+        Router::RecoveryResidencyPolicy::ApplyRequested, cancel);
+    if (preparation.already_loaded()) {
         LOG(DEBUG, "Server")
             << "Model already loaded: " << requested_model
             << " (residency="
@@ -49,15 +53,19 @@ void ModelLoader::ensure_loaded(const std::string& requested_model, const json& 
     LOG(INFO, "Server") << "Auto-loading model: " << requested_model << std::endl;
 
     if (!model_manager_->model_exists(requested_model)) {
+        router_->abandon_prepared_model_load(std::move(preparation));
         throw std::runtime_error("Model not found: " + requested_model);
     }
 
     auto info = model_manager_->get_model_info(requested_model);
 
     if (is_omni_collection_recipe(info.recipe)) {
+        router_->abandon_prepared_model_load(std::move(preparation));
         ensure_collection_loaded(info);
         return;
     }
+
+    auto pin_scope = pins_->track_load(requested_model);
 
     // Passes do_not_upgrade: only /pull checks the registry for a newer revision.
     if (model_manager_->download_policy(info) != lemon::backends::DownloadPolicy::SelfManaged &&
@@ -74,11 +82,10 @@ void ModelLoader::ensure_loaded(const std::string& requested_model, const json& 
         info = model_manager_->get_model_info(requested_model);
     }
 
-    router_->load_model(requested_model, info,
-                        RecipeOptions(info.recipe, load_options), true,
-                        /*allow_reload_on_option_change=*/false,
-                        /*pinned=*/std::nullopt,
-                        load_purpose, cancel);
+    router_->load_prepared_model(std::move(preparation), info,
+                                 RecipeOptions(info.recipe, load_options), true,
+                                 /*pinned=*/std::nullopt, cancel);
+    pin_scope.finish();
     LOG(INFO, "Server") << "Model loaded successfully: " << requested_model << std::endl;
 }
 
@@ -86,24 +93,36 @@ void ModelLoader::ensure_collection_loaded(const ModelInfo& info) {
     LOG(INFO, "Server") << "Loading collection components for: " << info.model_name << std::endl;
     for (const auto& component : info.components) {
         if (!model_manager_->model_exists(component)) {
-            LOG(WARNING, "Server") << "Skipping unknown component: " << component << std::endl;
-            continue;
+            throw std::runtime_error("Collection '" + info.model_name +
+                                     "' references unknown component '" + component + "'");
         }
-        if (router_->is_model_loaded(component)) {
+        auto preparation = router_->prepare_model_load(
+            component, LoadPurpose::UserInference, Router::ExistingModelPolicy::ReuseExisting);
+        if (preparation.already_loaded()) {
             LOG(DEBUG, "Server") << "Component already loaded: " << component << std::endl;
             continue;
         }
         auto comp_info = model_manager_->get_model_info(component);
-        if (!comp_info.downloaded) {
-            LOG(INFO, "Server") << "Downloading component: " << component << std::endl;
-            model_manager_->download_registered_model(comp_info);
-            comp_info = model_manager_->get_model_info(component);
+        auto pin_scope = pins_->track_load(component);
+        try {
+            if (!comp_info.downloaded) {
+                LOG(INFO, "Server") << "Downloading component: " << component << std::endl;
+                model_manager_->download_registered_model(comp_info);
+                comp_info = model_manager_->get_model_info(component);
+            }
+            LOG(INFO, "Server") << "Loading component: " << component << std::endl;
+            // An empty request lets Router apply each component's own saved options.
+            router_->load_prepared_model(std::move(preparation), comp_info,
+                                         RecipeOptions(comp_info.recipe, json::object()), true);
+            pins_->apply_config_pin(component);
+            pin_scope.finish();
+        } catch (const std::exception& e) {
+            pins_->record_load_failure(component, e.what());
+            throw;
+        } catch (...) {
+            pins_->record_load_failure(component, "Unknown error");
+            throw;
         }
-        LOG(INFO, "Server") << "Loading component: " << component << std::endl;
-        // An empty request lets Router apply each component's own saved options.
-        router_->load_model(
-            component, comp_info, RecipeOptions(comp_info.recipe, json::object()), true,
-            /*allow_reload_on_option_change=*/true);
     }
 }
 

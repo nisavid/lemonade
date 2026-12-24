@@ -25,6 +25,7 @@ using lemon::ModelManagerConfig;
 using lemon::json;
 using lemon::models::BackendAvailability;
 using lemon::models::RecipeAvailability;
+namespace fs = std::filesystem;
 
 // The machine these tests mean: plenty of RAM, and no NPU. Registering a ryzenai
 // model then stays filtered wherever the suite runs, NPU hosts included.
@@ -380,6 +381,100 @@ static void test_backend_capability_over_chat_indicator(ModelManager& manager) {
                                      {"labels", {"classification", "systemone"}}}))
                .has_value());
 }
+
+static void test_rejects_authored_zerank_deployment_conflict(ModelManager& manager) {
+    const std::string model_name = "user.ZeroRankAuthoredConflict";
+    bool rejected = false;
+    try {
+        manager.register_user_model(
+            model_name,
+            json{{"model_name", model_name}, {"recipe", "llamacpp"},
+                 {"checkpoint", "example/zerank-2-GGUF:Q4_K_M"},
+                 {"labels", {"chat"}}, {"reranking", true}},
+            "", true);
+    } catch (const lemon::InvalidModelDefinitionError&) {
+        rejected = true;
+    }
+
+    check("authored ZeroRank chat + reranking modes are rejected", rejected);
+    const bool persisted = manager.model_exists(model_name);
+    check("rejected ZeroRank mode conflict persists nothing", !persisted);
+}
+
+static void write_stub_gguf(const fs::path& path) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    const uint32_t version = 3;
+    const uint64_t empty_count = 0;
+    file.write("GGUF", 4);
+    file.write(reinterpret_cast<const char*>(&version), sizeof(version));
+    file.write(reinterpret_cast<const char*>(&empty_count), sizeof(empty_count));
+    file.write(reinterpret_cast<const char*>(&empty_count), sizeof(empty_count));
+}
+
+static bool uses_zeroentropy_adapter(const json& options) {
+    return options.is_object() &&
+           options.value("llamacpp_reranking_adapter", json()) == "zeroentropy-logit-score" &&
+           options.value("llamacpp_reranking_true_token_id", json()) == 9454 &&
+           options.value("llamacpp_reranking_logit_scale", json()) == 5.0;
+}
+
+static void test_extra_zerank_options_preserve_adapter_defaults(ModelManager& manager) {
+    const fs::path extra_dir = lemon::test::make_scratch_dir("extra-zerank");
+    write_stub_gguf(extra_dir / "zerank-2-local.gguf");
+    manager.set_extra_models_dir(extra_dir.string());
+
+    const std::string model_name = "extra.zerank-2-local";
+    const auto recipe_options = [&] {
+        return manager.get_model_info(model_name).recipe_options.to_json();
+    };
+    check("extra ZeroRank discovery applies selected-logit adapter defaults",
+          uses_zeroentropy_adapter(recipe_options()));
+
+    const json changes = {{"ctx_size", 4096}};
+    const json preview = manager.options(model_name, changes);
+    check("extra ZeroRank transient defaults preserve selected-logit adapter",
+          uses_zeroentropy_adapter(preview["defaults"]));
+    check("extra ZeroRank option preview preserves selected-logit adapter",
+          uses_zeroentropy_adapter(preview["resolved_with"]) &&
+              preview["resolved_with"]["ctx_size"] == 4096);
+    check("extra ZeroRank option preview saves nothing", preview["saved"].empty());
+
+    manager.set_options(model_name, changes);
+    check("extra ZeroRank saved option update preserves selected-logit adapter",
+          uses_zeroentropy_adapter(recipe_options()) &&
+              recipe_options()["ctx_size"] == 4096);
+
+    manager.replace_options(model_name, json{{"ctx_size", 8192}}, true);
+    check("extra ZeroRank saved option replacement preserves selected-logit adapter",
+          uses_zeroentropy_adapter(recipe_options()) &&
+              recipe_options()["ctx_size"] == 8192);
+
+    manager.replace_options(model_name, json::object(), true);
+    manager.set_extra_models_dir("");
+}
+
+#ifdef _WIN32
+static void test_extra_directory_reparse_point(ModelManager& manager) {
+    const fs::path temp = lemon::test::make_scratch_dir("extra-reparse");
+    const fs::path target = temp / "extra_reparse_target";
+    const fs::path link = temp / "extra_reparse_link";
+    fs::create_directories(target);
+    write_stub_gguf(target / "reparse-model.gguf");
+
+    std::error_code ec;
+    fs::create_directory_symlink(target, link, ec);
+    if (ec) {
+        std::printf("[SKIP] extra model directory reparse point: %s\n",
+                    ec.message().c_str());
+        return;
+    }
+
+    manager.set_extra_models_dir(link.string());
+    const bool discovered = manager.model_exists("extra.reparse-model");
+    check("extra model discovery accepts a directory reparse point", discovered);
+    manager.set_extra_models_dir("");
+}
+#endif
 
 // What #2748 actually promises is that the REST of the policy keeps working,
 // not merely that parsing did not abort. Evaluate the parsed policy with no
@@ -788,6 +883,11 @@ int main() {
     test_inline_capability_matches_registration(manager);
     test_zero_shot_label_selects_classifier_type(manager);
     test_backend_capability_over_chat_indicator(manager);
+    test_rejects_authored_zerank_deployment_conflict(manager);
+    test_extra_zerank_options_preserve_adapter_defaults(manager);
+#ifdef _WIN32
+    test_extra_directory_reparse_point(manager);
+#endif
     test_filtered_classifier_component_does_not_drop_policy(manager);
     test_filtered_classifier_bare_name_resolves_through_alias(manager);
     test_filtered_classifier_builtin_prefixed_alias_resolves(manager);

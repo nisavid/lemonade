@@ -1,6 +1,8 @@
 #pragma once
 
+#include <set>
 #include <string>
+#include <vector>
 
 #include "model_types.h"
 
@@ -20,6 +22,53 @@ enum class ResidencyClass {
     Standard,
     RoutingHelper,
 };
+
+enum class AdmissionBlockReason {
+    None,
+    Pinned,
+    InUse,
+};
+
+struct AdmissionEvictionCandidate {
+    std::string model_name;
+    bool pinned = false;
+    bool busy = false;
+};
+
+struct AdmissionEvictionPlan {
+    bool can_admit = true;
+    std::vector<std::string> models_to_evict;
+    std::string blocked_model;
+    AdmissionBlockReason blocked_reason = AdmissionBlockReason::None;
+};
+
+inline bool is_automatic_eviction_candidate(bool pinned, bool busy) {
+    return !pinned && !busy;
+}
+
+inline AdmissionEvictionPlan plan_admission_evictions(
+    const std::vector<AdmissionEvictionCandidate>& candidates) {
+    AdmissionEvictionPlan plan;
+
+    for (const auto& candidate : candidates) {
+        if (candidate.pinned || candidate.busy) {
+            plan.can_admit = false;
+            plan.blocked_model = candidate.model_name;
+            plan.blocked_reason = candidate.pinned
+                ? AdmissionBlockReason::Pinned
+                : AdmissionBlockReason::InUse;
+            return plan;
+        }
+    }
+
+    std::set<std::string> seen;
+    for (const auto& candidate : candidates) {
+        if (seen.insert(candidate.model_name).second) {
+            plan.models_to_evict.push_back(candidate.model_name);
+        }
+    }
+    return plan;
+}
 
 inline ResidencyClass residency_class_for_load_purpose(LoadPurpose purpose) {
     return purpose == LoadPurpose::RoutingDependency

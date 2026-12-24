@@ -66,10 +66,9 @@ FilterResult filter_hardware(const std::map<std::string, ModelInfo>& models,
         return result;
     }
 
-    const double max_model_size_gb = availability.largest_mem_pool_gb >
-                                             (availability.system_ram_gb * 0.8)
-                                         ? availability.largest_mem_pool_gb
-                                         : (availability.system_ram_gb * 0.8);
+    const double max_model_size_gb =
+        std::max({availability.largest_mem_capacity_gb, availability.largest_mem_pool_gb,
+                  availability.system_ram_gb * 0.8});
 
     std::set<std::string> size_filtered_recipes;
     std::set<std::string> visible_recipes;
@@ -96,14 +95,18 @@ FilterResult filter_hardware(const std::map<std::string, ModelInfo>& models,
         const bool user_controlled_model = names_a_local_model(name) ||
                                            info.source == local_origin::upload;
 
-        if (!recipe_availability.unsupported_reason.empty()) {
+        const bool has_own_executable =
+            availability.models_with_own_executable.count(name) > 0;
+
+        if (!has_own_executable && !recipe_availability.unsupported_reason.empty()) {
             filter_out = true;
             filter_reason = recipe_availability.unsupported_reason + " "
                             "Detected processor: " + availability.processor + ". "
                             "Detected operating system: " + availability.os_version + ".";
         }
 
-        if (!filter_out && !recipe_availability.guest_backend_missing_reason.empty()) {
+        if (!filter_out && !has_own_executable &&
+            !recipe_availability.guest_backend_missing_reason.empty()) {
             filter_out = true;
             filter_reason = recipe_availability.guest_backend_missing_reason;
         }

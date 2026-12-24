@@ -2,7 +2,10 @@
 #include "lemon/cloud_provider_registry.h"
 #include "lemon/backends/backend_ops.h"
 #include "lemon/backends/backend_registry.h"
+#include "lemon/backends/backend_utils.h"
 #include "lemon/backends/cloud/cloud_server.h"
+#include "lemon/backends/llamacpp/llamacpp.h"
+#include "lemon/backends/llamacpp/llamacpp_executable_binding.h"
 #include "lemon/backends/llamacpp/llamacpp_server.h"
 #include "lemon/backends/fastflowlm/fastflowlm_server.h"
 #include "lemon/backends/ryzenai/ryzenai_server.h"
@@ -18,18 +21,24 @@
 #include "lemon/error_types.h"
 #include "lemon/model_types.h"
 #include "lemon/recipe_options.h"
+#include "lemon/system_info.h"
 #include "lemon/auto_tune.h"
 #include "telemetry.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <filesystem>
 #include <iostream>
 #include <lemon/model_manager.h>
 #include <mutex>
 #include <queue>
+#include <sstream>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
+#include <utility>
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/global_vram_monitor.h"
 #include "lemon/eviction_engine.h"
@@ -37,26 +46,11 @@
 #include "lemon/utils/http_client.h"
 #include "lemon/utils/recipe_arg_resolver.h"
 
+namespace fs = std::filesystem;
+
 namespace lemon {
 
 namespace {
-
-// Waits like cv.wait(lock, ready), but in short slices when there is a cancel flag, so
-// a canceled caller stops waiting instead of blocking until another client's load
-// finishes. Returns false when canceled; the load being waited on is not affected.
-template <class Ready>
-bool wait_unless_canceled(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
-                          Ready ready, std::atomic<bool>* cancel) {
-    if (!cancel) {
-        cv.wait(lock, ready);
-        return true;
-    }
-    while (!ready()) {
-        if (cancel->load()) return false;
-        cv.wait_for(lock, std::chrono::milliseconds(25));
-    }
-    return true;
-}
 
 // RAII: holds a suspend-inhibitor refcount for the duration of one inference,
 // but only when the feature is enabled in config. Released on scope exit so all
@@ -133,8 +127,14 @@ json reject_video_or_mesh_model(const WrappedServer* server) {
 
 } // namespace
 
-Router::Router(RuntimeConfig* config, ModelManager* model_manager, BackendManager* backend_manager)
-    : config_(config), model_manager_(model_manager), backend_manager_(backend_manager) {
+Router::Router(RuntimeConfig* config,
+               ModelManager* model_manager,
+               BackendManager* backend_manager,
+               std::function<double()> gpu_memory_sampler)
+    : config_(config),
+      model_manager_(model_manager),
+      backend_manager_(backend_manager),
+      gpu_memory_sampler_(std::move(gpu_memory_sampler)) {
 
     int max = config_->max_loaded_models();
     if (max == -1) {
@@ -173,6 +173,55 @@ Router::~Router() {
     unload_model("");  // Unload all
 }
 
+Router::PreparedModelLoad::PreparedModelLoad(
+    PreparedModelLoad&& other) noexcept
+    : router_(other.router_),
+      already_loaded_(other.already_loaded_),
+      canonical_model_name_(std::move(other.canonical_model_name_)),
+      generation_(other.generation_),
+      load_purpose_(other.load_purpose_),
+      existing_model_policy_(other.existing_model_policy_),
+      watchdog_options_(std::move(other.watchdog_options_)) {
+    other.router_ = nullptr;
+}
+
+Router::PreparedModelLoad::~PreparedModelLoad() {
+    if (router_) {
+        router_->release_prepared_model_load(
+            canonical_model_name_, generation_);
+    }
+}
+
+Router::ExclusiveRequest::ExclusiveRequest(
+    ExclusiveRequest&& other) noexcept
+    : router_(other.router_),
+      generation_(other.generation_),
+      result_(other.result_),
+      deadline_(other.deadline_) {
+    other.router_ = nullptr;
+}
+
+Router::ExclusiveRequest::~ExclusiveRequest() {
+    if (router_) {
+        router_->cancel_exclusive_request(generation_);
+    }
+}
+
+Router::ModelRuntimeMutation::ModelRuntimeMutation(
+    ModelRuntimeMutation&& other) noexcept
+    : router_(other.router_),
+      canonical_model_name_(std::move(other.canonical_model_name_)),
+      generation_(other.generation_) {
+    other.router_ = nullptr;
+}
+
+Router::ModelRuntimeMutation::~ModelRuntimeMutation() {
+    if (router_) {
+        router_->complete_model_runtime_mutation(
+            canonical_model_name_, generation_);
+    }
+}
+
 void Router::set_cloud_registry(CloudProviderRegistry* registry) {
     cloud_registry_ = registry;
 }
@@ -194,7 +243,9 @@ WrappedServer* Router::find_server_by_model_name(const std::string& model_name) 
 }
 
 std::string Router::resolve_model_name(const std::string& model_name) const {
-    return model_name.empty() ? model_name : model_manager_->resolve_model_name(model_name);
+    return model_name.empty() || !model_manager_
+        ? model_name
+        : model_manager_->resolve_model_name(model_name);
 }
 
 std::uint64_t Router::models_generation() const { return model_manager_->models_generation(); }
@@ -241,6 +292,30 @@ void Router::prune_unavailable_servers_locked() {
     std::vector<WrappedServer*> unavailable;
     for (const auto& server : loaded_servers_) {
         if (!server->is_backend_alive()) {
+            const std::string model_name = server->get_model_name();
+            const std::string checkpoint = server->get_checkpoint();
+            const std::string recipe = server->get_recipe_options().get_recipe();
+            RecipeOptions watchdog_options = server->get_recipe_options();
+            watchdog_options.remove_option("pinned");
+            auto pending = pending_reload_states_.find(model_name);
+            if (pending == pending_reload_states_.end() ||
+                (pending->second.phase != PendingReloadPhase::Cancelled &&
+                 (pending->second.checkpoint != checkpoint ||
+                  pending->second.recipe != recipe))) {
+                const auto generation = ++next_load_generation_;
+                pending_reload_states_[model_name] = {
+                    generation,
+                    PendingReloadPhase::Pending,
+                    checkpoint,
+                    recipe,
+                    watchdog_options,
+                    server->is_pinned(),
+                    server->get_residency_class()};
+            } else if (pending->second.phase == PendingReloadPhase::Pending) {
+                pending->second.watchdog_options = watchdog_options;
+                pending->second.pinned = server->is_pinned();
+                pending->second.residency_class = server->get_residency_class();
+            }
             unavailable.push_back(server.get());
         }
     }
@@ -252,6 +327,109 @@ void Router::prune_unavailable_servers_locked() {
                                 << std::endl;
         evict_server(server);
     }
+}
+
+uint64_t Router::cancel_pending_reload_locked(
+    const std::string& canonical_model_name) {
+    std::string checkpoint;
+    std::string recipe;
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    if (pending != pending_reload_states_.end()) {
+        checkpoint = pending->second.checkpoint;
+        recipe = pending->second.recipe;
+    } else if (auto* server = find_server_by_model_name(canonical_model_name)) {
+        checkpoint = server->get_checkpoint();
+        recipe = server->get_recipe_options().get_recipe();
+    }
+
+    const auto generation = ++next_load_generation_;
+    pending_reload_states_[canonical_model_name] = {
+        generation,
+        PendingReloadPhase::Cancelled,
+        checkpoint,
+        recipe,
+        std::nullopt,
+        std::nullopt,
+        ResidencyClass::Standard};
+    load_cv_.notify_all();
+    return generation;
+}
+
+bool Router::reload_generation_matches_locked(
+    const std::string& canonical_model_name,
+    uint64_t generation,
+    const ModelInfo& model_info,
+    ExistingModelPolicy existing_model_policy) const {
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    if (pending == pending_reload_states_.end() ||
+        pending->second.generation != generation ||
+        pending->second.phase != PendingReloadPhase::Pending) {
+        return false;
+    }
+    if (existing_model_policy != ExistingModelPolicy::ReuseExisting) {
+        return true;
+    }
+    return (pending->second.checkpoint.empty() &&
+            pending->second.recipe.empty()) ||
+           (pending->second.checkpoint == model_info.checkpoint() &&
+            pending->second.recipe == model_info.recipe);
+}
+
+void Router::complete_reload_generation_locked(
+    const std::string& canonical_model_name,
+    std::optional<uint64_t> generation) {
+    if (!generation.has_value()) {
+        return;
+    }
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    if (pending != pending_reload_states_.end() &&
+        pending->second.generation == *generation &&
+        pending->second.phase == PendingReloadPhase::Pending) {
+        pending_reload_states_.erase(pending);
+    }
+}
+
+void Router::release_prepared_model_load(
+    const std::string& canonical_model_name,
+    uint64_t generation) noexcept {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    auto count = prepared_load_counts_.find(canonical_model_name);
+    if (count != prepared_load_counts_.end()) {
+        if (--count->second == 0) {
+            prepared_load_counts_.erase(count);
+        }
+    }
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    if (pending != pending_reload_states_.end() &&
+        pending->second.generation == generation &&
+        pending->second.phase == PendingReloadPhase::Pending &&
+        pending->second.checkpoint.empty() &&
+        pending->second.recipe.empty()) {
+        pending_reload_states_.erase(pending);
+    }
+    load_cv_.notify_all();
+}
+
+void Router::cancel_exclusive_request(uint64_t generation) noexcept {
+    auto expected = generation;
+    if (exclusive_pending_generation_.compare_exchange_strong(
+            expected, 0, std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        load_cv_.notify_all();
+    }
+}
+
+void Router::complete_model_runtime_mutation(
+    const std::string& canonical_model_name,
+    uint64_t generation) noexcept {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    if (pending != pending_reload_states_.end() &&
+        pending->second.generation == generation &&
+        pending->second.phase == PendingReloadPhase::Cancelled) {
+        pending_reload_states_.erase(pending);
+    }
+    load_cv_.notify_all();
 }
 
 bool Router::is_watchdog_reset_response(const json& response) const {
@@ -287,29 +465,19 @@ bool Router::reload_model_after_watchdog_reset(const std::string& requested_mode
     try {
         LOG(WARNING, "Router") << "Reloading model after backend watchdog reset: "
                                 << requested_model << std::endl;
-        const std::string canonical_model_name = resolve_model_name(requested_model);
-        auto info = model_manager_->get_model_info(canonical_model_name);
-        bool was_pinned = false;
-        ResidencyClass was_residency_class = ResidencyClass::Standard;
-        {
-            std::unique_lock<std::mutex> lock(load_mutex_);
-            while (is_loading_) {
-                load_cv_.wait(lock);
-            }
-            auto* existing = find_server_by_model_name(canonical_model_name);
-            if (existing) {
-                if (failed_instance_id != 0 && existing->get_instance_id() != failed_instance_id) {
-                    LOG(INFO, "Router") << "Model '" << requested_model
-                                        << "' already reloaded by another thread. Skipping reload."
-                                        << std::endl;
-                    return true;
-                }
-                was_pinned = existing->is_pinned();
-                was_residency_class = existing->get_residency_class();
-            }
+        auto preparation = prepare_model_load(
+            requested_model, LoadPurpose::UserInference,
+            ExistingModelPolicy::ReuseExisting,
+            RecoveryResidencyPolicy::PreserveWatchdog);
+        if (preparation.already_loaded()) {
+            return true;
         }
-        load_model(canonical_model_name, info, options, true, false, was_pinned,
-                   load_purpose_for_residency_class(was_residency_class));
+
+        auto info = model_manager_->get_model_info(preparation.canonical_model_name_);
+        RecipeOptions restart_options = options;
+        restart_options.remove_option("pinned");
+        load_prepared_model(
+            std::move(preparation), info, restart_options, true);
         return true;
     } catch (const std::exception& e) {
         LOG(ERROR, "Router") << "Automatic reload after watchdog reset failed for "
@@ -386,7 +554,8 @@ WrappedServer* Router::find_lru_server_in_pool(
                                 type,
                                 residency_class,
                                 model_name)) {
-            if (server->is_pinned()) {
+            if (!is_automatic_eviction_candidate(
+                    server->is_pinned(), server->is_busy())) {
                 continue;
             }
             if (!lru || server->get_last_access_time() < lru->get_last_access_time()) {
@@ -396,6 +565,12 @@ WrappedServer* Router::find_lru_server_in_pool(
     }
 
     return lru;
+}
+
+bool Router::is_config_pinned(const std::string& canonical_model_name) const {
+    auto pinned_models = config_->pinned_models();
+    return std::find(pinned_models.begin(), pinned_models.end(), canonical_model_name)
+        != pinned_models.end();
 }
 
 void Router::ensure_residency_capacity(
@@ -450,56 +625,152 @@ void Router::transition_server_residency_locked(
                          << std::endl;
 }
 
-bool Router::ensure_loaded_model_residency(
+Router::PreparedModelLoad Router::prepare_model_load(
     const std::string& model_name,
     LoadPurpose load_purpose,
+    ExistingModelPolicy existing_model_policy,
+    RecoveryResidencyPolicy recovery_residency_policy,
     std::atomic<bool>* cancel) {
-    return ensure_loaded_model_residency_canonical(
-        resolve_model_name(model_name), load_purpose, cancel);
+    return prepare_model_load_internal(
+        model_name, load_purpose, existing_model_policy,
+        recovery_residency_policy, cancel);
 }
 
-bool Router::ensure_loaded_model_residency_canonical(
-    const std::string& canonical_model_name,
+Router::PreparedModelLoad Router::prepare_model_load_internal(
+    const std::string& model_name,
     LoadPurpose load_purpose,
+    ExistingModelPolicy existing_model_policy,
+    RecoveryResidencyPolicy recovery_residency_policy,
     std::atomic<bool>* cancel) {
     const ResidencyClass requested_residency_class =
         residency_class_for_load_purpose(load_purpose);
 
     std::unique_lock<std::mutex> lock(load_mutex_);
+    std::string canonical_model_name;
     WrappedServer* reusable = nullptr;
-    const bool ready = wait_unless_canceled(load_cv_, lock, [&] {
-        if (exclusive_active_ && exclusive_owner_ != std::this_thread::get_id()) {
-            return false;
-        }
-        if (!is_loading_) return true;
+    while (true) {
+        canonical_model_name = resolve_model_name(model_name);
+        reusable = nullptr;
+        const bool ready = wait_for_load_state(lock, [&] {
+            auto pending = pending_reload_states_.find(canonical_model_name);
+            const bool mutation_in_progress =
+                pending != pending_reload_states_.end() &&
+                pending->second.phase == PendingReloadPhase::Cancelled;
+            const bool preparation_in_progress =
+                prepared_load_counts_.find(canonical_model_name) !=
+                prepared_load_counts_.end();
+            if (all_model_mutation_active_ || mutation_in_progress ||
+                preparation_in_progress || exclusive_pending() ||
+                (exclusive_active_ &&
+                 exclusive_owner_ != std::this_thread::get_id())) {
+                return false;
+            }
+            if (!is_loading_) return true;
 
-        auto* existing = find_server_by_model_name(canonical_model_name);
-        if (existing && existing->is_backend_alive() &&
-            existing->get_residency_class() == requested_residency_class) {
-            reusable = existing;
-            return true;
+            // Another model is loading. A caller that accepts whatever is
+            // running can use a live resident at once, as long as that needs no
+            // residency change.
+            if (existing_model_policy != ExistingModelPolicy::ReuseExisting) {
+                return false;
+            }
+            auto* existing = find_server_by_model_name(canonical_model_name);
+            if (existing && existing->is_backend_alive() &&
+                existing->get_residency_class() == requested_residency_class) {
+                reusable = existing;
+                return true;
+            }
+            return false;
+        }, cancel);
+        if (!ready) throw std::runtime_error("load cancelled");
+        if (resolve_model_name(model_name) == canonical_model_name) {
+            break;
         }
-        return false;
-    }, cancel);
-    if (!ready) throw std::runtime_error("load cancelled");
+    }
 
     if (reusable) {
         reusable->update_access_time();
-        return true;
+        return PreparedModelLoad(
+            nullptr,
+            true,
+            canonical_model_name,
+            0,
+            load_purpose,
+            existing_model_policy,
+            std::nullopt);
     }
 
     prune_unavailable_servers_locked();
 
     WrappedServer* existing =
         find_server_by_model_name(canonical_model_name);
-    if (!existing || !existing->is_backend_alive()) {
-        return false;
+    if (existing && existing->is_backend_alive() &&
+        existing_model_policy == ExistingModelPolicy::ReuseExisting) {
+        transition_server_residency_locked(
+            existing, requested_residency_class);
+        existing->update_access_time();
+        return PreparedModelLoad(
+            nullptr,
+            true,
+            canonical_model_name,
+            0,
+            load_purpose,
+            existing_model_policy,
+            std::nullopt);
     }
 
-    transition_server_residency_locked(
-        existing, requested_residency_class);
-    existing->update_access_time();
-    return true;
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    std::string checkpoint;
+    std::string recipe;
+    std::optional<RecipeOptions> watchdog_options;
+    std::optional<bool> retained_pinned;
+    if (pending != pending_reload_states_.end()) {
+        checkpoint = pending->second.checkpoint;
+        recipe = pending->second.recipe;
+        watchdog_options = pending->second.watchdog_options;
+        retained_pinned = pending->second.pinned;
+        if (recovery_residency_policy ==
+                RecoveryResidencyPolicy::PreserveWatchdog &&
+            (!pending->second.checkpoint.empty() ||
+             !pending->second.recipe.empty())) {
+            load_purpose = load_purpose_for_residency_class(
+                pending->second.residency_class);
+        }
+    }
+
+    const auto generation = ++next_load_generation_;
+    pending_reload_states_[canonical_model_name] = {
+        generation,
+        PendingReloadPhase::Pending,
+        std::move(checkpoint),
+        std::move(recipe),
+        watchdog_options,
+        retained_pinned,
+        residency_class_for_load_purpose(load_purpose)};
+    ++prepared_load_counts_[canonical_model_name];
+    return PreparedModelLoad(
+        this,
+        false,
+        canonical_model_name,
+        generation,
+        load_purpose,
+        existing_model_policy,
+        std::move(watchdog_options));
+}
+
+void Router::abandon_prepared_model_load(PreparedModelLoad preparation) {
+    if (preparation.already_loaded_ || preparation.generation_ == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    auto pending = pending_reload_states_.find(
+        preparation.canonical_model_name_);
+    if (pending != pending_reload_states_.end() &&
+        pending->second.generation == preparation.generation_ &&
+        pending->second.phase == PendingReloadPhase::Pending &&
+        pending->second.checkpoint.empty() &&
+        pending->second.recipe.empty()) {
+        pending_reload_states_.erase(pending);
+    }
 }
 
 void Router::reconcile_routing_helpers(const std::set<std::string>& needed_helper_models,
@@ -646,7 +917,7 @@ void Router::apply_routing_helper_reconcile(std::set<std::string> needed, uint64
     // Publish the authoritative set immediately, even while a load is in flight.
     // A helper's backend loads with load_mutex_ released, so a concurrent load
     // re-acquires the lock at completion and validates against this fresh set
-    // (see load_model) — closing the load-versus-policy-change race without a
+    // (see load_prepared_model) — closing the load-versus-policy-change race without a
     // timer. Deferring the publish behind the wait below would let that load
     // commit an already-obsolete helper.
     active_policy_helper_models_ = std::move(needed);
@@ -655,8 +926,9 @@ void Router::apply_routing_helper_reconcile(std::set<std::string> needed, uint64
     // Only the eviction pass must wait for a quiet slot: evict_server mutates
     // loaded_servers_ and blocks on request drain, neither of which is safe to
     // interleave with an in-flight load.
-    load_cv_.wait(lock, [&] {
+    wait_for_load_state(lock, [&] {
         return !is_loading_ &&
+               !exclusive_pending() &&
                (!exclusive_active_ ||
                 exclusive_owner_ == std::this_thread::get_id());
     });
@@ -711,9 +983,10 @@ void Router::reclaim_stale_helper_if_idle(const std::string& model_name) {
         // on a later prune (not guaranteed to run when the load / exclusive
         // session ends). The wait is broken on shutdown so the executor worker
         // can drain and join.
-        load_cv_.wait(lock, [&] {
+        wait_for_load_state(lock, [&] {
             return reclaim_shutdown_ ||
                    (!is_loading_ &&
+                    !exclusive_pending() &&
                     (!exclusive_active_ || exclusive_owner_ == std::this_thread::get_id()));
         });
         if (reclaim_shutdown_) {
@@ -833,10 +1106,20 @@ WrappedServer* Router::find_coexisting_server_by_type(ModelType type) const {
 }
 
 // Helper: Evict all NPU servers
-void Router::evict_all_npu_servers() {
+void Router::evict_all_npu_servers(bool include_pinned) {
     std::vector<WrappedServer*> npu_servers;
     for (const auto& server : loaded_servers_) {
         if (server->is_backend_alive() && (server->get_device_type() & DEVICE_NPU)) {
+            if (server->is_pinned() && !include_pinned) {
+                throw std::runtime_error(
+                    "Pinned model requires NPU access and cannot be evicted: "
+                    + server->get_model_name());
+            }
+            if (server->is_busy() && !include_pinned) {
+                throw std::runtime_error(
+                    "In-use model requires NPU access and cannot be evicted: "
+                    + server->get_model_name());
+            }
             npu_servers.push_back(server.get());
         }
     }
@@ -878,11 +1161,10 @@ void Router::evict_server(WrappedServer* server, int timeout_seconds) {
                       }),
         loaded_servers_.end()
     );
-
     LOG(INFO, "Router") << "Evicted model: " << model_name << std::endl;
 }
 
-void Router::evict_all_servers() {
+void Router::evict_all_servers(bool include_pinned) {
     LOG(INFO, "Router") << "Evicting all models (" << loaded_servers_.size() << " total)" << std::endl;
 
     // Copy raw pointers first; evict_server may erase entries and move
@@ -891,6 +1173,22 @@ void Router::evict_all_servers() {
     // servers are safely left as tombstones for a later prune pass.
     std::vector<WrappedServer*> servers;
     servers.reserve(loaded_servers_.size());
+
+    if (!include_pinned) {
+        for (const auto& server : loaded_servers_) {
+            if (server->is_pinned()) {
+                throw std::runtime_error(
+                    "Pinned model cannot be evicted by automatic recovery: " +
+                    server->get_model_name());
+            }
+            if (server->is_busy()) {
+                throw std::runtime_error(
+                    "In-use model cannot be evicted by automatic recovery: " +
+                    server->get_model_name());
+            }
+        }
+    }
+
     for (const auto& server : loaded_servers_) {
         servers.push_back(server.get());
     }
@@ -910,6 +1208,10 @@ void Router::simulate_vram_pressure(double pct) {
 }
 
 std::unique_ptr<WrappedServer> Router::create_backend_server(const ModelInfo& model_info) {
+    if (backend_server_factory_) {
+        return backend_server_factory_(model_info);
+    }
+
     std::string log_level = config_->log_level();
 
     backends::BackendContext ctx;
@@ -933,51 +1235,174 @@ std::unique_ptr<WrappedServer> Router::create_backend_server(const ModelInfo& mo
     return std::make_unique<backends::LlamaCppServer>(log_level, model_manager_, backend_manager_);
 }
 
-bool Router::begin_exclusive(std::atomic<bool>* cancel) {
-    std::unique_lock<std::mutex> lock(load_mutex_);
-    exclusive_active_ = true;
-    exclusive_owner_ = std::this_thread::get_id();
-    while (true) {
-        if (cancel && cancel->load()) {
-            exclusive_active_ = false;
-            exclusive_owner_ = std::thread::id{};
-            exclusive_cv_.notify_all();
-            load_cv_.notify_all();
-            return false;
-        }
-        if (is_loading_) {
-            load_cv_.wait_for(lock, std::chrono::milliseconds(25));
-            continue;
-        }
-        bool busy = false;
-        for (const auto& server : loaded_servers_) {
-            if (server->is_busy()) {
-                busy = true;
-                break;
-            }
-        }
-        if (!busy) break;
-        lock.unlock();
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+Router::ExclusiveRequest Router::request_exclusive(
+    std::atomic<bool>* cancel) {
+    return request_exclusive_impl(cancel, std::nullopt);
+}
+
+Router::ExclusiveRequest Router::request_exclusive_until(
+    std::chrono::steady_clock::time_point deadline,
+    std::atomic<bool>* cancel) {
+    return request_exclusive_impl(cancel, deadline);
+}
+
+bool Router::exclusive_pending() const noexcept {
+    return exclusive_pending_generation_.load(std::memory_order_acquire) != 0;
+}
+
+Router::ExclusiveRequest Router::request_exclusive_impl(
+    std::atomic<bool>* cancel,
+    std::optional<std::chrono::steady_clock::time_point> deadline) {
+    std::unique_lock<std::mutex> lock(load_mutex_, std::defer_lock);
+    if (deadline.has_value()) {
+        if (std::chrono::steady_clock::now() >= *deadline)
+            return ExclusiveRequest(
+                nullptr, 0, ExclusiveAcquireResult::DeadlineExceeded);
+        if (!lock.try_lock())
+            return ExclusiveRequest(
+                nullptr, 0, ExclusiveAcquireResult::Retry);
+        if (std::chrono::steady_clock::now() >= *deadline)
+            return ExclusiveRequest(
+                nullptr, 0, ExclusiveAcquireResult::DeadlineExceeded);
+    } else {
         lock.lock();
     }
-    exclusive_cv_.notify_all();
+    const auto caller = std::this_thread::get_id();
+    if (cancel && cancel->load()) {
+        return ExclusiveRequest(
+            nullptr, 0, ExclusiveAcquireResult::Cancelled);
+    }
+    if (exclusive_active_ && exclusive_owner_ == caller) {
+        return ExclusiveRequest(
+            nullptr, 0, ExclusiveAcquireResult::InvalidOrder);
+    }
+    if (exclusive_active_ || exclusive_pending()) {
+        return ExclusiveRequest(
+            nullptr, 0, ExclusiveAcquireResult::Retry);
+    }
+    if (++next_exclusive_generation_ == 0)
+        ++next_exclusive_generation_;
+    exclusive_admission_generation_ = next_load_generation_;
+    exclusive_pending_generation_.store(next_exclusive_generation_,
+                                        std::memory_order_release);
     load_cv_.notify_all();
-    return true;
+    return ExclusiveRequest(
+        this, next_exclusive_generation_, ExclusiveAcquireResult::Retry,
+        deadline);
+}
+
+Router::ExclusiveAcquireResult Router::try_begin_exclusive(
+    ExclusiveRequest& request,
+    std::atomic<bool>* cancel) {
+    return try_begin_exclusive_impl(request, cancel);
+}
+
+Router::ExclusiveAcquireResult Router::try_begin_exclusive_impl(
+    ExclusiveRequest& request,
+    std::atomic<bool>* cancel) {
+    if (request.router_ != this) {
+        return request.result_;
+    }
+    auto deadline_exceeded = [&] {
+        cancel_exclusive_request(request.generation_);
+        request.router_ = nullptr;
+        request.result_ = ExclusiveAcquireResult::DeadlineExceeded;
+        return request.result_;
+    };
+    if (request.deadline_.has_value() &&
+        std::chrono::steady_clock::now() >= *request.deadline_) {
+        return deadline_exceeded();
+    }
+    std::unique_lock<std::mutex> lock(load_mutex_, std::defer_lock);
+    if (request.deadline_.has_value()) {
+        if (!lock.try_lock())
+            return ExclusiveAcquireResult::Retry;
+        if (std::chrono::steady_clock::now() >= *request.deadline_)
+            return deadline_exceeded();
+    } else {
+        lock.lock();
+    }
+    if (exclusive_pending_generation_.load(std::memory_order_acquire) !=
+        request.generation_) {
+        request.router_ = nullptr;
+        request.result_ = ExclusiveAcquireResult::InvalidOrder;
+        return request.result_;
+    }
+    if (cancel && cancel->load()) {
+        cancel_exclusive_request(request.generation_);
+        request.router_ = nullptr;
+        request.result_ = ExclusiveAcquireResult::Cancelled;
+        return request.result_;
+    }
+    const bool lifecycle_mutation_active = std::any_of(
+        pending_reload_states_.begin(),
+        pending_reload_states_.end(),
+        [](const auto& entry) {
+            return entry.second.phase ==
+                   PendingReloadPhase::Cancelled;
+        });
+    if (all_model_mutation_active_ || lifecycle_mutation_active ||
+        is_loading_ || !prepared_load_counts_.empty()) {
+        return ExclusiveAcquireResult::Retry;
+    }
+    const bool busy = std::any_of(
+        loaded_servers_.begin(),
+        loaded_servers_.end(),
+        [](const auto& server) { return server->is_busy(); });
+    if (busy) {
+        return ExclusiveAcquireResult::Retry;
+    }
+
+    exclusive_active_ = true;
+    exclusive_owner_ = std::this_thread::get_id();
+    if (request.deadline_.has_value() &&
+        std::chrono::steady_clock::now() >= *request.deadline_) {
+        exclusive_active_ = false;
+        exclusive_owner_ = std::thread::id{};
+        return deadline_exceeded();
+    }
+    exclusive_pending_generation_.store(0, std::memory_order_release);
+    request.router_ = nullptr;
+    request.result_ = ExclusiveAcquireResult::Acquired;
+    load_cv_.notify_all();
+    return request.result_;
 }
 
 void Router::end_exclusive() {
     std::lock_guard<std::mutex> lock(load_mutex_);
     exclusive_active_ = false;
     exclusive_owner_ = std::thread::id{};
-    exclusive_cv_.notify_all();
     load_cv_.notify_all();
 }
 
 void Router::wait_for_slot_clearance(std::unique_lock<std::mutex>& lock) {
-    exclusive_cv_.wait(lock, [&] {
-        return !exclusive_active_ || exclusive_owner_ == std::this_thread::get_id();
+    wait_for_load_state(lock, [&] {
+        return !all_model_mutation_active_ &&
+               !exclusive_pending() &&
+               (!exclusive_active_ ||
+                exclusive_owner_ == std::this_thread::get_id());
     });
+}
+
+std::string Router::resolve_model_name_after_mutation_gate_locked(
+    std::unique_lock<std::mutex>& lock,
+    const std::string& model_name) {
+    while (true) {
+        const std::string canonical_model_name = resolve_model_name(model_name);
+        wait_for_slot_clearance(lock);
+        wait_for_load_state(lock, [this, &canonical_model_name] {
+            auto pending = pending_reload_states_.find(canonical_model_name);
+            return !all_model_mutation_active_ &&
+                   !exclusive_pending() &&
+                   (!exclusive_active_ ||
+                    exclusive_owner_ == std::this_thread::get_id()) &&
+                   (pending == pending_reload_states_.end() ||
+                    pending->second.phase != PendingReloadPhase::Cancelled);
+        });
+        if (resolve_model_name(model_name) == canonical_model_name) {
+            return canonical_model_name;
+        }
+    }
 }
 
 std::map<std::string, bool> Router::snapshot_loaded_models() const {
@@ -1031,22 +1456,238 @@ std::string Router::canonical_model_name(const std::string& model_name) const {
     return resolve_model_name(model_name);
 }
 
-void Router::load_model(const std::string& model_name,
-                        const ModelInfo& model_info,
-                        RecipeOptions options,
-                        bool do_not_upgrade,
-                        bool allow_reload_on_option_change,
-                        std::optional<bool> pinned,
-                        LoadPurpose load_purpose,
-                        std::atomic<bool>* cancel_flag) {
+bool Router::is_gpu_resident_server(const WrappedServer& server) const {
+    return uses_gpu_memory_capacity(server.get_device_type());
+}
+
+double Router::sample_total_gpu_occupancy_gb() const {
+    if (!gpu_memory_sampler_) return -1.0;
+    try {
+        return gpu_memory_sampler_();
+    } catch (const std::exception& e) {
+        LOG(WARNING, "Router") << "Failed to sample GPU memory occupancy: " << e.what() << std::endl;
+        return -1.0;
+    }
+}
+
+double Router::sample_available_memory_gb(DeviceType device,
+                                          const RecipeOptions& options) const {
+    GpuMemoryTarget target;
+    if (device & DEVICE_GPU) {
+        target = gpu_memory_target_for_options(options);
+    }
+    if (!available_memory_sampler_) {
+        return get_available_memory_gb(device, target.vendor, target.device);
+    }
+    try {
+        return available_memory_sampler_(device, target.vendor, target.device);
+    } catch (const std::exception& e) {
+        LOG(WARNING, "Router") << "Failed to sample available memory: "
+                                << e.what() << std::endl;
+        return 0.0;
+    }
+}
+
+double Router::get_lemonade_gpu_occupancy_gb() const {
+    double total = 0.0;
+    for (const auto& server : loaded_servers_) {
+        if (is_gpu_resident_server(*server)) {
+            total += std::max(0.0, server->get_gpu_memory_occupancy_gb());
+        }
+    }
+    return total;
+}
+
+double Router::get_total_gpu_capacity_gb() const {
+    if (total_gpu_capacity_sampler_) return total_gpu_capacity_sampler_();
+
+    json system_info = SystemInfoCache::get_system_info_with_cache();
+    if (!system_info.contains("devices") || !system_info["devices"].is_object()) {
+        return 0.0;
+    }
+
+    const json& devices = system_info["devices"];
+    double single_device_capacity_gb = 0.0;
+
+    auto accumulate_gpu_capacity = [&](const std::string& key) {
+        if (!devices.contains(key)) return;
+        json dev_list = devices[key].is_array() ? devices[key] : json::array({devices[key]});
+        for (const auto& device : dev_list) {
+            if (!device.is_object() || !device.value("available", false)) continue;
+            const bool is_integrated_gpu = device.value("gpu_type", "") == "integrated";
+            const double capacity_gb = gpu_memory_capacity_from_pools_gb(
+                device.value("vram_gb", 0.0),
+                device.value("virtual_mem_gb", 0.0),
+                is_integrated_gpu,
+                config_->enable_dgpu_gtt());
+            single_device_capacity_gb = std::max(single_device_capacity_gb, capacity_gb);
+        }
+    };
+
+    // Lemonade does not track per-request GPU placement, so do not treat memory
+    // as pooled across cards. The sampler provides aggregate pressure; this
+    // capacity is the largest single observable AMD device.
+    accumulate_gpu_capacity("amd_gpu");
+
+    return single_device_capacity_gb;
+}
+
+double Router::estimate_gpu_memory_occupancy_gb(const ModelInfo& model_info,
+                                                const RecipeOptions& options) const {
+    // A streaming backend keeps its stated working set in memory whatever the
+    // checkpoint's size, so the charge never falls below it.
+    double least_gb = 1.0;
+    if (const auto* descriptor = backends::descriptor_for(model_info.recipe);
+        descriptor && descriptor->streams_model_from_storage && model_info.min_resident_gb > 0.0) {
+        least_gb += model_info.min_resident_gb;
+    }
+
+    const double model_size_gb = std::max(0.0, model_info.size);
+    if (model_size_gb <= 0.0) {
+        return least_gb;
+    }
+
+    if (model_info.recipe == "llamacpp") {
+        const std::string path = model_info.resolved_path();
+        std::error_code ec;
+        if (!path.empty() && fs::exists(fs::u8path(path), ec)) {
+            GgufMetadata metadata;
+            if (read_gguf_metadata(metadata, path) && metadata.block_count > 0) {
+                int64_t ctx_size = options.get_option("ctx_size").get<int64_t>();
+                if (ctx_size <= 0) {
+                    // An auto context is one total, shared among the parallel requests.
+                    ctx_size = model_info.max_context_window > 0 ? model_info.max_context_window : 4096;
+                } else if (llamacpp_serves_parallel_requests(model_info)) {
+                    // Each parallel request reserves a cache of the whole ctx_size.
+                    ctx_size *= std::max(
+                        1, parallel::requested(options.get_option(parallel::kOption)));
+                }
+                if (model_info.type == ModelType::EMBEDDING && ctx_size < 8192) {
+                    ctx_size = 8192;
+                }
+                double kv_bytes_per_token =
+                    compute_weighted_kv_cache_bytes_per_token(metadata);
+                if (kv_bytes_per_token <= 0.0) {
+                    const int64_t key_length = metadata.key_length > 0
+                        ? metadata.key_length
+                        : (metadata.embedding_length > 0 ? metadata.embedding_length : 128);
+                    const int64_t total_kv_heads = metadata.head_count_kv > 0
+                        ? metadata.head_count_kv
+                        : metadata.block_count;
+                    kv_bytes_per_token =
+                        static_cast<double>(total_kv_heads) *
+                        static_cast<double>(key_length) *
+                        2.0 *
+                        2.0;
+                }
+                const double kv_bytes =
+                    static_cast<double>(ctx_size) * kv_bytes_per_token;
+                const double kv_gb = kv_bytes / (1024.0 * 1024.0 * 1024.0);
+                return model_size_gb * 1.05 + kv_gb + 1.0;
+            }
+        }
+    }
+
+    return std::max(least_gb, model_size_gb * 1.20 + 1.0);
+}
+
+GpuMemoryAdmissionPlan Router::plan_gpu_memory_capacity(
+    const ModelInfo& model_info,
+    const RecipeOptions& options,
+    DeviceType effective_device,
+    const WrappedServer* replacement_server) const {
+    GpuMemoryAdmissionPlan no_op;
+    if (!uses_gpu_memory_capacity(effective_device)) return no_op;
+
+    const double total_capacity_gb = get_total_gpu_capacity_gb();
+    if (total_capacity_gb <= 0.0) {
+        LOG(DEBUG, "Router") << "Skipping GPU memory capacity check: total GPU capacity unavailable" << std::endl;
+        return no_op;
+    }
+
+    const double replacement_occupancy_gb =
+        replacement_server && is_gpu_resident_server(*replacement_server)
+            ? std::max(0.0, replacement_server->get_gpu_memory_occupancy_gb())
+            : 0.0;
+    const double total_gpu_occupancy_gb = sample_total_gpu_occupancy_gb();
+    const double current_lemonade_occupancy_gb = get_lemonade_gpu_occupancy_gb();
+    const double lemonade_occupancy_gb =
+        std::max(0.0, current_lemonade_occupancy_gb - replacement_occupancy_gb);
+    double free_capacity_gb = total_gpu_occupancy_gb >= 0.0
+        ? std::max(0.0, total_capacity_gb - total_gpu_occupancy_gb)
+        : std::max(0.0, total_capacity_gb - current_lemonade_occupancy_gb);
+    free_capacity_gb += replacement_occupancy_gb;
+
+    GpuMemoryAdmissionInputs inputs;
+    inputs.configured_capacity_gb = config_->max_gpu_memory_occupancy_gb();
+    inputs.total_capacity_gb = total_capacity_gb;
+    inputs.free_capacity_gb = free_capacity_gb;
+    inputs.lemonade_occupancy_gb = lemonade_occupancy_gb;
+    inputs.candidate_occupancy_gb = estimate_gpu_memory_occupancy_gb(model_info, options);
+    for (const auto& server : loaded_servers_) {
+        if (server.get() == replacement_server) continue;
+        if (is_gpu_resident_server(*server) &&
+            is_automatic_eviction_candidate(
+                server->is_pinned(), server->is_busy())) {
+            inputs.residents.push_back({
+                server->get_model_name(),
+                server->get_gpu_memory_occupancy_gb()
+            });
+        }
+    }
+
+    return plan_gpu_memory_admission(inputs);
+}
+
+void Router::load_prepared_model(
+    PreparedModelLoad preparation,
+    const ModelInfo& model_info,
+    RecipeOptions options,
+    bool do_not_upgrade,
+    std::optional<bool> pinned,
+    std::atomic<bool>* cancel_flag) {
+    if (preparation.already_loaded_) {
+        return;
+    }
+    load_model_impl(
+        preparation, model_info, std::move(options), do_not_upgrade,
+        pinned, cancel_flag);
+}
+
+void Router::load_model_impl(
+    PreparedModelLoad& preparation,
+    const ModelInfo& model_info,
+    RecipeOptions options,
+    bool do_not_upgrade,
+    std::optional<bool> pinned,
+    std::atomic<bool>* cancel_flag) {
     if (!is_router_collection_recipe(model_info.recipe) &&
         has_label(model_info.labels, "on-demand")) {
         throw ModelLoadRefusedException("On-demand models do not support persistent loading");
     }
-    const std::string canonical_model_name = resolve_model_name(model_name);
+    const std::string& canonical_model_name =
+        preparation.canonical_model_name_;
+    const auto load_generation = preparation.generation_;
     const ResidencyClass requested_residency_class =
-        residency_class_for_load_purpose(load_purpose);
-    RecipeOptions effective_options = resolve_effective_options(model_info, options);
+        residency_class_for_load_purpose(preparation.load_purpose_);
+    const RecipeOptions& requested_options =
+        preparation.existing_model_policy_ ==
+                ExistingModelPolicy::ReuseExisting &&
+                preparation.watchdog_options_.has_value()
+            ? *preparation.watchdog_options_
+            : options;
+    RecipeOptions effective_options =
+        resolve_effective_options(model_info, requested_options, canonical_model_name);
+
+    const auto bindings = backends::llamacpp::executable_bindings();
+    backends::llamacpp::check_binding_for_load(
+        *bindings, canonical_model_name, model_info.recipe, requested_options,
+        model_info.recipe_options);
+    const std::optional<backends::llamacpp::ExecutableBinding> binding =
+        bindings->bound(canonical_model_name);
+    if (binding) {
+        effective_options.set_option("llamacpp_backend", binding->backend);
+    }
 
     if (const auto* ops = backends::ops_for(model_info.recipe)) {
         const std::string refusal = ops->validate_load(model_info);
@@ -1058,13 +1699,37 @@ void Router::load_model(const std::string& model_name,
     // LOAD SERIALIZATION STRATEGY (from spec: point #2 in Additional Considerations)
     std::unique_lock<std::mutex> lock(load_mutex_);
 
-    const bool ready = wait_unless_canceled(load_cv_, lock, [&] {
-        return !is_loading_
-               && (!exclusive_active_ || exclusive_owner_ == std::this_thread::get_id());
+    const bool ready = wait_for_load_state(lock, [&] {
+        const auto pending_generation =
+            exclusive_pending_generation_.load(std::memory_order_acquire);
+        const bool claim_invalid = !reload_generation_matches_locked(
+            canonical_model_name,
+            load_generation,
+            model_info,
+            preparation.existing_model_policy_);
+        const bool admitted_before_exclusive =
+            pending_generation != 0 &&
+            load_generation <= exclusive_admission_generation_;
+        return claim_invalid ||
+               (!is_loading_ &&
+                (!exclusive_active_ ||
+                 exclusive_owner_ == std::this_thread::get_id()) &&
+                (pending_generation == 0 || admitted_before_exclusive));
     }, cancel_flag);
     if (!ready) throw std::runtime_error("load cancelled");
 
+    if (!reload_generation_matches_locked(
+            canonical_model_name,
+            load_generation,
+            model_info,
+            preparation.existing_model_policy_)) {
+        throw std::runtime_error(
+            "Model load was cancelled or superseded for " +
+            canonical_model_name);
+    }
+
     is_loading_ = true;
+    active_load_model_name_ = canonical_model_name;
 
     LOG(DEBUG, "Router") << "Loading model: " << canonical_model_name
             << " (checkpoint: " << model_info.checkpoint()
@@ -1075,194 +1740,321 @@ void Router::load_model(const std::string& model_name,
             << residency_class_to_string(requested_residency_class) << ")" << std::endl;
 
     try {
-        WrappedServer* existing_pre = find_server_by_model_name(canonical_model_name);
-        bool final_pinned = false;
-        if (pinned.has_value()) {
-            final_pinned = pinned.value();
-        } else if (existing_pre) {
-            final_pinned = existing_pre->is_pinned();
-        } else {
-            final_pinned = (effective_options.get_option("pinned").is_boolean() && effective_options.get_option("pinned").get<bool>());
+        WrappedServer* reload_existing = nullptr;
+        WrappedServer* existing_pre =
+            find_server_by_model_name(canonical_model_name);
+        auto pending_reload = pending_reload_states_.find(canonical_model_name);
+        const auto publication_generation = load_generation;
+
+        auto publication_generation_is_current = [&] {
+            return reload_generation_matches_locked(
+                canonical_model_name,
+                publication_generation,
+                model_info,
+                preparation.existing_model_policy_);
+        };
+        auto finish_loading = [&] {
+            active_load_model_name_.clear();
+            is_loading_ = false;
+            load_cv_.notify_all();
+        };
+        auto complete_bound_reload = [&] {
+            complete_reload_generation_locked(
+                canonical_model_name, load_generation);
+        };
+
+        pending_reload = pending_reload_states_.find(canonical_model_name);
+        const json option_pinned = effective_options.get_option("pinned");
+        bool retained_pinned = false;
+        if (existing_pre) {
+            retained_pinned = existing_pre->is_pinned();
+        } else if (pending_reload != pending_reload_states_.end()) {
+            retained_pinned = pending_reload->second.pinned.value_or(false);
         }
+        const bool final_pinned = pinned.value_or(
+            retained_pinned || is_config_pinned(canonical_model_name) ||
+            (option_pinned.is_boolean() && option_pinned.get<bool>()));
 
-        prune_unavailable_servers_locked();
-
-        // Reclaim any idle routing helper a policy change already dropped from
-        // the needed set (e.g. one that was busy during the triggering
-        // reconcile). Cheap and non-blocking; runs before every load path.
-        prune_stale_routing_helpers_locked();
-
-        // If no policy or request lease needs this helper, abandon the load
-        // before any destructive side effect
-        // (NPU/FLM eviction, capacity making room, or the nuclear retry below).
-        // Committing it would only be undone at load-completion anyway.
         if (routing_helper_no_longer_needed(canonical_model_name,
                                             requested_residency_class, final_pinned)) {
             LOG(INFO, "Router") << "Skipping load of routing helper "
                                 << canonical_model_name
                                 << "; referenced by no policy or validation request"
                                 << std::endl;
-            is_loading_ = false;
-            load_cv_.notify_all();
+            complete_bound_reload();
+            finish_loading();
             return;
         }
 
-        // Check if model is already loaded. Watchdog-reset or otherwise dead
-        // entries are evicted first so auto-load performs a real lazy restart.
+        if (existing_pre && existing_pre->is_backend_alive() &&
+            (preparation.existing_model_policy_ !=
+                 ExistingModelPolicy::ReconcileOptions ||
+             !should_reload_for_option_change(
+                 *existing_pre, effective_options, model_info.recipe))) {
+            transition_server_residency_locked(
+                existing_pre, requested_residency_class);
+            LOG(DEBUG, "Router")
+                << "Model already loaded, updating access time and pinned status"
+                << std::endl;
+            existing_pre->set_pinned(final_pinned);
+            existing_pre->update_access_time();
+            complete_bound_reload();
+            finish_loading();
+            return;
+        }
+
+        if (!binding && model_info.recipe == backends::llamacpp::descriptor.recipe) {
+            const std::string backend = effective_options.get_option("llamacpp_backend");
+            // A shared configuration error must be rejected before admission evicts residents.
+            if (backend != "system") {
+                (void)backends::BackendUtils::get_bin_config_value(model_info.recipe, backend);
+            }
+        }
+
+        std::unique_ptr<WrappedServer> new_server = create_backend_server(model_info);
+        ModelType model_type = model_info.type;
+        DeviceType device_type = new_server->effective_device(effective_options);
+        if (binding) {
+            const std::string executable_error =
+                backends::llamacpp::executable_file_error(binding->executable);
+            if (!executable_error.empty()) {
+                throw backends::llamacpp::ExecutableBindingError(
+                    "Cannot load " + canonical_model_name + " (binding from " +
+                    binding->source + "): " + executable_error);
+            }
+        }
+        const AutoCtxSource auto_ctx_source{
+            available_memory_sampler_, /*managed_build=*/!binding.has_value()};
+        std::optional<int64_t> bound_npu_auto_ctx;
+
+        if (device_type & DEVICE_NPU) {
+            ModelInfo preflight_info = model_info;
+            preflight_info.device = device_type;
+            const double available_memory_gb =
+                sample_available_memory_gb(device_type, effective_options);
+            // Size the context from the same sample the check below reads.
+            AutoCtxSource preflight_source = auto_ctx_source;
+            preflight_source.sampler = [available_memory_gb](
+                DeviceType, GpuMemoryVendor, const std::string&) {
+                return available_memory_gb;
+            };
+            bound_npu_auto_ctx = resolve_auto_ctx_size(
+                effective_options, preflight_info, preflight_source);
+            if (*bound_npu_auto_ctx == AUTO_CTX_FALLBACK &&
+                model_info.size > 10.0 && available_memory_gb > 0) {
+                throw std::runtime_error(
+                    "Not enough memory to load " + canonical_model_name +
+                    " (" +
+                    std::to_string(static_cast<int>(model_info.size)) +
+                    " GB). The NPU driver needs additional working memory beyond" +
+                    " model weights. Free up memory or try a smaller model.");
+            }
+        }
+
+        prune_unavailable_servers_locked();
+        prune_stale_routing_helpers_locked();
+
+        if (pinned.has_value()) {
+            auto retained = pending_reload_states_.find(canonical_model_name);
+            if (retained != pending_reload_states_.end() &&
+                retained->second.phase == PendingReloadPhase::Pending) {
+                retained->second.pinned = *pinned;
+            }
+        }
+
         WrappedServer* existing = find_server_by_model_name(canonical_model_name);
         if (existing && (!existing->is_backend_alive() || existing->was_watchdog_triggered())) {
             LOG(WARNING, "Router") << "Existing backend for " << canonical_model_name
                                     << " is unavailable or watchdog triggered, evicting before reload" << std::endl;
             evict_server(existing);
+            if (find_server_by_model_name(canonical_model_name) == existing) {
+                throw std::runtime_error(
+                    "Backend for " + canonical_model_name +
+                    " is still releasing an interrupted request; retry the load");
+            }
             existing = nullptr;
         }
         if (existing) {
-            if (allow_reload_on_option_change &&
-                should_reload_for_option_change(*existing, effective_options, model_info.recipe)) {
-                LOG(INFO, "Router") << "Options changed, reloading model: " << canonical_model_name << std::endl;
-                evict_server(existing);
-                // Fall through to create and load with new options
+            if (preparation.existing_model_policy_ ==
+                    ExistingModelPolicy::ReconcileOptions &&
+                should_reload_for_option_change(
+                    *existing, effective_options, model_info.recipe)) {
+                LOG(INFO, "Router") << "Options changed, reloading model: "
+                                    << canonical_model_name << std::endl;
+                reload_existing = existing;
             } else {
-                // Residency follows the current use of the live process. Promotion
-                // and demotion both reuse the process and obey destination-pool
-                // admission and pinning rules.
                 transition_server_residency_locked(
                     existing, requested_residency_class);
-                LOG(DEBUG, "Router") << "Model already loaded, updating access time and pinned status" << std::endl;
                 existing->set_pinned(final_pinned);
                 existing->update_access_time();
-                is_loading_ = false;
-                load_cv_.notify_all();
+                complete_bound_reload();
+                finish_loading();
                 return;
             }
         }
 
-        // Determine model type and device
-        ModelType model_type = model_info.type;
-        DeviceType device_type = model_info.device;
+        // NPU admission is a preflight-and-commit operation. Compute the complete
+        // conflict set first, then reject any protected resident before changing
+        // residency. A pinned incoming model never grants permission to evict a
+        // pinned or in-use incumbent.
+        const SlotPolicy requested_slot_policy =
+            new_server->effective_slot_policy(effective_options);
+        std::vector<AdmissionEvictionCandidate> admission_candidates;
+        for (const auto& server : loaded_servers_) {
+            if (server.get() == reload_existing || !server->is_backend_alive() ||
+                !(server->get_device_type() & DEVICE_NPU)) {
+                continue;
+            }
 
-        // A host-exclusive backend shares the machine with no other local model:
-        // loading it evicts them all, and loading any other local model evicts it.
-        // Cloud models hold no local memory and stay.
+            const SlotPolicy resident_slot_policy = server->effective_slot_policy(
+                server->get_recipe_options());
+            const bool conflicts_with_exclusive =
+                requested_slot_policy == SlotPolicy::ExclusiveNpu;
+            const bool conflicts_with_coexisting =
+                requested_slot_policy == SlotPolicy::CoexistByType &&
+                (resident_slot_policy != SlotPolicy::CoexistByType ||
+                 server->get_model_type() == model_type);
+            if (conflicts_with_exclusive || conflicts_with_coexisting) {
+                if (should_reject_residency_displacement(
+                        requested_residency_class,
+                        server->get_residency_class())) {
+                    throw RouterResidencyConflictException(
+                        canonical_model_name,
+                        server->get_model_name(),
+                        requested_slot_policy == SlotPolicy::ExclusiveNpu
+                            ? model_info.recipe + " requires exclusive NPU access"
+                            : "FLM cannot displace the resident NPU residency class");
+                }
+                admission_candidates.push_back({
+                    server->get_model_name(), server->is_pinned(), server->is_busy()});
+            }
+        }
+
+        // A host-exclusive backend shares the machine with no other local model,
+        // in either load order. Its residents can be on any device, so this looks
+        // at all of them, and it only nominates: the admission plan below still
+        // refuses to displace a pinned or in-use model. Cloud models hold no local
+        // memory and stay.
         if (!is_unmetered_recipe(model_info.recipe)) {
             const bool exclusive_load =
                 slot_policy_for_recipe(model_info.recipe) == SlotPolicy::ExclusiveHost;
-            std::vector<std::pair<WrappedServer*, std::string>> displaced;
             for (const auto& server : loaded_servers_) {
-                if (!server->is_backend_alive()) continue;
+                if (server.get() == reload_existing || !server->is_backend_alive()) continue;
                 const std::string recipe = server->get_recipe_options().get_recipe();
                 const SlotPolicy policy = slot_policy_for_recipe(recipe);
                 if (policy == SlotPolicy::Unmetered) continue;
                 if (!exclusive_load && policy != SlotPolicy::ExclusiveHost) continue;
-                const std::string reason =
-                    (exclusive_load ? model_info.recipe : recipe) + " requires the machine to itself";
-                if (should_reject_residency_displacement(requested_residency_class,
-                                                         server->get_residency_class())) {
-                    throw RouterResidencyConflictException(canonical_model_name,
-                                                           server->get_model_name(), reason);
+                if (should_reject_residency_displacement(
+                        requested_residency_class,
+                        server->get_residency_class())) {
+                    throw RouterResidencyConflictException(
+                        canonical_model_name,
+                        server->get_model_name(),
+                        (exclusive_load ? model_info.recipe : recipe) +
+                            " requires the machine to itself");
                 }
-                displaced.emplace_back(server.get(), reason);
-            }
-            for (const auto& [server, reason] : displaced) {
-                LOG(INFO, "Router") << reason << ", evicting: " << server->get_model_name()
-                                    << std::endl;
-                evict_server(server);
+                admission_candidates.push_back({
+                    server->get_model_name(), server->is_pinned(), server->is_busy()});
             }
         }
 
-        // NPU EXCLUSIVITY CHECK — driven by the backend's slot policy (descriptor).
-        //   ExclusiveNpu (ryzenai-llm, whisper-on-npu): lock the entire NPU,
-        //                evicting ALL NPU servers first.
-        //   CoexistByType (flm): coexist with other FLM types (max 1 per type),
-        //                but evict exclusive-NPU peers.
-        // Standard/Unmetered backends share no device exclusivity.
-        switch (slot_policy_for_recipe(model_info.recipe)) {
-            case SlotPolicy::ExclusiveNpu: {
-                // Hardware exclusivity is stronger than count-based pools. Never
-                // alternate a router helper and its candidate across the same NPU:
-                // reject the cross-residency combination deterministically instead.
-                for (const auto& server : loaded_servers_) {
-                    if (server->is_backend_alive() &&
-                        (server->get_device_type() & DEVICE_NPU) &&
-                        should_reject_residency_displacement(
-                            requested_residency_class,
-                            server->get_residency_class())) {
-                        throw RouterResidencyConflictException(
-                            canonical_model_name,
-                            server->get_model_name(),
-                            model_info.recipe + " requires exclusive NPU access");
-                    }
-                }
-                if (has_npu_server()) {
-                    LOG(INFO, "Router") << model_info.recipe
-                              << " requires exclusive NPU access, evicting all NPU servers..." << std::endl;
-                    evict_all_npu_servers();
-                }
-                break;
+        const bool requested_gpu = uses_gpu_memory_capacity(device_type);
+        GpuMemoryAdmissionPlan gpu_plan = plan_gpu_memory_capacity(
+            model_info, effective_options, device_type, reload_existing);
+        if (!gpu_plan.can_fit) {
+            throw std::runtime_error(gpu_plan.rejection_reason);
+        }
+        for (const auto& model_to_evict : gpu_plan.models_to_evict) {
+            WrappedServer* server = find_server_by_model_name(model_to_evict);
+            if (server) {
+                admission_candidates.push_back({
+                    server->get_model_name(), server->is_pinned(), server->is_busy()});
             }
-            case SlotPolicy::CoexistByType: {
-                // 1. Evict every NPU holder that is not itself a coexisting (FLM)
-                //    backend — i.e. exclusive-NPU peers like ryzenai-llm and
-                //    whisper-on-npu. Collect first; evict_server mutates loaded_servers_.
-                std::vector<WrappedServer*> exclusive_peers;
-                for (const auto& server : loaded_servers_) {
-                    if (server->is_backend_alive() && (server->get_device_type() & DEVICE_NPU) &&
-                        slot_policy_for_recipe(server->get_recipe_options().get_recipe()) !=
-                            SlotPolicy::CoexistByType) {
-                        if (should_reject_residency_displacement(
-                                requested_residency_class,
-                                server->get_residency_class())) {
-                            throw RouterResidencyConflictException(
-                                canonical_model_name,
-                                server->get_model_name(),
-                                "FLM cannot coexist with the resident exclusive-NPU backend");
-                        }
-                        exclusive_peers.push_back(server.get());
-                    }
-                }
-                for (auto* peer : exclusive_peers) {
-                    LOG(INFO, "Router") << "FLM cannot coexist with "
-                              << peer->get_recipe_options().get_recipe()
-                              << ", evicting: " << peer->get_model_name() << std::endl;
-                    evict_server(peer);
-                }
-                // 2. Evict FLM of the SAME model type (max 1 per type: 1 LLM, 1 transcription, 1 embed)
-                WrappedServer* same_type_flm = find_coexisting_server_by_type(model_type);
-                if (same_type_flm) {
-                    if (should_reject_residency_displacement(
-                            requested_residency_class,
-                            same_type_flm->get_residency_class())) {
-                        throw RouterResidencyConflictException(
-                            canonical_model_name,
-                            same_type_flm->get_model_name(),
-                            "FLM supports only one resident model per ModelType");
-                    }
-                    LOG(INFO, "Router") << "FLM " << model_type_to_string(model_type)
-                              << " slot occupied by: " << same_type_flm->get_model_name()
-                              << ", evicting..." << std::endl;
-                    evict_server(same_type_flm);
-                }
-                break;
-            }
-            case SlotPolicy::Standard:
-            case SlotPolicy::Unmetered:
-            case SlotPolicy::ExclusiveHost:
-                break;
         }
 
-        // Count-based LRU is scoped to (ModelType, ResidencyClass). A local
-        // routing helper therefore does not consume or evict a normal candidate
-        // slot of the same ModelType. Cloud remains unmetered and outside both pools.
+        if (reload_existing) {
+            admission_candidates.push_back({
+                reload_existing->get_model_name(), false, reload_existing->is_busy()});
+        }
+
         const bool is_unmetered_load = is_unmetered_recipe(model_info.recipe);
         if (!is_unmetered_load) {
-            ensure_residency_capacity(model_type, requested_residency_class,
-                                      canonical_model_name);
+            const int limit = residency_limit(
+                requested_residency_class, config_->max_loaded_models());
+            const int resident_count = count_servers_in_pool(
+                model_type, requested_residency_class, canonical_model_name);
+            bool planned_victim_frees_count_slot = false;
+            for (const auto& candidate : admission_candidates) {
+                WrappedServer* server = find_server_by_model_name(candidate.model_name);
+                if (server && server->is_backend_alive() &&
+                    same_residency_pool(
+                        server->get_model_type(), server->get_residency_class(),
+                        server->get_model_name(), model_type,
+                        requested_residency_class, canonical_model_name)) {
+                    planned_victim_frees_count_slot = true;
+                    break;
+                }
+            }
+
+            if (limit != -1 && resident_count >= limit &&
+                !planned_victim_frees_count_slot) {
+                WrappedServer* count_victim = find_lru_server_in_pool(
+                    model_type, requested_residency_class, canonical_model_name);
+                if (!count_victim) {
+                    throw SlotsPinnedException(residency_pool_to_string(
+                        model_type, requested_residency_class));
+                }
+                admission_candidates.push_back({
+                    count_victim->get_model_name(), count_victim->is_pinned(),
+                    count_victim->is_busy()});
+            }
         }
 
-        // Auto-tune: resolve ctx_size = -1 → computed from memory + arch metadata
-        // Done AFTER eviction so that freed VRAM/RAM is visible to the memory query.
-        int64_t auto_ctx = per_request_auto_ctx_size(effective_options, model_info,
-                                                     /*allow_cuda_install=*/true);
+        AdmissionEvictionPlan admission_plan = plan_admission_evictions(
+            admission_candidates);
+        if (!admission_plan.can_admit) {
+            const char* protection =
+                admission_plan.blocked_reason == AdmissionBlockReason::Pinned
+                    ? "Pinned"
+                    : "In-use";
+            throw std::runtime_error(
+                std::string(protection) +
+                " model cannot be evicted for admission: " +
+                admission_plan.blocked_model);
+        }
+
+        for (const auto& model_to_evict : admission_plan.models_to_evict) {
+            WrappedServer* victim = find_server_by_model_name(model_to_evict);
+            if (!victim) {
+                continue;
+            }
+            LOG(INFO, "Router") << "Admission requires evicting "
+                                << victim->get_model_name() << std::endl;
+            evict_server(victim);
+        }
+
+        if (!gpu_plan.models_to_evict.empty()) {
+            LOG(INFO, "Router") << "GPU memory budget projected occupancy after eviction: "
+                                << gpu_plan.projected_occupancy_gb << " GB / "
+                                << gpu_plan.effective_capacity_gb << " GB" << std::endl;
+        }
+
+        if (reload_existing &&
+            find_server_by_model_name(canonical_model_name)) {
+            throw std::runtime_error(
+                "Failed to evict existing model before reload: " +
+                canonical_model_name);
+        }
+
+        // NPU auto-context is bound by the pre-mutation admission check. Other
+        // devices may sample again after eviction so released memory is visible.
+        ModelInfo auto_tune_info = model_info;
+        auto_tune_info.device = device_type;
+        const int64_t auto_ctx = bound_npu_auto_ctx
+            ? *bound_npu_auto_ctx
+            : per_request_auto_ctx_size(
+                  effective_options, auto_tune_info,
+                  /*allow_cuda_install=*/true, auto_ctx_source);
         const bool ctx_size_auto = auto_ctx != -2;
         if (auto_ctx > 0) {
             LOG(INFO, "Router") << "Auto-tune ctx_size resolved to " << auto_ctx << std::endl;
@@ -1271,30 +2063,7 @@ void Router::load_model(const std::string& model_name,
             effective_options.set_option("ctx_size", auto_ctx);
         }
 
-        // NPU models on memory-constrained systems: when auto-tune can only
-        // reserve the fallback ctx_size, the NPU driver's own runtime overhead
-        // will push the system past its memory limit during first inference,
-        // causing the backend to hang. Reject early with a clear error.
-        //
-        // AUTO_CTX_FALLBACK is also returned when memory cannot be determined at
-        // all (get_available_memory_gb() == 0, e.g. some Windows NPU/iGPU
-        // systems), so gate on known-low memory to avoid rejecting large models
-        // on high-memory machines where the driver overhead would fit fine.
-        if (auto_ctx == AUTO_CTX_FALLBACK
-            && (model_info.device & DEVICE_NPU)
-            && model_info.size > 10.0
-            && get_available_memory_gb(model_info.device) > 0) {
-            throw std::runtime_error(
-                "Not enough memory to load " + canonical_model_name
-                + " (" + std::to_string(static_cast<int>(model_info.size))
-                + " GB). The NPU driver needs additional working memory beyond"
-                + " model weights. Free up memory or try a smaller model.");
-        }
-
         LOG(DEBUG, "Router") << "Effective settings: " << effective_options.to_log_string() << std::endl;
-
-        // Create new backend server
-        std::unique_ptr<WrappedServer> new_server = create_backend_server(model_info);
 
         // Set model metadata
         new_server->set_model_metadata(canonical_model_name, model_info.checkpoint(), model_type, device_type, effective_options);
@@ -1304,6 +2073,10 @@ void Router::load_model(const std::string& model_name,
         new_server->update_access_time();
 
         // CRITICAL: Release lock before slow backend startup
+        const double predicted_gpu_occupancy_gb = requested_gpu
+            ? estimate_gpu_memory_occupancy_gb(model_info, effective_options)
+            : 0.0;
+        const double gpu_occupancy_before_load = requested_gpu ? sample_total_gpu_occupancy_gb() : -1.0;
         lock.unlock();
 
         // Load the backend (this can take 30-60 seconds)
@@ -1341,6 +2114,16 @@ void Router::load_model(const std::string& model_name,
 
         lock.lock();
 
+        if (!publication_generation_is_current()) {
+            if (load_success) {
+                new_server->unload();
+            }
+            finish_loading();
+            throw std::runtime_error(
+                "Model load was cancelled or superseded for " +
+                canonical_model_name);
+        }
+
         if (load_success) {
             // A policy change may have dropped this helper while its backend was
             // starting (the load ran with load_mutex_ released). Now that we hold
@@ -1353,8 +2136,8 @@ void Router::load_model(const std::string& model_name,
                           << " no longer needed by any policy or request lease; "
                           << "discarding freshly loaded backend" << std::endl;
                 new_server->unload();
-                is_loading_ = false;
-                load_cv_.notify_all();
+                complete_bound_reload();
+                finish_loading();
                 return;
             }
 
@@ -1365,12 +2148,27 @@ void Router::load_model(const std::string& model_name,
             new_server->update_access_time();
             new_server->set_state(ModelState::READY);
 
-            // Add to loaded servers
+            // Record the observed allocation for future capacity planning. The
+            // prediction remains the conservative fallback when the platform
+            // sampler cannot isolate a positive load delta.
+            if (is_gpu_resident_server(*new_server)) {
+                double gpu_occupancy_gb = predicted_gpu_occupancy_gb;
+                const double gpu_occupancy_after_load = sample_total_gpu_occupancy_gb();
+                if (gpu_occupancy_before_load >= 0.0 &&
+                    gpu_occupancy_after_load >= gpu_occupancy_before_load) {
+                    double measured_delta = gpu_occupancy_after_load - gpu_occupancy_before_load;
+                    if (measured_delta > 0.0) {
+                        gpu_occupancy_gb = measured_delta;
+                    }
+                }
+                new_server->set_gpu_memory_occupancy_gb(gpu_occupancy_gb);
+            }
+
+            // Add to loaded servers.
             install_reclaim_notifier(new_server.get());
             loaded_servers_.push_back(std::move(new_server));
-
-            is_loading_ = false;
-            load_cv_.notify_all();
+            complete_bound_reload();
+            finish_loading();
 
             LOG(INFO, "Router") << "Model loaded successfully. Total loaded: "
                       << loaded_servers_.size() << std::endl;
@@ -1402,6 +2200,13 @@ void Router::load_model(const std::string& model_name,
                 throw std::runtime_error(error_message);
             }
 
+            if (binding) {
+                LOG(ERROR, "Router") << "Bound executable " << binding->executable
+                                     << " failed for " << canonical_model_name
+                                     << ", NOT evicting other models" << std::endl;
+                throw std::runtime_error(error_message);
+            }
+
             // A policy change may have dropped this helper during the failed
             // load. Don't unleash the nuclear eviction on behalf of a backend we
             // would immediately discard at commit time anyway.
@@ -1410,7 +2215,8 @@ void Router::load_model(const std::string& model_name,
                 LOG(INFO, "Router") << "Routing helper " << canonical_model_name
                           << " no longer needed by any policy or request lease; "
                           << "abandoning nuclear retry" << std::endl;
-                load_cv_.notify_all();
+                complete_bound_reload();
+                finish_loading();
                 return;
             }
 
@@ -1432,7 +2238,11 @@ void Router::load_model(const std::string& model_name,
             // The eviction freed memory the first auto-tune could not count.
             if (ctx_size_auto) {
                 effective_options.set_option("ctx_size", -1);
-                const int64_t retry_ctx = per_request_auto_ctx_size(effective_options, model_info);
+                ModelInfo retry_info = model_info;
+                retry_info.device = device_type;
+                const int64_t retry_ctx = per_request_auto_ctx_size(
+                    effective_options, retry_info,
+                    /*allow_cuda_install=*/false, auto_ctx_source);
                 if (retry_ctx > 0) {
                     LOG(INFO, "Router") << "Auto-tune ctx_size resolved to " << retry_ctx
                                         << " for the retry" << std::endl;
@@ -1451,6 +2261,8 @@ void Router::load_model(const std::string& model_name,
             retry_server->set_pinned(final_pinned);
             retry_server->update_access_time();
             retry_server->set_load_cancel_flag(cancel_flag);
+            const double retry_gpu_occupancy_before_load =
+                requested_gpu ? sample_total_gpu_occupancy_gb() : -1.0;
 
             lock.unlock();
 
@@ -1465,6 +2277,14 @@ void Router::load_model(const std::string& model_name,
 
                 retry_server->set_load_cancel_flag(nullptr);
 
+                if (!publication_generation_is_current()) {
+                    retry_server->unload();
+                    finish_loading();
+                    throw std::runtime_error(
+                        "Model load was cancelled or superseded for " +
+                        canonical_model_name);
+                }
+
                 // Same policy-churn guard as the initial load: a helper the
                 // active policy dropped while this retry backend was starting
                 // must be discarded, not committed.
@@ -1475,24 +2295,38 @@ void Router::load_model(const std::string& model_name,
                               << " no longer needed by any policy or request lease; "
                               << "discarding freshly loaded backend" << std::endl;
                     retry_server->unload();
-                    is_loading_ = false;
-                    load_cv_.notify_all();
+                    complete_bound_reload();
+                    finish_loading();
                     return;
+                }
+
+                if (is_gpu_resident_server(*retry_server)) {
+                    double retry_gpu_occupancy_gb = predicted_gpu_occupancy_gb;
+                    const double retry_gpu_occupancy_after_load = sample_total_gpu_occupancy_gb();
+                    if (retry_gpu_occupancy_before_load >= 0.0 &&
+                        retry_gpu_occupancy_after_load >= retry_gpu_occupancy_before_load) {
+                        double measured_delta = retry_gpu_occupancy_after_load - retry_gpu_occupancy_before_load;
+                        if (measured_delta > 0.0) {
+                            retry_gpu_occupancy_gb = measured_delta;
+                        }
+                    }
+                    retry_server->set_gpu_memory_occupancy_gb(retry_gpu_occupancy_gb);
                 }
 
                 retry_server->set_state(ModelState::READY);
                 const auto retry_duration_ms = retry_server->get_load_duration_ms();
                 install_reclaim_notifier(retry_server.get());
                 loaded_servers_.push_back(std::move(retry_server));
-                is_loading_ = false;
-                load_cv_.notify_all();
+                complete_bound_reload();
+                finish_loading();
 
                 LOG(DEBUG, "Router") << "Retry successful in " << retry_duration_ms << "ms!" << std::endl;
             } catch (const std::exception& retry_error) {
                 retry_server->set_load_cancel_flag(nullptr);
-                lock.lock();
-                is_loading_ = false;
-                load_cv_.notify_all();
+                if (!lock.owns_lock()) {
+                    lock.lock();
+                }
+                finish_loading();
 
                 LOG(ERROR, "Router") << "Retry also failed: " << retry_error.what() << std::endl;
                 throw;
@@ -1505,6 +2339,7 @@ void Router::load_model(const std::string& model_name,
         if (!lock.owns_lock()) {
             lock.lock();
         }
+        active_load_model_name_.clear();
         is_loading_ = false;
         load_cv_.notify_all();
 
@@ -1575,31 +2410,192 @@ bool Router::should_reload_for_option_change(const WrappedServer& existing,
     return existing_opts != requested_opts;
 }
 
+bool Router::discard_model_runtime_state_locked(
+    std::unique_lock<std::mutex>& lock,
+    const std::string& canonical_model_name) {
+    wait_for_slot_clearance(lock);
+    load_cv_.wait(lock, [this, &canonical_model_name] {
+        auto pending = pending_reload_states_.find(canonical_model_name);
+        return !all_model_mutation_active_ &&
+               (!exclusive_active_ ||
+                exclusive_owner_ == std::this_thread::get_id()) &&
+               (pending == pending_reload_states_.end() ||
+                pending->second.phase != PendingReloadPhase::Cancelled);
+    });
+    const bool had_runtime_state =
+        find_server_by_model_name(canonical_model_name) != nullptr ||
+        pending_reload_states_.find(canonical_model_name) !=
+            pending_reload_states_.end() ||
+        prepared_load_counts_.find(canonical_model_name) !=
+            prepared_load_counts_.end() ||
+        active_load_model_name_ == canonical_model_name;
+
+    const auto generation =
+        cancel_pending_reload_locked(canonical_model_name);
+    auto clear_cancellation = [this, &canonical_model_name, generation] {
+        auto pending = pending_reload_states_.find(canonical_model_name);
+        if (pending != pending_reload_states_.end() &&
+            pending->second.generation == generation &&
+            pending->second.phase == PendingReloadPhase::Cancelled) {
+            pending_reload_states_.erase(pending);
+        }
+        load_cv_.notify_all();
+    };
+    load_cv_.wait(lock, [this, &canonical_model_name] {
+        return active_load_model_name_ != canonical_model_name &&
+               prepared_load_counts_.find(canonical_model_name) ==
+                   prepared_load_counts_.end() &&
+               (!exclusive_active_ ||
+                exclusive_owner_ == std::this_thread::get_id());
+    });
+
+    try {
+        WrappedServer* server =
+            find_server_by_model_name(canonical_model_name);
+        if (server) {
+            evict_server(server);
+        }
+        if (find_server_by_model_name(canonical_model_name)) {
+            throw std::runtime_error(
+                "Model runtime state is still in use: " +
+                canonical_model_name);
+        }
+    } catch (...) {
+        clear_cancellation();
+        throw;
+    }
+
+    clear_cancellation();
+    return had_runtime_state;
+}
+
+Router::ModelRuntimeMutation Router::begin_model_runtime_mutation(
+    const std::string& model_name) {
+    std::unique_lock<std::mutex> lock(load_mutex_);
+    const std::string canonical_model_name =
+        resolve_model_name_after_mutation_gate_locked(lock, model_name);
+
+    const auto generation =
+        cancel_pending_reload_locked(canonical_model_name);
+    auto clear_cancellation = [this, &canonical_model_name, generation] {
+        auto pending = pending_reload_states_.find(canonical_model_name);
+        if (pending != pending_reload_states_.end() &&
+            pending->second.generation == generation &&
+            pending->second.phase == PendingReloadPhase::Cancelled) {
+            pending_reload_states_.erase(pending);
+        }
+        load_cv_.notify_all();
+    };
+    load_cv_.wait(lock, [this, &canonical_model_name] {
+        return active_load_model_name_ != canonical_model_name &&
+               prepared_load_counts_.find(canonical_model_name) ==
+                   prepared_load_counts_.end() &&
+               (!exclusive_active_ ||
+                exclusive_owner_ == std::this_thread::get_id());
+    });
+
+    try {
+        if (auto* server =
+                find_server_by_model_name(canonical_model_name)) {
+            evict_server(server);
+        }
+        if (find_server_by_model_name(canonical_model_name)) {
+            throw std::runtime_error(
+                "Model runtime state is still in use: " +
+                canonical_model_name);
+        }
+
+        return ModelRuntimeMutation(
+            this, canonical_model_name, generation);
+    } catch (...) {
+        clear_cancellation();
+        throw;
+    }
+}
+
 void Router::unload_model(const std::string& model_name) {
     std::unique_lock<std::mutex> lock(load_mutex_);
-    wait_for_slot_clearance(lock);
 
     if (model_name.empty()) {
-        // Unload all models
         LOG(INFO, "Router") << "Unload all models called" << std::endl;
-        evict_all_servers();
+        wait_for_slot_clearance(lock);
+        load_cv_.wait(lock, [this] {
+            return !all_model_mutation_active_ &&
+                   (!exclusive_active_ ||
+                    exclusive_owner_ == std::this_thread::get_id()) &&
+                   std::none_of(
+                pending_reload_states_.begin(),
+                pending_reload_states_.end(),
+                [](const auto& entry) {
+                    return entry.second.phase ==
+                           PendingReloadPhase::Cancelled;
+                });
+        });
+        all_model_mutation_active_ = true;
+        std::set<std::string> model_names;
+        for (const auto& server : loaded_servers_) {
+            model_names.insert(server->get_model_name());
+        }
+        for (const auto& [pending_name, pending] : pending_reload_states_) {
+            (void)pending;
+            model_names.insert(pending_name);
+        }
+        for (const auto& [prepared_name, count] : prepared_load_counts_) {
+            (void)count;
+            model_names.insert(prepared_name);
+        }
+        if (!active_load_model_name_.empty()) {
+            model_names.insert(active_load_model_name_);
+        }
+        std::map<std::string, uint64_t> cancellation_generations;
+        auto finish_all_model_mutation = [&] {
+            for (const auto& [name, generation] : cancellation_generations) {
+                auto pending = pending_reload_states_.find(name);
+                if (pending != pending_reload_states_.end() &&
+                    pending->second.phase == PendingReloadPhase::Cancelled &&
+                    pending->second.generation == generation) {
+                    pending_reload_states_.erase(pending);
+                }
+            }
+            all_model_mutation_active_ = false;
+            load_cv_.notify_all();
+        };
+        try {
+            for (const auto& name : model_names) {
+                cancellation_generations.emplace(
+                    name, cancel_pending_reload_locked(name));
+            }
+            load_cv_.wait(lock, [this] {
+                return !is_loading_ && prepared_load_counts_.empty() &&
+                       (!exclusive_active_ ||
+                        exclusive_owner_ == std::this_thread::get_id());
+            });
+            evict_all_servers(/*include_pinned=*/true);
+            if (!loaded_servers_.empty()) {
+                throw std::runtime_error(
+                    "One or more model runtimes are still in use");
+            }
+            finish_all_model_mutation();
+        } catch (...) {
+            finish_all_model_mutation();
+            throw;
+        }
     } else {
-        // Unload specific model
         LOG(INFO, "Router") << "Unload model called: " << model_name << std::endl;
-        std::string canonical_model_name = resolve_model_name(model_name);
-        WrappedServer* server = find_server_by_model_name(canonical_model_name);
-        if (!server) {
+        const std::string canonical_model_name =
+            resolve_model_name_after_mutation_gate_locked(lock, model_name);
+        if (!discard_model_runtime_state_locked(lock, canonical_model_name)) {
             throw std::runtime_error("Model not loaded: " + model_name);
         }
-        evict_server(server);
     }
 }
 
 void Router::unload_models_for_backend(const std::string& recipe, const std::string& backend) {
+    const auto bindings = backends::llamacpp::executable_bindings();
     std::unique_lock<std::mutex> lock(load_mutex_);
     wait_for_slot_clearance(lock);
 
-    std::vector<WrappedServer*> victims;
+    std::vector<std::string> victims;
     const std::string backend_option_key = recipe + "_backend";
     for (const auto& server : loaded_servers_) {
         if (!server->is_backend_alive()) {
@@ -1607,6 +2603,10 @@ void Router::unload_models_for_backend(const std::string& recipe, const std::str
         }
         const RecipeOptions opts = server->get_recipe_options();
         if (opts.get_recipe() != recipe) {
+            continue;
+        }
+        // A bound model does not run from the shared install.
+        if (bindings->bound(server->get_model_name())) {
             continue;
         }
         std::string model_backend = server->get_active_backend();
@@ -1619,14 +2619,45 @@ void Router::unload_models_for_backend(const std::string& recipe, const std::str
         if (!model_backend.empty() && model_backend != backend) {
             continue;
         }
-        victims.push_back(server.get());
+        victims.push_back(server->get_model_name());
     }
 
-    for (auto* server : victims) {
-        LOG(INFO, "Router") << "Unloading model " << server->get_model_name()
+    // Discarding waits with the lock released, so work by name.
+    for (const auto& model_name : victims) {
+        LOG(INFO, "Router") << "Unloading model " << model_name
                             << " before uninstalling " << recipe << ":" << backend << std::endl;
-        evict_server(server);
+        discard_model_runtime_state_locked(lock, model_name);
     }
+}
+
+bool Router::reload_pinned_model_after_update(const std::string& model_name,
+                                              const ModelInfo& model_info) {
+    RecipeOptions options;
+    LoadPurpose load_purpose = LoadPurpose::UserInference;
+    {
+        std::lock_guard<std::mutex> lock(load_mutex_);
+        const std::string canonical_model_name = resolve_model_name(model_name);
+        WrappedServer* server = find_server_by_model_name(canonical_model_name);
+        if (!server || !server->is_backend_alive() ||
+            !(server->is_pinned() || is_config_pinned(canonical_model_name))) {
+            return false;
+        }
+        options = server->get_recipe_options();
+        if (server->ctx_size_is_auto()) {
+            options.set_option("ctx_size", -1);
+        }
+        load_purpose = load_purpose_for_residency_class(server->get_residency_class());
+    }
+    options.remove_option("pinned");
+
+    LOG(INFO, "Router") << "Reloading pinned model on its updated files: "
+                        << model_name << std::endl;
+    unload_model(model_name);
+    auto preparation = prepare_model_load(
+        model_name, load_purpose, ExistingModelPolicy::UpdatePinAndResidency);
+    load_prepared_model(
+        std::move(preparation), model_info, options, true, /*pinned=*/true);
+    return true;
 }
 
 void Router::evict_if_committed(const std::string& model_name) {
@@ -1640,7 +2671,7 @@ void Router::evict_if_committed(const std::string& model_name) {
     // An exclusive session may have started (and re-pinned this model via the
     // job snapshot reconcile) since the EVICTING mark was set. Neither state
     // was known when the eviction was decided, so abandon it.
-    if (exclusive_active_ || server->is_pinned()) {
+    if (exclusive_active_ || exclusive_pending() || server->is_pinned()) {
         server->rescue_from_eviction();
         LOG(INFO, "Router") << "Eviction of " << model_name << " cancelled ("
                             << (server->is_pinned() ? "pinned" : "exclusive session active")
@@ -1713,7 +2744,6 @@ json Router::get_all_loaded_models() const {
         if (!backend_alive) {
             continue;
         }
-
         json model_info;
         model_info["model_name"] = model_manager_->get_public_model_name(server->get_model_name());
         model_info["checkpoint"] = server->get_checkpoint();
@@ -1731,6 +2761,7 @@ json Router::get_all_loaded_models() const {
         if (!process_info.launch_command.empty()) {
             model_info["launch_command"] = process_info.launch_command;
         }
+        model_info["gpu_memory_occupancy_gb"] = server->get_gpu_memory_occupancy_gb();
         model_info["status"] = model_state_to_string(server->get_state());
         model_info["backend_alive"] = true;
         model_info["backend_health"] = server->get_backend_health_state();
@@ -1812,24 +2843,52 @@ bool Router::is_model_loaded(const std::string& model_name) const {
     return server != nullptr && server->is_backend_alive();
 }
 
+bool Router::is_model_tracked(const std::string& model_name) const {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    const std::string canonical_model_name = resolve_model_name(model_name);
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    return find_server_by_model_name(canonical_model_name) != nullptr ||
+           (pending != pending_reload_states_.end() &&
+            pending->second.phase == PendingReloadPhase::Pending) ||
+           active_load_model_name_ == canonical_model_name;
+}
+
 RecipeOptions Router::resolve_effective_options(const ModelInfo& model_info,
-                                                const RecipeOptions& request_options) const {
+                                                const RecipeOptions& request_options,
+                                                const std::string& cache_key) const {
     const std::string backend_option = model_info.recipe + "_backend";
+
+    // Never throws for binding state: a throw here would fail read-only views
+    // of a model's options, so binding errors surface only on load.
+    std::optional<backends::llamacpp::ExecutableBinding> binding;
+    if (model_info.recipe == backends::llamacpp::descriptor.recipe) {
+        const auto bindings = backends::llamacpp::executable_bindings();
+        if (!bindings->entries().empty()) {
+            binding = bindings->bound(cache_key);
+        }
+    }
 
     RecipeOptions tentative = request_options.inherit(model_info.recipe_options.inherit(
         RecipeOptions(model_info.recipe, config_->recipe_options(""))));
     json backend_json = tentative.get_option(backend_option);
-    const std::string backend = backend_json.is_string() ? backend_json.get<std::string>() : "";
+    std::string backend = backend_json.is_string() ? backend_json.get<std::string>() : "";
+    if (binding) {
+        backend = binding->backend;
+    }
 
     RecipeOptions default_opt(model_info.recipe, config_->recipe_options(backend));
-    RecipeOptions arch_opts(model_info.recipe,
-                            model_manager_->get_architecture_defaults(model_info.gguf.architecture));
+    RecipeOptions arch_opts(
+        model_info.recipe,
+        model_manager_
+            ? model_manager_->get_architecture_defaults(model_info.gguf.architecture)
+            : json::object());
     RecipeOptions effective =
         request_options.inherit(model_info.recipe_options.inherit(arch_opts.inherit(default_opt)));
 
     const json model_json = model_info.recipe_options.to_json();
     const json model_defaults_json =
-        model_manager_->options(model_info.model_name)["defaults"];
+        model_manager_ ? model_manager_->options(model_info.model_name)["defaults"]
+                       : json::object();
     const json arch_json = arch_opts.to_json();
     const json backend_defaults_json = default_opt.to_json();
     const json merge_value = effective.get_option("merge_args");
@@ -1871,6 +2930,10 @@ RecipeOptions Router::resolve_effective_options(const ModelInfo& model_info,
         // Keep empty results: explicit "" is a meaningful clear value and the
         // effective layer is also used as replayable load input.
         effective.set_option(key, resolved_args);
+    }
+
+    if (binding) {
+        effective.set_option(backend_option, binding->backend);
     }
 
     if (const auto* ops = backends::ops_for(model_info.recipe)) {
@@ -3491,12 +4554,41 @@ json Router::get_pinned_helper_counts() const {
 
 void Router::set_model_pinned(const std::string& model_name, bool pinned) {
     std::unique_lock<std::mutex> lock(load_mutex_);
-    wait_for_slot_clearance(lock);
-    WrappedServer* server = find_server_by_model_name(model_name);
+    std::string canonical_model_name;
+    while (true) {
+        canonical_model_name =
+            resolve_model_name_after_mutation_gate_locked(lock, model_name);
+        load_cv_.wait(lock, [this, &canonical_model_name] {
+            auto pending = pending_reload_states_.find(canonical_model_name);
+            const bool mutation_in_progress =
+                pending != pending_reload_states_.end() &&
+                pending->second.phase == PendingReloadPhase::Cancelled;
+            return !all_model_mutation_active_ && !mutation_in_progress &&
+                   active_load_model_name_ != canonical_model_name &&
+                   (!exclusive_active_ ||
+                    exclusive_owner_ == std::this_thread::get_id());
+        });
+        if (resolve_model_name(model_name) == canonical_model_name) {
+            break;
+        }
+    }
+    WrappedServer* server =
+        find_server_by_model_name(canonical_model_name);
     if (!server) {
+        auto pending = pending_reload_states_.find(canonical_model_name);
+        if (pending != pending_reload_states_.end() &&
+            pending->second.phase == PendingReloadPhase::Pending) {
+            pending->second.pinned = pinned;
+            return;
+        }
         throw std::runtime_error("Model not loaded: " + model_name);
     }
     server->set_pinned(pinned);
+    auto pending = pending_reload_states_.find(canonical_model_name);
+    if (pending != pending_reload_states_.end() &&
+        pending->second.phase == PendingReloadPhase::Pending) {
+        pending->second.pinned = pinned;
+    }
 }
 
 } // namespace lemon

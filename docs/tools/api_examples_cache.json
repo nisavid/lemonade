@@ -1999,6 +1999,73 @@
       }
     }
   },
+  "a46f9355d033e45d4f3a65094ab63744339c56f6b85dcb6a3f574a5d5e1acece": {
+    "route": "lemonade.pins_create",
+    "format": "Json",
+    "request": {
+      "method": "POST",
+      "path": "/v1/pins",
+      "query": {},
+      "json": {
+        "model_name": "Qwen3-0.6B-GGUF"
+      },
+      "form": {},
+      "files": {}
+    },
+    "response": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": {
+        "model_name": "Qwen3-0.6B-GGUF",
+        "status": "success"
+      }
+    }
+  },
+  "79e241cb417d6bd18500a1252a4da365f80e37b596ca331fa032a279166d63b8": {
+    "route": "lemonade.pins_delete",
+    "format": "Json",
+    "request": {
+      "method": "DELETE",
+      "path": "/v1/pins/Qwen3-0.6B-GGUF",
+      "query": {},
+      "json": null,
+      "form": {},
+      "files": {}
+    },
+    "response": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": {
+        "model_name": "Qwen3-0.6B-GGUF",
+        "status": "success"
+      }
+    }
+  },
+  "06f6a7d006ceb1543bb48acbca1a4b449e6a6a9d378a390432604f46814ea3a7": {
+    "route": "lemonade.pins_list",
+    "format": "Json",
+    "request": {
+      "method": "GET",
+      "path": "/v1/pins",
+      "query": {},
+      "json": null,
+      "form": {},
+      "files": {}
+    },
+    "response": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": {
+        "data": [
+          {
+            "load_error": null,
+            "loaded": true,
+            "model_name": "Qwen3-0.6B-GGUF"
+          }
+        ]
+      }
+    }
+  },
   "47e9fd37f7b3936664367c47e79b342651c6a54a0da8966bf125b006607281de": {
     "route": "lemonade.pull",
     "format": "EventStream",

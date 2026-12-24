@@ -302,6 +302,18 @@ static void test_config_file_migration_sparse() {
     check(!raw_after.contains("whispercpp"), "on-disk file did not inject whispercpp");
 }
 
+static void test_deprecated_rocm_preview_channel_is_rewritten() {
+    std::puts("\n--- test_deprecated_rocm_preview_channel_is_rewritten ---");
+    ScopedTempDir temp;
+    ConfigFile::save(temp.string(), json{{"config_version", 2}, {"rocm_channel", "preview"}});
+
+    check(ConfigFile::load(temp.string(), temp.string())["rocm_channel"] == "stable",
+          "rocm_channel preview loads as stable");
+    check(ConfigFile::load_raw(temp.string()) ==
+              json({{"config_version", 2}, {"rocm_channel", "stable"}}),
+          "config.json is rewritten with rocm_channel stable and nothing else");
+}
+
 static void test_config_file_corrupt_handling() {
     std::puts("\n--- test_config_file_corrupt_handling ---");
     ScopedTempDir temp;
@@ -628,6 +640,7 @@ int main() {
     test_config_file_missing_creates_no_file();
     test_config_file_sparse_merge_and_preservation();
     test_config_file_migration_sparse();
+    test_deprecated_rocm_preview_channel_is_rewritten();
     test_config_file_corrupt_handling();
 
     test_distro_layer_precedence();

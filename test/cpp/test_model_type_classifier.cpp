@@ -3,14 +3,16 @@
 // Compile with: cl /std:c++17 /EHsc /I src/cpp/include test/cpp/test_model_type_classifier.cpp
 // or:          g++ -std=c++17 -I src/cpp/include test/cpp/test_model_type_classifier.cpp -o classifier_test
 
+#include "lemon/backends/vllm/vllm.h"
 #include "lemon/model_types.h"
+
 #include <algorithm>
-#include <cassert>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 using lemon::ModelType;
+using lemon::DEVICE_GPU;
 using lemon::find_deployment_mode;
 using lemon::get_model_type_from_labels;
 using lemon::model_type_to_string;
@@ -52,12 +54,16 @@ int main() {
         {"chat-transcription + transcription → TRANSCRIPTION",
          {"chat-transcription", "transcription"}, ModelType::TRANSCRIPTION},
 
-        // Embedding / reranking / image / tts models keep their existing mapping.
+        // Other deployment labels map to their dedicated model type.
         {"embedding (plural)", {"embeddings"}, ModelType::EMBEDDING},
         {"embedding (singular)", {"embedding"}, ModelType::EMBEDDING},
         {"reranking", {"reranking"}, ModelType::RERANKING},
         {"image", {"image"}, ModelType::IMAGE},
         {"tts", {"tts"}, ModelType::TTS},
+        {"audio generation", {"audio-generation"}, ModelType::AUDIO_GENERATION},
+        {"classification", {"classification"}, ModelType::CLASSIFICATION},
+        {"classifier alias", {"classifier"}, ModelType::CLASSIFICATION},
+        {"3d", {"3d"}, ModelType::MESH},
 
         // Characteristic labels name no deployment mode, so they reach the
         // fallback rather than being read as chat indicators.
@@ -123,7 +129,14 @@ int main() {
         if (!ok) ++failures;
     }
 
-    const size_t total = cases.size() + declared_cases.size();
+    if (lemon::backends::vllm::descriptor.default_device != DEVICE_GPU) {
+        std::printf("[FAIL] vllm device type should be GPU\n");
+        ++failures;
+    } else {
+        std::printf("[PASS] vllm device type is GPU\n");
+    }
+
+    const size_t total = cases.size() + declared_cases.size() + 1;
     std::printf("\n%d/%zu cases passed\n", static_cast<int>(total - failures), total);
     return failures == 0 ? 0 : 1;
 }
