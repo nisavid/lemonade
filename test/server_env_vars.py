@@ -443,7 +443,7 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(self.snapshot["log_level"], "info")
 
     def test_default_global_timeout(self):
-        self.assertEqual(self.snapshot["global_timeout"], 300)
+        self.assertEqual(self.snapshot["global_timeout"], 600)
 
     def test_default_max_loaded_models(self):
         self.assertEqual(self.snapshot["max_loaded_models"], 1)
@@ -453,7 +453,7 @@ class TestDefaults(unittest.TestCase):
         self.assertEqual(self.snapshot["max_gpu_memory_occupancy_gb"], -1.0)
 
     def test_default_ctx_size(self):
-        self.assertEqual(self.snapshot["ctx_size"], 4096)
+        self.assertEqual(self.snapshot["ctx_size"], -1)
 
     def test_default_extra_models_dir(self):
         self.assertEqual(self.snapshot["extra_models_dir"], "")
