@@ -139,6 +139,10 @@ jobs:
         # the deterministic hooks are fine with that, but the comment-slop heuristic
         # would then compare comments across several independently-approved PRs and fail
         # one of them for the first time in the queue. Keep that decision PR-scoped.
+        #
+        # A sync brings upstream's own comments into the range, and they are not the fork's
+        # to fix, so the heuristic is also skipped when the range holds an upstream commit.
+        # Some releases are only on upstream's release branches, so main is not enough.
         env:
           BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || github.event.repository.default_branch }}
           BEFORE_SHA: ${{ github.event.before }}
@@ -167,6 +171,14 @@ jobs:
 
           if [ "${{ github.event_name }}" = "merge_group" ]; then
             SKIP=comment-slop
+          elif git fetch --no-tags https://github.com/lemonade-sdk/lemonade.git \
+            "+refs/heads/main:refs/upstream/main" \
+            "+refs/heads/release-v*:refs/upstream/release-v*"; then
+            ALL=$(git rev-list --count HEAD "^$BASE")
+            OURS=$(git rev-list --count HEAD "^$BASE" --not --glob=refs/upstream)
+            if [ "$OURS" -lt "$ALL" ]; then
+              SKIP=comment-slop
+            fi
           fi
           SKIP="${SKIP:-}" pre-commit run \
             --from-ref "$BASE" \
