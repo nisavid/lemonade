@@ -58,24 +58,18 @@ inline bool is_custom_arg_flag(const std::string& token) {
     return !token.empty() && token[0] == '-' && !is_negative_numeric_value(token);
 }
 
-enum class EmptyQuotedArgs {
-    Drop,
-    Preserve,
-};
-
+// A balanced empty quoted segment, as in --foo '' or --foo "", is one empty
+// argument, as a shell would pass it.
 // keep_quotes returns tokens already serialized for map_to_args_string:
 // quoted segments come back double-quoted and escaped, so a quoted value is
 // never mistaken for a flag and a merged string parses to the same argv.
-inline std::vector<std::string> parse_custom_args(
-    const std::string& custom_args_str,
-    bool keep_quotes = false,
-    EmptyQuotedArgs empty_quoted_args = EmptyQuotedArgs::Drop) {
+inline std::vector<std::string> parse_custom_args(const std::string& custom_args_str,
+                                                  bool keep_quotes = false) {
     std::vector<std::string> result;
     if (custom_args_str.empty()) {
         return result;
     }
 
-    const bool preserve_empty = empty_quoted_args == EmptyQuotedArgs::Preserve;
     std::string current_arg;
     bool in_quotes = false;
     bool keep_empty_arg = false;
@@ -101,7 +95,7 @@ inline std::vector<std::string> parse_custom_args(
             }
         } else if (in_quotes && c == quote_char) {
             in_quotes = false;
-            keep_empty_arg = preserve_empty;
+            keep_empty_arg = true;
             quote_char = '\0';
             if (keep_quotes) {
                 current_arg += '"';
@@ -120,16 +114,14 @@ inline std::vector<std::string> parse_custom_args(
     }
 
     if (keep_quotes && in_quotes) {
-        if (preserve_empty) {
-            const auto separator = current_arg.find_first_of("=\"");
-            const bool inline_value = current_arg[separator] == '=' && is_custom_arg_flag(current_arg);
-            const auto value_start = inline_value ? separator + 1 : 0;
-            if (current_arg.find_first_not_of('"', value_start) == std::string::npos) {
-                // An unfinished empty value still affects merge precedence, but
-                // serializing it with balanced quotes would create an argv element.
-                result.push_back(current_arg.substr(0, value_start));
-                return result;
-            }
+        const auto separator = current_arg.find_first_of("=\"");
+        const bool inline_value = current_arg[separator] == '=' && is_custom_arg_flag(current_arg);
+        const auto value_start = inline_value ? separator + 1 : 0;
+        if (current_arg.find_first_not_of('"', value_start) == std::string::npos) {
+            // An unfinished empty value still affects merge precedence, but
+            // serializing it with balanced quotes would create an argv element.
+            result.push_back(current_arg.substr(0, value_start));
+            return result;
         }
         current_arg += '"';
     }
@@ -210,9 +202,7 @@ inline bool custom_args_has_flag(const std::vector<std::string>& tokens,
     return false;
 }
 
-inline std::string map_to_args_string(
-    const CustomArgsMap& m,
-    EmptyQuotedArgs empty_quoted_args = EmptyQuotedArgs::Drop) {
+inline std::string map_to_args_string(const CustomArgsMap& m) {
     std::string result;
     bool first = true;
     for (const auto& [flag, occurrences] : m) {
@@ -222,8 +212,8 @@ inline std::string map_to_args_string(
             result += flag;
             for (const auto& v : values) {
                 // Quoted empty values still contain quote bytes. Skip zero-byte
-                // values in llama.cpp output so replay keeps the same spacing.
-                if (empty_quoted_args == EmptyQuotedArgs::Preserve && v.empty()) continue;
+                // values so replay keeps the same spacing.
+                if (v.empty()) continue;
                 result += " " + v;
             }
         }

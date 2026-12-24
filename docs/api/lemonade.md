@@ -455,7 +455,7 @@ curl http://localhost:13305/v1/models/Qwen3-0.6B-GGUF/options
 | `defaults` | What `effective` becomes if `saved` is erased, in the same shape. A `ctx_size` of `-1` means the server picks the context size automatically. |
 | `resolved_ctx_size` | The context size a load right now would use: the effective `ctx_size`, or the automatically computed size when that is `-1`. |
 
-When you replay a saved `effective` body to `/v1/load`, a separate empty quoted token in `llamacpp_args`, as in `--foo ''` or `--foo ""`, passes one empty argument to llama.cpp. If an older server produced those quotes from an unmatched quote, fix the original options and fetch a new `effective` body before replaying it.
+In every `*_args` option except `flm_args`, which accepts no quotes, an empty quoted value, as in `--foo ''` or `--foo ""`, passes one empty argument to the backend, including when you replay a saved `effective` body to `/v1/load`. An `effective` body saved from an older server may hold `""` that came from an unmatched quote, for any of these backends; replaying it now passes an empty argument, so fix the original options and fetch a new `effective` body before replaying it.
 
 > Note: per-architecture defaults come from the model's GGUF metadata. For a model that has not been downloaded yet, every key is still present but carries the value it has before those defaults apply.
 

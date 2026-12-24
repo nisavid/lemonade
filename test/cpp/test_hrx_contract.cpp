@@ -81,6 +81,20 @@ void check_launch_contract() {
           hrx::build_server_argv("/models/qualified.gguf", 32768, 14123,
                                  "-np 2") == expected_override_argv);
 
+    const std::vector<std::string> expected_empty_value_argv = {
+        "-m", "/models/qualified.gguf",
+        "--ctx-size", "32768",
+        "--device", "HRX0",
+        "--port", "14123",
+        "--jinja",
+        "--metrics",
+        "--foo", "",
+        "--parallel", "1",
+    };
+    check("HRX passes an empty quoted custom value as one empty argument",
+          hrx::build_server_argv("/models/qualified.gguf", 32768, 14123,
+                                 "--foo ''") == expected_empty_value_argv);
+
     const std::vector<std::pair<std::string, std::string>> expected_environment = {
         {"GGML_DISABLE_VULKAN", "1"},
     };
