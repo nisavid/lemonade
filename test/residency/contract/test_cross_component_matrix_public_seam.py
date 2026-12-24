@@ -458,13 +458,6 @@ def posix_payload_check(content: str, search_root: str, canonical_path: str) -> 
             content,
         )
         is not None
-        and re.search(
-            r'CATALOG_FILE_COUNT=\$\([^\n]*"\$CATALOG_FILES"[^\n]*'
-            r"\bwc\s+-l\b[^\n]*\)",
-            content,
-        )
-        is not None
-        and re.search(r'test\s+"\$CATALOG_FILE_COUNT"\s+-eq\s+1', content) is not None
         and re.search(rf'test\s+"\$CATALOG_FILES"\s+=\s+"{canonical}"', content)
         is not None
         and re.search(
@@ -582,13 +575,6 @@ def macos_archive_member_check(content: str) -> bool:
             content,
         )
         is not None
-        and re.search(
-            r'CATALOG_MEMBER_COUNT=\$\([^\n]*"\$CATALOG_MEMBERS"'
-            r"[^\n]*\bwc\s+-l\b[^\n]*\)",
-            content,
-        )
-        is not None
-        and re.search(r'test\s+"\$CATALOG_MEMBER_COUNT"\s+-eq\s+1', content) is not None
         and re.search(r'test\s+"\$CATALOG_MEMBERS"\s+=\s+"\$CATALOG_MEMBER"', content)
         is not None
         and re.search(
@@ -784,7 +770,7 @@ def require_delivery_matrix_wiring() -> None:
     require(
         posix_payload_check(
             macos,
-            "/Library/Application Support/Lemonade",
+            "/Library/Application Support/Lemonade/resources",
             "/Library/Application Support/Lemonade/resources/residency_profiles.json",
         )
         and macos_archive_member_check(macos),

@@ -34,6 +34,13 @@ runs:
       run: |
         set -euo pipefail
 
+        fail() {
+            echo "ERROR: $1"
+            shift
+            printf '  %s\n' "$@"
+            exit 1
+        }
+
         echo "Looking for .pkg file..."
 
         PKG_FILE=$(find . -maxdepth 1 -name "*.pkg" -type f | head -1)
@@ -46,19 +53,42 @@ runs:
 
         echo "Installing: $PKG_FILE"
         CATALOG_MEMBER="Library/Application Support/Lemonade/resources/residency_profiles.json"
-        PKG_PAYLOAD_FILES=$(pkgutil --payload-files "$PKG_FILE")
-        CATALOG_MEMBERS=$(printf '%s\n' "$PKG_PAYLOAD_FILES" | grep -E '(^|/)residency_profiles\.json$')
-        CATALOG_MEMBER_COUNT=$(printf '%s\n' "$CATALOG_MEMBERS" | wc -l)
-        test "$CATALOG_MEMBER_COUNT" -eq 1
-        test "$CATALOG_MEMBERS" = "$CATALOG_MEMBER"
+        PKG_PAYLOAD_FILES=$(pkgutil --payload-files "$PKG_FILE") ||
+            fail "pkgutil could not list the payload of $PKG_FILE" \
+                "expected: exit status 0" "found: exit status $?"
+        # pkgutil prints paths the way lsbom does: "./Library/...", not "Library/...".
+        CATALOG_MEMBERS=$(printf '%s\n' "$PKG_PAYLOAD_FILES" | sed 's|^\./||' | grep -E '(^|/)residency_profiles\.json$') || true
+        test "$CATALOG_MEMBERS" = "$CATALOG_MEMBER" ||
+            fail "The package must list residency_profiles.json exactly once, at the expected path" \
+                "expected: $CATALOG_MEMBER" \
+                "found: ${CATALOG_MEMBERS:-none}" \
+                "first of the $(printf '%s\n' "$PKG_PAYLOAD_FILES" | wc -l) lines from pkgutil --payload-files:" \
+                "$(printf '%s\n' "$PKG_PAYLOAD_FILES" | sed -n '1,20p')"
 
-        PKG_EXPAND_PATH="$RUNNER_TEMP/lemonade-pkg-expanded-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-        test ! -e "$PKG_EXPAND_PATH"
-        pkgutil --expand-full "$PKG_FILE" "$PKG_EXPAND_PATH"
-        CATALOG_PAYLOAD_FILES=$(find "$PKG_EXPAND_PATH" -type f -path '*/Library/Application Support/Lemonade/resources/residency_profiles.json')
+        # pkgutil expands only into a directory that does not exist yet.
+        PKG_EXPAND_PATH="$(mktemp -d "$RUNNER_TEMP/lemonade-pkg.XXXXXX")/expanded" ||
+            fail "mktemp could not make a directory in $RUNNER_TEMP" \
+                "expected: exit status 0" "found: exit status $?"
+        pkgutil --expand-full "$PKG_FILE" "$PKG_EXPAND_PATH" ||
+            fail "pkgutil could not expand $PKG_FILE into $PKG_EXPAND_PATH" \
+                "expected: exit status 0" "found: exit status $?"
+        CATALOG_PAYLOAD_FILES=$(find "$PKG_EXPAND_PATH" -type f -path '*/Library/Application Support/Lemonade/resources/residency_profiles.json') ||
+            fail "find could not read all of the expanded package in $PKG_EXPAND_PATH" \
+                "expected: exit status 0" "found: exit status $?"
         CATALOG_PAYLOAD_COUNT=$(printf '%s\n' "$CATALOG_PAYLOAD_FILES" | wc -l)
-        test "$CATALOG_PAYLOAD_COUNT" -eq 1
-        cmp -s "$CATALOG_PAYLOAD_FILES" "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json"
+        if [ -z "$CATALOG_PAYLOAD_FILES" ] || ! test "$CATALOG_PAYLOAD_COUNT" -eq 1; then
+            fail "The expanded package must hold exactly one regular file at the expected path" \
+                "expected: */$CATALOG_MEMBER" \
+                "found: ${CATALOG_PAYLOAD_FILES:-none}" \
+                "every residency_profiles.json in the expanded package:" \
+                "$(find "$PKG_EXPAND_PATH" -name 'residency_profiles.json' -exec ls -l {} +)" \
+                "top of the expanded package:" \
+                "$(find "$PKG_EXPAND_PATH" -maxdepth 2)"
+        fi
+        cmp -s "$CATALOG_PAYLOAD_FILES" "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json" ||
+            fail "The packaged residency_profiles.json differs from the source (checksum, bytes, path)" \
+                "expected: $(cksum "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json")" \
+                "found: $(cksum "$CATALOG_PAYLOAD_FILES")"
 
         sudo installer -pkg "$PKG_FILE" -target /
         echo "Installation complete"
@@ -78,12 +108,29 @@ runs:
         BIN_PATH="${{ steps.install.outputs.bin-path }}"
         echo "Verifying installation at: $BIN_PATH"
 
-        test -f "/Library/Application Support/Lemonade/resources/residency_profiles.json"
-        CATALOG_FILES=$(find "/Library/Application Support/Lemonade" -type f -name 'residency_profiles.json')
-        CATALOG_FILE_COUNT=$(printf '%s\n' "$CATALOG_FILES" | wc -l)
-        test "$CATALOG_FILE_COUNT" -eq 1
-        test "$CATALOG_FILES" = "/Library/Application Support/Lemonade/resources/residency_profiles.json"
-        cmp -s "$CATALOG_FILES" "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json"
+        fail() {
+            echo "ERROR: $1"
+            shift
+            printf '  %s\n' "$@"
+            exit 1
+        }
+
+        test -f "/Library/Application Support/Lemonade/resources/residency_profiles.json" ||
+            fail "The installed residency_profiles.json is missing" \
+                "expected: /Library/Application Support/Lemonade/resources/residency_profiles.json" \
+                "found: $(find "/Library/Application Support/Lemonade" -maxdepth 2 2>&1)"
+        # The installed server is already running and keeps its state next to resources.
+        CATALOG_FILES=$(find "/Library/Application Support/Lemonade/resources" -type f -name 'residency_profiles.json') ||
+            fail "find could not read all of the installed resources" \
+                "expected: exit status 0" "found: exit status $?"
+        test "$CATALOG_FILES" = "/Library/Application Support/Lemonade/resources/residency_profiles.json" ||
+            fail "Exactly one residency_profiles.json must be installed, at the expected path" \
+                "expected: /Library/Application Support/Lemonade/resources/residency_profiles.json" \
+                "found: ${CATALOG_FILES:-none}"
+        cmp -s "$CATALOG_FILES" "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json" ||
+            fail "The installed residency_profiles.json differs from the source (checksum, bytes, path)" \
+                "expected: $(cksum "$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles.json")" \
+                "found: $(cksum "$CATALOG_FILES")"
 
         if [ -x "$BIN_PATH/lemond" ]; then
             echo "Found: lemond"
