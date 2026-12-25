@@ -103,7 +103,13 @@ int launch_from_worker_thread_and_wait(const std::string& test_executable,
     // Exec keeps an ignored signal ignored, so a child that does not reset
     // SIGTERM outlives this process.
     std::signal(SIGTERM, SIG_IGN);
+    // Exec keeps the signal mask as well, so a child that does not unblock
+    // SIGTERM never gets it.
     std::thread([test_executable, lifetime_fd]() {
+        sigset_t sigterm;
+        sigemptyset(&sigterm);
+        sigaddset(&sigterm, SIGTERM);
+        pthread_sigmask(SIG_BLOCK, &sigterm, nullptr);
         ProcessManager::start_process(
             test_executable, {"--report-pid-and-wait", lifetime_fd});
     }).detach();

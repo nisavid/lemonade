@@ -97,8 +97,13 @@ static bool is_zombie_by_proc(pid_t pid) {
 
 static void die_with_parent(pid_t parent) {
     // Until exec, the child still has the parent's handlers, and one for
-    // SIGTERM would swallow the signal.
+    // SIGTERM would swallow the signal. Exec keeps the launching thread's
+    // signal mask, and a blocked SIGTERM would never arrive.
     ::signal(SIGTERM, SIG_DFL);
+    sigset_t sigterm;
+    sigemptyset(&sigterm);
+    sigaddset(&sigterm, SIGTERM);
+    pthread_sigmask(SIG_UNBLOCK, &sigterm, nullptr);
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     // A parent that died before the prctl sends no signal.
     if (getppid() != parent) {
