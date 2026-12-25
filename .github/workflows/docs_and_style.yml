@@ -71,6 +71,8 @@ jobs:
         run: python -S test/residency/contract/test_delivery_public_seam.py
       - name: Test portable residency cross-component matrix
         run: python -S test/residency/contract/test_cross_component_matrix_public_seam.py
+      - name: Test macOS package residency catalog checks
+        run: python -S test/residency/contract/test_macos_package_check.py
       - name: Verify portable residency generated outputs are clean
         run: git diff --exit-code
 
