@@ -73,7 +73,8 @@ std::vector<PinService::Pin> PinService::list() const {
 
 bool PinService::pin(const std::string& model_name) {
     const std::string canonical_name = model_manager_->resolve_model_name(model_name);
-    if (!loads_.is_loading(canonical_name) && !router_->is_model_tracked(canonical_name)) {
+    // The router resolves its argument, so it takes the requested name.
+    if (!loads_.is_loading(canonical_name) && !router_->is_model_tracked(model_name)) {
         return false;
     }
 
@@ -129,7 +130,10 @@ void PinService::apply_config_pin(const std::string& model_name) {
 }
 
 void PinService::record_load_failure(const std::string& model_name, const std::string& error) {
-    if (is_config_pinned(model_name)) set_load_error(model_name, error);
+    // list() resolves the pinned key once more, so store the error under the name it will read.
+    if (is_config_pinned(model_name)) {
+        set_load_error(model_manager_->resolve_model_name(model_name), error);
+    }
 }
 
 PinService::LoadScope PinService::track_load(const std::string& model_name) {

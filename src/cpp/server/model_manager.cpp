@@ -772,7 +772,12 @@ void ModelManager::download_model(const std::string& model_name,
 
 std::string ModelManager::canonical_for_request(const std::string& requested) {
     auto resolved = resolve(requested);
-    return resolved && resolved->via_alias ? resolved->canonical_id : requested;
+    if (!resolved || !resolved->via_alias) return requested;
+    // Callers look the answer up as a name, and a shadowed built-in's cache key names
+    // the user model that shadows it.
+    const std::string& cache_key = resolved->canonical_id;
+    return resolve_model_name(cache_key) == cache_key ? cache_key
+                                                      : get_public_model_name(cache_key);
 }
 
 std::vector<std::pair<std::string, const ModelInfo*>> ModelManager::listing_rows(

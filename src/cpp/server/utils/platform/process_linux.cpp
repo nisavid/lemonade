@@ -5,23 +5,24 @@
 #include <iostream>
 #include <fstream>
 
-#include <unistd.h>
-#include <sys/types.h>
-#include <sys/wait.h>
+#include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
+#include <chrono>
+#include <cstring>
+#include <errno.h>
+#include <fcntl.h>
+#include <functional>
+#include <future>
+#include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <errno.h>
-#include <cstring>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <thread>
-#include <chrono>
-#include <algorithm>
-#include <cctype>
+#include <unistd.h>
 
 #include <sys/prctl.h>
-#include <sys/syscall.h>
 
 #ifdef HAVE_LIBCAP
 #include <sys/capability.h>
@@ -132,6 +133,52 @@ static bool is_zombie_by_proc(pid_t pid) {
            stat_line[close_paren + 2] == 'Z';
 }
 
+static void die_with_parent(pid_t parent) {
+    // Until exec, the child still has the parent's handlers, and one for
+    // SIGTERM would swallow the signal. Exec keeps the launching thread's
+    // signal mask, and a blocked SIGTERM would never arrive.
+    ::signal(SIGTERM, SIG_DFL);
+    sigset_t sigterm;
+    sigemptyset(&sigterm);
+    sigaddset(&sigterm, SIGTERM);
+    pthread_sigmask(SIG_UNBLOCK, &sigterm, nullptr);
+    prctl(PR_SET_PDEATHSIG, SIGTERM);
+    // A parent that died before the prctl sends no signal.
+    if (getppid() != parent) {
+        _exit(1);
+    }
+}
+
+// Linux sends the parent-death signal when the thread that forked the child
+// exits, even if its process lives on. So each child is forked by a thread that
+// stays until the child has exited. child_main must end in exec or _exit.
+static pid_t fork_child(const std::function<void()>& child_main) {
+    std::promise<pid_t> forked;
+    std::future<pid_t> result = forked.get_future();
+    std::thread([&child_main, forked = std::move(forked)]() mutable {
+        const pid_t parent = getpid();
+        const pid_t pid = fork();
+        if (pid == 0) {
+            die_with_parent(parent);
+            child_main();
+            _exit(1);
+        }
+        forked.set_value(pid);
+        if (pid > 0) {
+            // WNOWAIT leaves the exit status for the owner of the handle.
+            siginfo_t info;
+            while (waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT) < 0 &&
+                   errno == EINTR) {
+            }
+        }
+    }).detach();
+    const pid_t pid = result.get();
+    if (pid < 0) {
+        throw std::runtime_error("Failed to fork process");
+    }
+    return pid;
+}
+
 class LinuxProcessPlatform : public ProcessPlatform {
 public:
     ProcessHandle spawn(
@@ -187,23 +234,7 @@ pid_t LinuxProcessPlatform::spawn_process(
     int stdout_pipe[2],
     int stderr_pipe[2]) {
 
-    const bool parent_thread_is_process_leader =
-        static_cast<pid_t>(syscall(SYS_gettid)) == getpid();
-
-    pid_t pid = fork();
-
-    if (pid < 0) {
-        throw std::runtime_error("Failed to fork process");
-    }
-
-    if (pid == 0) {
-        // Child process
-        // Linux sends this signal when the forking thread exits, even if the
-        // parent process remains alive.
-        if (parent_thread_is_process_leader) {
-            prctl(PR_SET_PDEATHSIG, SIGTERM);
-        }
-
+    return fork_child([&]() {
         if (!working_dir.empty()) {
             chdir(working_dir.c_str());
         }
@@ -247,9 +278,7 @@ pid_t LinuxProcessPlatform::spawn_process(
         // If execvp returns, it failed
         std::cerr << "Failed to execute: " << executable << std::endl;
         _exit(1);
-    }
-
-    return pid;
+    });
 }
 
 ProcessHandle LinuxProcessPlatform::spawn(
@@ -542,6 +571,8 @@ int LinuxProcessPlatform::run_with_output(
         throw std::runtime_error("Failed to create pipe");
     }
 
+    // This thread waits for the child below, so it can fork the child itself.
+    const pid_t parent = getpid();
     pid_t pid = fork();
 
     if (pid < 0) {
@@ -552,7 +583,7 @@ int LinuxProcessPlatform::run_with_output(
 
     if (pid == 0) {
         // Child process
-        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        die_with_parent(parent);
         close(stdout_pipe[0]);
 
         dup2(stdout_pipe[1], STDOUT_FILENO);

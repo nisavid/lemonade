@@ -124,6 +124,12 @@ int main() {
           resolves_to(manager, "Contested-Name", "Claimant-Model"));
     check("and the model it displaced keeps its canonical id",
           resolves_to(manager, "builtin.Contested-Name", "Contested-Name"));
+    std::string displaced_err;
+    check("an alias to the displaced model is accepted",
+          manager.set_alias("displaced", "builtin.Contested-Name", displaced_err));
+    check("and settles to a name that still reaches it, not the claimant",
+          manager.resolve_model_name(manager.canonical_for_request("displaced")) ==
+              "Contested-Name");
     check("a prefixed input alias resolves too",
           resolves_to(manager, "extra.Claimant-Nickname", "Claimant-Model"));
     bool listed_under_alias = false;

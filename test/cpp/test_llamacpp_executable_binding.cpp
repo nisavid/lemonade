@@ -22,9 +22,13 @@
 #include <lemon/backends/llamacpp/llamacpp_executable_binding.h>
 #include <lemon/config_file.h>
 #include <lemon/model_manager.h>
+#include <lemon/models/catalog.h>
 #include <lemon/recipe_options.h>
 #include <lemon/router.h>
 #include <lemon/runtime_config.h>
+#include <lemon/server/model_loader.h>
+#include <lemon/server/model_options.h>
+#include <lemon/server/server_context.h>
 #include <lemon/utils/path_utils.h>
 #include <nlohmann/json.hpp>
 
@@ -402,6 +406,59 @@ void run_bound_sliding_window_context_test(const fs::path& runtime, const std::s
           "the same model on the managed build keeps the bounded cache's context");
 }
 
+// The options route for a built-in and the user model that shares its bare name, with
+// only the user model bound.
+void run_shadowed_options_route_test(const fs::path& runtime, const std::string& backend) {
+    json values = lemon::ConfigFile::base_defaults();
+    values["offline"] = true;
+    values["llamacpp"]["backend"] = "system";
+    values["llamacpp"][backend + "_args"] = "--threads 3";
+    lemon::RuntimeConfig config(values);
+    ScopedRouterConfig restore(config, shared_bin_env(backend));
+    json map = json::object();
+    map["user.Shared-Name"] = entry(utf8(runtime / "llama-server"), backend);
+    install_bindings(map);
+
+    lemon::ModelManagerConfig manager_config;
+    manager_config.cache_dir = utf8(runtime);
+    manager_config.extra_catalogs = {std::make_shared<lemon::models::EnumeratedCatalog>(
+        lemon::models::CatalogDescriptor{"shadowed"},
+        [](const lemon::models::CatalogAccumulator&) {
+            auto builtin = model_info("Shared-Name");
+            builtin.checkpoints["main"] = "org/builtin:a.gguf";
+            auto user = model_info("user.Shared-Name");
+            user.checkpoints["main"] = "org/user:a.gguf";
+            return std::vector<lemon::ModelInfo>{builtin, user};
+        })};
+    manager_config.availability = [](const std::map<std::string, lemon::ModelInfo>&) {
+        lemon::models::BackendAvailability declared;
+        declared.system_ram_gb = 64.0;
+        declared.largest_mem_pool_gb = 48.0;
+        return declared;
+    };
+    lemon::ModelManager manager(manager_config);
+    lemon::Router router(&config, &manager, nullptr);
+    lemon::ModelLoader loader(&router, &manager, nullptr);
+    lemon::ServerContext ctx;
+    ctx.router = &router;
+    ctx.model_manager = &manager;
+    ctx.model_loader = &loader;
+
+    const auto options_of = [&ctx](const std::string& id) {
+        httplib::Response res;
+        lemon::respond_with_model_options(ctx, id, res, nullptr);
+        return json::parse(res.body, nullptr, false).value("effective", json::object());
+    };
+    const json builtin = options_of("builtin.Shared-Name");
+    check(builtin.value("llamacpp_backend", "") == "system" &&
+              builtin.value("llamacpp_args", "?").empty(),
+          "a shadowed built-in's options ignore the user model's binding");
+    const json user = options_of("Shared-Name");
+    check(user.value("llamacpp_backend", "") == backend &&
+              has_text(user.value("llamacpp_args", ""), "--threads 3"),
+          "the shadowing user model's options show its binding");
+}
+
 void run_router_tests(const fs::path& runtime, const std::string& backend) {
     json values = lemon::ConfigFile::get_defaults();
     values["max_loaded_models"] = 1;
@@ -579,6 +636,7 @@ int main() {
     run_bound_load_ignores_shared_bin_test(runtime, backend);
     run_bound_sliding_window_context_test(runtime, backend);
     run_system_backend_ignores_shared_bin_test();
+    run_shadowed_options_route_test(runtime, backend);
 
     {
         const auto none = ExecutableBindings::resolve({}, "", {});

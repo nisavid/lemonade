@@ -120,10 +120,11 @@ struct SyncFixture {
     std::unique_ptr<SyncService> make_service() { return std::make_unique<SyncService>(deps()); }
 
     // Published, not handed back: a flag set on a reference afterwards lands nowhere.
-    void downloaded(const std::string& name, bool update_available = false) {
+    void downloaded(const std::string& name, bool update_available = false,
+                    bool is_downloaded = true) {
         lemon::ModelInfo info;
         info.model_name = name;
-        info.downloaded = true;
+        info.downloaded = is_downloaded;
         info.update_available = update_available;
         ModelStore::Write row{store};
         row.draft()[name] = std::move(info);
@@ -382,6 +383,23 @@ int main() {
     check("registry failure sets status to failed", dry_fail.value("status", "") == "failed");
     check("registry failure does not increment checked_count",
           dry_fail.value("checked_count", 0) == 0);
+
+    // A user model that shares a built-in's bare name owns that name; the built-in's
+    // store key is still the bare name. Each has to be judged by its own row.
+    for (const bool builtin_downloaded : {true, false}) {
+        SyncFixture shadow_fixture;
+        shadow_fixture.downloaded("Shared-Name", false, builtin_downloaded);
+        shadow_fixture.downloaded("user.Shared-Name", false, !builtin_downloaded);
+        SyncService shadow = shadow_fixture.service();
+        const auto fails = [&shadow](const std::string& name) {
+            const json result = shadow.sync({name}, /*dry_run=*/true);
+            return result["failed_models"].contains(name);
+        };
+        check("a dry run judges a shadowed built-in by its own download state",
+              fails("builtin.Shared-Name") == !builtin_downloaded);
+        check("a dry run judges the shadowing user model by its own download state",
+              fails("Shared-Name") == builtin_downloaded);
+    }
 
     // Test 11: Overlapping request target deduplication
     SyncFixture dedup_fixture;

@@ -1138,9 +1138,12 @@ void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
     // Update cache after successful download
     deps_.store->patch_download(*deps_.artifacts, info.model_name, true, &info);
     if (repository_download) {
-        const auto current = require_info(info.model_name);
-        if (registry_source_of(current) != registry_source_of(info) ||
-            !current.downloaded || !artifacts().complete(current)) {
+        // Look the row up by its store key. Resolving the key as a name would check the
+        // `user.` model when one shadows this built-in.
+        const auto snapshot = deps_.store->current();
+        const ModelInfo* current = snapshot->find(info.model_name);
+        if (current == nullptr || registry_source_of(*current) != registry_source_of(info) ||
+            !current->downloaded || !artifacts().complete(*current)) {
             throw std::runtime_error("Downloaded model is unavailable under the current source; retry the pull");
         }
     }

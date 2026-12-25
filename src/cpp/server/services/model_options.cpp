@@ -67,14 +67,15 @@ void respond_with_model_options(ServerContext& ctx, const std::string& id,
 
     if (auto resolved = model_manager.resolve(model_id)) {
         model_key = resolved->canonical_id;
+        // Executable bindings go by store key, so a directly named model keeps its key. An
+        // alias target is resolved again, because a save through an alias of a shadowed
+        // built-in changes the user model. A save under the built-in's own name changes it
+        // too, but is checked against the built-in.
+        if (resolved->via_alias) model_key = model_manager.resolve_model_name(model_key);
     } else {
         ctx.model_loader->write_load_error(res, model_id, "Model not found");
         return;
     }
-
-    // Work in canonical names from here on: a user model's requested id is its
-    // bare public name, which not every downstream lookup resolves for itself.
-    model_key = model_manager.resolve_model_name(model_key);
 
     try {
         ModelInfo info = model_manager.get_model_info(model_key);

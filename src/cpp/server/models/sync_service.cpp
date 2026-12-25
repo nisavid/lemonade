@@ -64,15 +64,13 @@ json SyncService::sync(const std::vector<std::string>& target_models, bool dry_r
                 if (failed_models.count(pub_name) || failed_models.count(input_name)) {
                     continue;
                 }
-                ModelInfo info;
-                try {
-                    info = *deps_.store->info(canonical_name);
-                } catch (const std::exception&) {
+                const auto info = deps_.store->find(canonical_name);
+                if (!info) {
                     failed_models[input_name] = "Model not found or registered";
                     continue;
                 }
 
-                if (!info.downloaded) {
+                if (!info->downloaded) {
                     failed_models[input_name] = "Model is not downloaded";
                     continue;
                 }

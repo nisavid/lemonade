@@ -380,6 +380,34 @@ void test_a_suggested_pull_uses_the_default_source() {
           "a later name-only pull keeps the complete ModelScope copy instead of re-fetching it");
 }
 
+void test_a_shadowed_builtin_downloads_as_itself() {
+    // The download carries the built-in's store key, which is also the bare name
+    // a user model may claim. The user's model here was never downloaded.
+    const std::string bare = "Tiny-Test-Model-GGUF";
+    Fixture fx = make_fixture();
+    ModelManager mm = fx.make_manager();
+    const std::string checkpoint = mm.get_model_info(bare).checkpoint();
+    const std::string repo = lemon::models::repo_id_from_checkpoint(checkpoint);
+    const std::string filename = lemon::models::variant_from_checkpoint(checkpoint);
+    std::string flat = repo;
+    std::replace(flat.begin(), flat.end(), '/', '-');
+    stage(fx.stage / flat / filename, staged_gguf("shadowed"));
+    fx.script[repo] = ScriptedRepo{"snap-shadowed-1", {file(filename)}};
+    mm.register_user_model("user." + bare,
+                           {{"recipe", "llamacpp"}, {"checkpoint", "vendor/absent:absent.gguf"}},
+                           "", /*allow_backend_args=*/true);
+
+    std::string error;
+    try {
+        mm.download_registered_model(mm.get_model_info("builtin." + bare), true);
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    check(error.empty(), "a shadowed built-in's download succeeds: " + error);
+    check(mm.is_model_downloaded("builtin." + bare), "the built-in is downloaded");
+    check(!mm.is_model_downloaded("user." + bare), "the user model that shares its name is not");
+}
+
 void test_a_second_pull_reselects_but_refetches_nothing() {
     Fixture fx = make_fixture();
     ModelManager mm = fx.make_manager();
@@ -801,6 +829,7 @@ int main() {
     lemon::test::state_dir();
     test_a_pull_lands_exactly_the_selected_files();
     test_a_suggested_pull_uses_the_default_source();
+    test_a_shadowed_builtin_downloads_as_itself();
     test_a_second_pull_reselects_but_refetches_nothing();
     test_a_missing_aux_checkpoint_is_refused_in_words();
     test_a_scheme_prefixed_router_downloads_from_its_repository();

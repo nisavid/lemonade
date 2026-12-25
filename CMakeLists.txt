@@ -3138,6 +3138,13 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         DEPENDS lemond
         TIMEOUT 300
     )
+    add_cpp_ci_test(ShadowedNamesHttpTest CI ON
+        COMMAND ${Python3_EXECUTABLE}
+            "${CMAKE_CURRENT_SOURCE_DIR}/test/server_shadowed_names.py"
+            --server-binary "$<TARGET_FILE:lemond>"
+        DEPENDS lemond
+        TIMEOUT 300
+    )
 endif()
 
 # Recipe custom-argument scope resolution.
