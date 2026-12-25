@@ -1,4 +1,10 @@
+#include "lemon/config_file.h"
 #include "lemon/model_manager.h"
+#include "lemon/recipe_options.h"
+#include "lemon/router.h"
+#include "lemon/runtime_config.h"
+#include "lemon/server/model_options.h"
+#include "lemon/server/server_context.h"
 #include "lemon/utils/path_utils.h"
 
 #include <chrono>
@@ -250,6 +256,109 @@ static void test_key_migration_keeps_the_canonical_entry() {
     fs::remove_all(seeded.root);
 }
 
+// A built-in's cache key is its bare name, which a user model of that name answers to.
+static void test_shadowed_builtin_keeps_its_own_options() {
+    Fixture fx = create_fixture();
+    write_file(fx.root / "user_models.json",
+               json{{fx.builtin_name,
+                     {{"checkpoint", "zzopts/zzrepo:main.gguf"}, {"recipe", "whispercpp"}}}}
+                   .dump());
+    use_fixture_dirs(fx);
+    const std::string builtin = "builtin." + fx.builtin_name;
+    const std::string user = "user." + fx.builtin_name;
+
+    ModelManager manager;
+    check("the fixture's user model shadows the built-in",
+          manager.resolve_model_name(fx.builtin_name) == user);
+    const json preview = manager.options(builtin, json{{"ctx_size", 4096}});
+    check("a preview resolves with the built-in's own recipe",
+          preview["resolved_with"].value("ctx_size", 0) == 4096);
+
+    manager.set_options(builtin, json{{"ctx_size", 4096}});
+    check("the options are saved for the built-in alone",
+          read_json(fx.options_file) == json{{builtin, {{"ctx_size", 4096}}}});
+    check("the built-in's model info shows them without a rebuild",
+          manager.get_model_info(builtin).recipe_options.get_option("ctx_size") == 4096);
+    check("the user model keeps its own options",
+          manager.get_model_info(user).recipe_options.to_json().empty());
+
+    fs::remove_all(fx.root);
+}
+
+// The options routes resolve the requested id once. Another request can register or delete
+// the user model that shares its bare name before the save.
+static void test_options_save_keeps_its_model_when_the_name_changes_hands() {
+    for (const bool delete_user : {true, false}) {
+        Fixture fx = create_fixture();
+        const json row = {{"checkpoint", "zzopts/zzrepo:main.gguf"}, {"recipe", "whispercpp"}};
+        if (delete_user) {
+            write_file(fx.root / "user_models.json", json{{fx.builtin_name, row}}.dump());
+        }
+        use_fixture_dirs(fx);
+        const std::string user = "user." + fx.builtin_name;
+        const std::string builtin = "builtin." + fx.builtin_name;
+
+        ModelManager manager;
+        lemon::ServerContext ctx;
+        ctx.model_manager = &manager;
+        httplib::Response res;
+        lemon::respond_with_model_options(
+            ctx, delete_user ? fx.builtin_name : builtin, res,
+            [&](const std::string& name, lemon::ModelInfo&, httplib::Response&) {
+                if (delete_user) {
+                    manager.delete_model(user);
+                } else {
+                    manager.register_model(user, row, /*allow_missing_checkpoint=*/false,
+                                           /*replace_existing=*/false,
+                                           /*allow_backend_args=*/true);
+                }
+                manager.set_options(name, json{{"ctx_size", 777}});
+                return false;
+            });
+
+        const json stored = read_json(fx.options_file);
+        if (delete_user) {
+            check("a save for a user model deleted meanwhile leaves the built-in alone",
+                  !stored.contains(builtin));
+        } else {
+            check("a save for the built-in stays its own when a user model takes its name",
+                  stored.contains(builtin) && !stored.contains(user));
+        }
+        fs::remove_all(fx.root);
+    }
+}
+
+// A null argument option in a load request drops the saved arguments for the ones the model
+// was registered with. The router has to read those from the model it launches, not from
+// the user model that shares its bare name.
+static void test_shadowed_builtin_ignores_the_user_models_arguments() {
+    Fixture fx = create_fixture();
+    write_file(fx.root / "user_models.json",
+               json{{fx.builtin_name,
+                     {{"checkpoint", "zzopts/zzrepo:main.gguf"},
+                      {"recipe", "llamacpp"},
+                      {"recipe_options", {{"llamacpp_args", "--top-k 7"}}}}}}
+                   .dump());
+    use_fixture_dirs(fx);
+
+    ModelManager manager;
+    lemon::RuntimeConfig config(lemon::ConfigFile::base_defaults());
+    lemon::Router router(&config, &manager, nullptr);
+    const auto arguments_of = [&](const std::string& name) {
+        const lemon::RecipeOptions effective = router.resolve_effective_options(
+            manager.get_model_info(name),
+            lemon::RecipeOptions("llamacpp", json{{"llamacpp_args", nullptr}}),
+            manager.resolve_model_name(name));
+        return effective.get_option("llamacpp_args").get<std::string>();
+    };
+    check("a null option gives the user model its registered arguments",
+          arguments_of("user." + fx.builtin_name).find("--top-k 7") != std::string::npos);
+    check("and does not give them to the built-in it shadows",
+          arguments_of("builtin." + fx.builtin_name).find("--top-k 7") == std::string::npos);
+
+    fs::remove_all(fx.root);
+}
+
 static void test_corrupt_file_is_not_fatal() {
     Fixture seeded = create_fixture(R"([1, 2, 3])");
     use_fixture_dirs(seeded);
@@ -287,6 +396,9 @@ int main() {
 
     test_key_migration();
     test_key_migration_keeps_the_canonical_entry();
+    test_shadowed_builtin_keeps_its_own_options();
+    test_options_save_keeps_its_model_when_the_name_changes_hands();
+    test_shadowed_builtin_ignores_the_user_models_arguments();
     test_corrupt_file_is_not_fatal();
 
     fs::remove_all(fx.root);

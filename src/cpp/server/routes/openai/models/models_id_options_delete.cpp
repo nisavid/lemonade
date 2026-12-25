@@ -45,11 +45,11 @@ public:
     void handle(RouteRequest& req, httplib::Response& res) override {
         ModelManager* model_manager = ctx_.model_manager;
         respond_with_model_options(ctx_, req.value(openai::models::kId, std::string()), res,
-            [this, model_manager, &req](const std::string& model_key, ModelInfo& info, httplib::Response&) {
-                if (!model_manager->options(model_key)["saved"].empty()) {
-                    model_manager->replace_options(model_key, json::object(), is_admin_request(req));
+            [this, model_manager, &req](const std::string& model_name, ModelInfo& info, httplib::Response&) {
+                if (!model_manager->options(model_name)["saved"].empty()) {
+                    model_manager->replace_options(model_name, json::object(), is_admin_request(req));
                 }
-                info = model_manager->get_model_info(model_key);
+                info = model_manager->get_model_info(model_name);
                 return true;
             });
     }

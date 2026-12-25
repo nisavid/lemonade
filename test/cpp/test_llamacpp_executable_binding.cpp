@@ -407,7 +407,8 @@ void run_bound_sliding_window_context_test(const fs::path& runtime, const std::s
 }
 
 // The options route for a built-in and the user model that shares its bare name, with
-// only the user model bound.
+// only the user model bound. Two models that nothing shadows stand beside them: a bound
+// built-in and a cloud model.
 void run_shadowed_options_route_test(const fs::path& runtime, const std::string& backend) {
     json values = lemon::ConfigFile::base_defaults();
     values["offline"] = true;
@@ -417,18 +418,26 @@ void run_shadowed_options_route_test(const fs::path& runtime, const std::string&
     ScopedRouterConfig restore(config, shared_bin_env(backend));
     json map = json::object();
     map["user.Shared-Name"] = entry(utf8(runtime / "llama-server"), backend);
+    map["Bound-Builtin"] = entry(utf8(runtime / "llama-server"), backend);
     install_bindings(map);
 
+    bool builtin_listed = true;
     lemon::ModelManagerConfig manager_config;
     manager_config.cache_dir = utf8(runtime);
     manager_config.extra_catalogs = {std::make_shared<lemon::models::EnumeratedCatalog>(
         lemon::models::CatalogDescriptor{"shadowed"},
-        [](const lemon::models::CatalogAccumulator&) {
+        [&builtin_listed](const lemon::models::CatalogAccumulator&) {
             auto builtin = model_info("Shared-Name");
             builtin.checkpoints["main"] = "org/builtin:a.gguf";
             auto user = model_info("user.Shared-Name");
             user.checkpoints["main"] = "org/user:a.gguf";
-            return std::vector<lemon::ModelInfo>{builtin, user};
+            auto bound = model_info("Bound-Builtin");
+            bound.checkpoints["main"] = "org/bound:a.gguf";
+            auto cloud = model_info("acme.Cloud-Model", "cloud");
+            cloud.cloud_provider = "acme";
+            std::vector<lemon::ModelInfo> models{user, bound, cloud};
+            if (builtin_listed) models.push_back(builtin);
+            return models;
         })};
     manager_config.availability = [](const std::map<std::string, lemon::ModelInfo>&) {
         lemon::models::BackendAvailability declared;
@@ -444,10 +453,10 @@ void run_shadowed_options_route_test(const fs::path& runtime, const std::string&
     ctx.model_manager = &manager;
     ctx.model_loader = &loader;
 
-    const auto options_of = [&ctx](const std::string& id) {
+    const auto options_of = [&ctx](const std::string& id, const char* set = "effective") {
         httplib::Response res;
         lemon::respond_with_model_options(ctx, id, res, nullptr);
-        return json::parse(res.body, nullptr, false).value("effective", json::object());
+        return json::parse(res.body, nullptr, false).value(set, json::object());
     };
     const json builtin = options_of("builtin.Shared-Name");
     check(builtin.value("llamacpp_backend", "") == "system" &&
@@ -457,6 +466,21 @@ void run_shadowed_options_route_test(const fs::path& runtime, const std::string&
     check(user.value("llamacpp_backend", "") == backend &&
               has_text(user.value("llamacpp_args", ""), "--threads 3"),
           "the shadowing user model's options show its binding");
+
+    std::string alias_error;
+    check(manager.set_alias("shared-alias", "builtin.Shared-Name", alias_error) &&
+              options_of("shared-alias").value("llamacpp_backend", "") == "system",
+          "an alias of the shadowed built-in shows the built-in's options");
+    check(options_of("Bound-Builtin").value("llamacpp_backend", "") == backend &&
+              options_of("Bound-Builtin", "defaults").value("llamacpp_backend", "") == backend,
+          "a bound built-in's options and defaults show its binding");
+    check(!options_of("acme.Cloud-Model").empty(), "a cloud model's options can be read");
+
+    // A rebuild can drop the built-in after a request has found it.
+    builtin_listed = false;
+    manager.invalidate_models_cache();
+    check(manager.get_lasting_model_name("Shared-Name") == "builtin.Shared-Name",
+          "a built-in that has left the list is not taken for the user model");
 }
 
 void run_router_tests(const fs::path& runtime, const std::string& backend) {

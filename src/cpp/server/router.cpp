@@ -2887,7 +2887,8 @@ RecipeOptions Router::resolve_effective_options(const ModelInfo& model_info,
 
     const json model_json = model_info.recipe_options.to_json();
     const json model_defaults_json =
-        model_manager_ ? model_manager_->options(model_info.model_name)["defaults"]
+        model_manager_ ? model_manager_->options(
+                             model_manager_->get_lasting_model_name(cache_key))["defaults"]
                        : json::object();
     const json arch_json = arch_opts.to_json();
     const json backend_defaults_json = default_opt.to_json();

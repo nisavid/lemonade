@@ -1148,9 +1148,8 @@ void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
         }
     }
 
-    const std::string canonical_model_name = deps_.store->resolve_name(info.model_name);
-    if (is_user_model_name(canonical_model_name)) {
-        persist_size(canonical_model_name);
+    if (is_user_model_name(info.model_name)) {
+        persist_size(info.model_name);
     }
     if (completion.complete && progress_callback) {
         (void)progress_callback(completion);
