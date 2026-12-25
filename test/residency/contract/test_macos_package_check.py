@@ -19,18 +19,8 @@ CATALOG_MEMBER = (
 # what `pkgutil --expand-full` produces from a product archive.
 FAKE_PKGUTIL = """\
 #!/bin/sh
-case "$1" in
---payload-files)
-    for payload in "$FAKE_PACKAGE"/*/Payload; do
-        (cd "$payload" && find . | sed "s|^\\./|$FAKE_PREFIX|")
-    done
-    exit "$FAKE_LISTING_STATUS"
-    ;;
---expand-full)
-    test ! -e "$3" && cp -R "${FAKE_EXPANDED:-$FAKE_PACKAGE}" "$3" && cd "$3" &&
-        eval "$FAKE_AFTER_EXPANSION"
-    ;;
-esac
+test "$1" = --expand-full && test ! -e "$3" && cp -R "$FAKE_PACKAGE" "$3" &&
+    cd "$3" && eval "$FAKE_AFTER_EXPANSION"
 """
 
 
@@ -51,7 +41,10 @@ class MacosPackageCheck(unittest.TestCase):
         self.write(self.bin / "lemond", "#!/bin/sh\necho lemond\n")
         self.write(self.root / "Lemonade.pkg", "")
         self.package = self.root / "package"
+        self.write(self.package / "Distribution", "")
+        self.write(self.package / "Applications.pkg/Payload/Applications/app", "")
         self.write(self.package / "Runtime.pkg/Payload/usr/local/bin/lemond", "")
+        (self.package / "core.pkg/Payload").mkdir(parents=True)
 
     def write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -76,8 +69,6 @@ class MacosPackageCheck(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
                 "FAKE_PACKAGE": str(self.package),
-                "FAKE_PREFIX": "./",
-                "FAKE_LISTING_STATUS": "0",
                 "FAKE_AFTER_EXPANSION": "",
                 "GITHUB_ENV": str(self.root / "github-env"),
                 "GITHUB_OUTPUT": str(self.root / "github-output"),
@@ -111,61 +102,82 @@ class MacosPackageCheck(unittest.TestCase):
             self.assertIn(text, result.stdout)
         self.assertNotIn("sudo installer", result.stdout)
 
-    def test_install_accepts_one_catalog_among_several_components(self) -> None:
-        self.add_member("Resources.pkg")
-        for prefix in ("./", ""):
-            with self.subTest(prefix=prefix):
-                result = self.install(FAKE_PREFIX=prefix)
+    def assert_rejects(self, *found: str) -> None:
+        result = self.install()
+        self.assert_fails(result, "must hold residency_profiles.json once")
+        listed = result.stdout.split("found: ")[1].split("\n  components")[0]
+        self.assertCountEqual(listed.splitlines(), found)
+
+    def test_install_accepts_one_catalog_in_any_component(self) -> None:
+        for component in ("Applications.pkg", "Resources.pkg", "core.pkg"):
+            with self.subTest(component=component):
+                catalog = self.add_member(component)
+                result = self.install()
                 self.assert_passes(result)
                 self.assertIn("sudo installer -pkg ./Lemonade.pkg", result.stdout)
+                catalog.unlink()
 
     def test_install_rejects_a_package_without_a_catalog(self) -> None:
-        self.assert_fails(self.install(), "found: none", "./usr/local/bin/lemond")
+        self.assert_rejects("none")
+
+    def test_install_shows_the_components_and_the_top_of_each_payload(self) -> None:
+        result = self.install()
+        for path in (
+            "./Distribution",
+            "./Applications.pkg/Payload/Applications",
+            "./Runtime.pkg/Payload/usr",
+            "./core.pkg/Payload",
+        ):
+            self.assertRegex(result.stdout, rf"(?m)^[d-]r.* {path}$")
 
     def test_install_rejects_a_second_catalog(self) -> None:
+        first = f"./Resources.pkg/Payload/{CATALOG_MEMBER}"
         self.add_member("Resources.pkg")
-        for member in (CATALOG_MEMBER, "opt/residency_profiles.json"):
-            with self.subTest(member=member):
-                second = self.add_member("core.pkg", member)
-                result = self.install()
-                self.assert_fails(result)
-                found = result.stdout.split("found: ")[1].split("\n  ")[0]
-                self.assertCountEqual(found.splitlines(), [CATALOG_MEMBER, member])
+        for path in (
+            f"Applications.pkg/Payload/{CATALOG_MEMBER}",
+            f"core.pkg/Payload/{CATALOG_MEMBER}",
+            "core.pkg/Payload/opt/residency_profiles.json",
+            "Resources.pkg/Payload/opt/residency_profiles.json",
+            "Runtime.pkg/Scripts/residency_profiles.json",
+        ):
+            with self.subTest(path=path):
+                second = self.add_catalog(self.package / path)
+                self.assert_rejects(first, f"./{path}")
                 second.unlink()
+        link = self.package / "core.pkg/Payload/residency_profiles.json"
+        link.symlink_to("elsewhere")
+        self.assert_rejects(first, "./core.pkg/Payload/residency_profiles.json")
 
     def test_install_rejects_a_catalog_at_another_path(self) -> None:
-        self.add_member("Resources.pkg", f"usr/local/{CATALOG_MEMBER}")
-        self.assert_fails(self.install(), f"found: usr/local/{CATALOG_MEMBER}")
+        for path in (
+            f"Resources.pkg/Payload/usr/local/{CATALOG_MEMBER}",
+            f"Resources.pkg/{CATALOG_MEMBER}",
+            f"nested/Resources.pkg/Payload/{CATALOG_MEMBER}",
+            f"Payload/{CATALOG_MEMBER}",
+        ):
+            with self.subTest(path=path):
+                catalog = self.add_catalog(self.package / path)
+                self.assert_rejects(f"./{path}")
+                catalog.unlink()
+
+    def test_install_rejects_a_catalog_that_is_not_a_regular_file(self) -> None:
+        catalog = self.add_member("Resources.pkg")
+        catalog.unlink()
+        catalog.symlink_to(SOURCE_CATALOG)
+        self.assert_rejects(f"./Resources.pkg/Payload/{CATALOG_MEMBER}")
+        catalog.unlink()
+        catalog.mkdir()
+        self.assert_rejects(f"./Resources.pkg/Payload/{CATALOG_MEMBER}")
 
     def test_install_rejects_a_changed_catalog(self) -> None:
         with self.add_member("Resources.pkg").open("a", encoding="utf-8") as catalog:
             catalog.write(" ")
         self.assert_fails(self.install(), "differs from the source")
 
-    def test_install_rejects_an_expansion_without_the_listed_catalog(self) -> None:
-        self.add_member("Resources.pkg")
-        expanded = self.root / "other-package"
-        moved = self.add_catalog(expanded / "core.pkg/Payload/residency_profiles.json")
-        self.assert_fails(
-            self.install(FAKE_EXPANDED=str(expanded)),
-            "found: none",
-            str(moved.relative_to(expanded)),
-        )
-
-    def test_install_rejects_an_expansion_with_a_second_catalog(self) -> None:
-        self.add_member("Resources.pkg")
-        result = self.install(FAKE_AFTER_EXPANSION="cp -R Resources.pkg core.pkg")
-        self.assert_fails(result, "must hold exactly one", "/core.pkg/Payload/")
-
     def test_install_reports_a_pkgutil_failure(self) -> None:
         self.add_member("Resources.pkg")
-        for name, value in (
-            ("FAKE_LISTING_STATUS", "3"),
-            ("FAKE_AFTER_EXPANSION", "exit 3"),
-        ):
-            with self.subTest(name=name):
-                result = self.install(**{name: value})
-                self.assert_fails(result, "pkgutil could not", "found: exit status 3")
+        result = self.install(FAKE_AFTER_EXPANSION="exit 3")
+        self.assert_fails(result, "pkgutil could not", "found: exit status 3")
 
     def test_install_reports_a_missing_temporary_directory(self) -> None:
         self.add_member("Resources.pkg")

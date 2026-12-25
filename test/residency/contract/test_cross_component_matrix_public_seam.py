@@ -565,40 +565,36 @@ def macos_archive_member_check(content: str) -> bool:
         )
         is not None
         and re.search(
-            r'PKG_PAYLOAD_FILES=\$\(pkgutil\s+--payload-files\s+"\$PKG_FILE"\)',
-            content,
-        )
-        is not None
-        and re.search(
-            r'CATALOG_MEMBERS=\$\([^\n]*"\$PKG_PAYLOAD_FILES"[^\n]*'
-            r"grep\s+-E\s+'\(\^\|/\)residency_profiles\\\.json\$'\)",
-            content,
-        )
-        is not None
-        and re.search(r'test\s+"\$CATALOG_MEMBERS"\s+=\s+"\$CATALOG_MEMBER"', content)
-        is not None
-        and re.search(
             r'pkgutil\s+--expand-full\s+"\$PKG_FILE"\s+"\$PKG_EXPAND_PATH"',
             content,
         )
         is not None
         and re.search(
-            r'CATALOG_PAYLOAD_FILES=\$\(find\s+"\$PKG_EXPAND_PATH"[^\n]+'
-            r"\*/Library/Application Support/Lemonade/resources/"
-            r"residency_profiles\.json[^\n]*\)",
+            r'CATALOG_FILES=\$\(cd\s+"\$PKG_EXPAND_PATH"\s+&&\s+'
+            r"find\s+\.\s+-name\s+'residency_profiles\.json'\)",
             content,
         )
         is not None
         and re.search(
-            r'CATALOG_PAYLOAD_COUNT=\$\([^\n]*"\$CATALOG_PAYLOAD_FILES"'
-            r"[^\n]*\bwc\s+-l\b[^\n]*\)",
+            r'\[\s+"\$CATALOG_FILES"\s+!=\s+'
+            r'"\./\$CATALOG_COMPONENT/Payload/\$CATALOG_MEMBER"\s+\]',
             content,
         )
         is not None
-        and re.search(r'test\s+"\$CATALOG_PAYLOAD_COUNT"\s+-eq\s+1', content)
+        and re.search(
+            r'CATALOG_FILE="\$PKG_EXPAND_PATH/\$CATALOG_COMPONENT/Payload/'
+            r'\$CATALOG_MEMBER"',
+            content,
+        )
         is not None
         and re.search(
-            r'cmp\s+-s\s+"\$CATALOG_PAYLOAD_FILES"\s+'
+            r'\[\s+!\s+-f\s+"\$CATALOG_FILE"\s+\]\s+\|\|\s+'
+            r'\[\s+-L\s+"\$CATALOG_FILE"\s+\]',
+            content,
+        )
+        is not None
+        and re.search(
+            r'cmp\s+-s\s+"\$CATALOG_FILE"\s+'
             r'"\$GITHUB_WORKSPACE/src/cpp/resources/residency_profiles\.json"',
             content,
         )
