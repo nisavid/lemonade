@@ -39,6 +39,9 @@ class MacosPackageCheck(unittest.TestCase):
         self.write(self.bin / "pkgutil", FAKE_PKGUTIL)
         self.write(self.bin / "sudo", '#!/bin/sh\necho "sudo $*"\n')
         self.write(self.bin / "lemond", "#!/bin/sh\necho lemond\n")
+        self.app = self.root / "lemonade-app.app/Contents/MacOS/lemonade-app"
+        self.write(self.app, "#!/bin/sh\n")
+        (self.bin / "lemonade-app").symlink_to(self.app)
         self.write(self.root / "Lemonade.pkg", "")
         self.package = self.root / "package"
         self.write(self.package / "Distribution", "")
@@ -199,6 +202,14 @@ class MacosPackageCheck(unittest.TestCase):
         second.unlink()
         installed.write_text("{}", encoding="utf-8")
         self.assert_fails(self.verify(), "differs from the source")
+
+    def test_verify_checks_the_app_command(self) -> None:
+        self.add_catalog(self.root / CATALOG_MEMBER)
+        self.assert_passes(self.verify())
+        self.app.unlink()
+        self.assert_fails(self.verify(), "lemonade-app command")
+        (self.bin / "lemonade-app").unlink()
+        self.assert_fails(self.verify(), "lemonade-app command")
 
     @unittest.skipIf(os.geteuid() == 0, "root can read every directory")
     def test_verify_reads_only_the_installed_resources(self) -> None:

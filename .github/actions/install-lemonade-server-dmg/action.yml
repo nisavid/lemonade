@@ -138,6 +138,12 @@ runs:
             echo "WARNING: lemonade not found at $BIN_PATH"
         fi
 
+        test -x "$BIN_PATH/lemonade-app" ||
+            fail "The lemonade-app command does not lead to an executable" \
+                "expected: a link to the installed app's executable" \
+                "found: $(ls -ld "$BIN_PATH/lemonade-app" /Applications/*emonade*.app/Contents/MacOS/* 2>&1)"
+        echo "Found: lemonade-app"
+
         echo "Installation verification complete!"
 
     - name: Wait for server to be ready
