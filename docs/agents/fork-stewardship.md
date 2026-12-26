@@ -75,16 +75,34 @@ runtime configuration.
 
 Avoid rebase, force-push, `gh repo sync --force`, and other history-replacing flows unless the user explicitly requests that behavior.
 
-### Deferring review findings in sync PRs
+### Review findings in sync PRs
 
-When you defer a review finding on unchanged upstream code in an upstream-sync pull request, say it is out of scope for the sync and tracked as a `nisavid/lemonade` follow-up. Never say it "belongs upstream" or call it an "upstream follow-up". When you ask a review bot to file the issue, ask for it in `nisavid/lemonade` with no upstream-coordination steps. Report upstream only when the fork owner asks.
+An upstream-sync pull request carries only the merge and repairs of what the merge broke, plus any fix that the fork owner wants before the merge. Every other fix goes in its own pull request.
+
+Sort every finding before the merge. Someone who did not write the sync tests it on `main`, upstream, and the sync, decides whether it is valid, and picks its kind. If a finding was only read and not tested, the description says so.
+
+| Kind | What it means | What the merge needs | Where the fix goes |
+|---|---|---|---|
+| Broken by the merge | The two sides do not fit together, or a conflict was resolved wrongly. | The fix, or the fork owner's permission by name to fix it after the merge, with a ticket and a line in the description. | The sync itself. With that permission, its own pull request after the sync. |
+| Lost from `main` | Something that works on `main` stops working because upstream changed or dropped it. | The fork owner accepts that loss by name, or the fix. | The sync itself if the fork owner wants it back before the merge. Otherwise its own pull request after the sync, unless the loss is accepted for good. |
+| New with upstream | A bug in something that `main` does not have. | A ticket, and a line in the description. | Its own pull request after the sync, unless the fork owner wants it before the merge. |
+| Already on `main` | The sync only brought the bug to light. | A ticket, and a line in the description. | Its own pull request, before or after the sync. |
+
+- Where two kinds fit, or a test does not settle a reviewer's disagreement about the kind, the higher row applies unless the fork owner decides otherwise.
+- A security or data-loss finding of any kind needs the fork owner's decision before the merge, unless the sync fixes it. Until the fix is in, keep details that would help an attacker out of public text, and track the finding in a private record that the fork owner can open. The description then says only that a finding is held privately and that the fork owner decided on it. If a reviewer publicly reports a security problem that the description does not list, ask the fork owner about it. The description then lists that report like any other finding and says that they decided on it, without saying whether it is the finding held privately.
+- List every other finding that the sync leaves open in a "What is left" section of the description, with its kind and its ticket. Where the fork owner wants one fixed before the merge, say so there. Leave a bug that the merge broke open only if the fork owner allowed that bug by name to be fixed after the merge. If the description lists it, say there that they did. List each loss under "Breaking Changes", and say that the fork owner accepted it.
+- Reviewers check that the merge broke nothing except what the fork owner allowed to be fixed after the merge, that every finding is listed as described here, and that the fork owner decided what is theirs to decide (checked against the fork owner's own answer, not only the description). An open bug does not count against the sync once it is listed that way and what the merge needs for it is done, including any fix that the fork owner wants before the merge.
+- Before a release or an installation that contains the sync, the agent that prepares it names the sync's bugs that are still open to whoever approves it. It looks up the findings held privately in their private record, not in the description, and names those in private. If it cannot read that record, it asks the fork owner.
+- For a bug in unchanged upstream code, once it is sorted and its fix goes in a later pull request, say that it is out of scope for the sync and tracked as a `nisavid/lemonade` follow-up. Never say it "belongs upstream" or call it an "upstream follow-up". When you ask a review bot to file the issue, ask for it in `nisavid/lemonade` with no upstream-coordination steps. Report upstream only when the fork owner asks.
+
+`.greptile/rules.md` tells Greptile how to review a sync under these rules. Change the two together.
 
 ## Fork CI Guards
 
 - Every job that publishes, pushes branches, opens pull requests, or reaches into another repository carries a job-level `github.repository == 'lemonade-sdk/lemonade'` guard, alone or ANDed into its existing `if`. Guard each such job that an upstream sync brings in.
 - Tags are never pushed to the fork, and a tag ruleset enforces it (#180).
 - A job may stay unguarded when a guarded job it needs keeps it from running on the fork: Launchpad PPA's `package-arm64` and `upgrade-test` sit behind `prepare-matrix`, and `benchmark-regression.yml`'s `bench` sits behind `setup`.
-- Self-hosted `lemon-prod` jobs that only test, validate or check runner health stay unguarded on purpose: `cpp_server_build_test_release.yml`'s `test-exe-inference` and `test-deb-inference`, the `validate` jobs in `validate_llamacpp.yml`, `validate_sdcpp.yml` and `validate_vllm.yml`, and `runner_heartbeat.yml`. On the fork they queue until GitHub cancels them, which is an accepted CI exception.
+- Self-hosted `lemon-prod` and `devlab-dispatch` jobs that only test, validate or check runner health stay unguarded on purpose: `cpp_server_build_test_release.yml`'s `test-exe-inference`, `test-deb-inference`, `test-container-backends` and `test-exe-devlab-backends`, the `validate` jobs in `validate_llamacpp.yml`, `validate_sdcpp.yml` and `validate_vllm.yml`, `validate_llamacpp.yml`'s `validate-linux`, and `runner_heartbeat.yml`. On the fork they queue until GitHub cancels them, which is an accepted CI exception.
 - `linux_distro_builds.yml` is a fork divergence. Upstream deleted it in lemonade-sdk/lemonade#3524; the fork keeps an Arch-only build as a blocking part of its CI bar. Rerun it, or record a waiver, only for failures clearly caused by the `archlinux:latest` image or its mirrors.
 - `tools/version.py` derives the version from git at configure time. Dev and CI builds keep upstream's `YYYY.WW.0~N.hash8` string; packagers that build outside a git checkout write a `.version` file instead.
 

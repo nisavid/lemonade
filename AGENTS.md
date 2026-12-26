@@ -77,12 +77,12 @@ Optional API key auth via `LEMONADE_API_KEY` env var (regular API endpoints) or 
 
 ### Desktop & Web App
 
-- **Tauri app** — React 19 + TypeScript in `src/app/`, Rust host in `src/app/src-tauri/`. Uses native OS webview (WebView2 on Windows, WKWebView on macOS, webkit2gtk on Linux). Pure CSS (dark theme), context-based state. Key components: `ChatWindow.tsx`, `ModelManager.tsx`, `DownloadManager.tsx`, `BackendManager.tsx`. Feature panels: LLMChat, ImageGeneration, Transcription, TTS, Embedding, Reranking. The renderer keeps its `window.api` contract via `src/app/src/renderer/tauriShim.ts`, which maps each call to a Tauri `invoke()` or event `listen()`.
-- **Web app** — Browser-only version in `src/web-app/`. Reuses the shared renderer from `src/app/src/` via webpack's `entry`/`template` paths (no OS symlinks); the `BuildWebApp.cmake` script stages both trees side-by-side under `build/web-app-staging/` for the actual webpack build. Built via CMake `BUILD_WEB_APP=ON`. Served at `/app`. A mock `window.api` is injected by the C++ server (`src/cpp/server/server.cpp`) so the shared renderer works unchanged in the browser.
+- **Tauri app** — React 19 + TypeScript in `src/app/`, Rust host in `src/app/src-tauri/`. Uses native OS webview (WebView2 on Windows, WKWebView on macOS, webkit2gtk on Linux). Pure CSS (dark theme). Key components (`src/app/src/components/`): `ChatView.tsx`, `ModelManager.tsx`, `DownloadManager.tsx`, `BackendManager.tsx`. `ChatView.tsx` also handles image generation, transcription, and TTS. The renderer keeps its `window.api` contract via `src/app/src/tauriShim.ts`, which maps each call to a Tauri `invoke()` or event `listen()`.
+- **Web app** — Browser-only version in `src/web-app/`. Reuses the shared renderer from `src/app/src/` via webpack's `entry`/`template` paths (no OS symlinks); the `BuildWebApp.cmake` script stages both trees side-by-side under `build/web-app-staging/` for the actual webpack build. Built via CMake `BUILD_WEB_APP=ON`. Served at `/app`. A mock `window.api` is injected by the C++ server (`src/cpp/server/core/web_ui.cpp`) so the shared renderer works unchanged in the browser.
 
 ### Key Dependencies
 
-**C++ (FetchContent):** cpp-httplib, nlohmann/json, CLI11, libcurl, zstd, libwebsockets, brotli (macOS). Platform SSL: Schannel (Windows), SecureTransport (macOS), OpenSSL (Linux).
+**C++ (FetchContent):** cpp-httplib, nlohmann/json, CLI11, libcurl, zstd, libwebsockets, brotli (macOS). Platform SSL: Schannel (Windows), SecureTransport (macOS), OpenSSL (Linux). OpenSSL 3 is also required on every platform, for cpp-httplib and digest checks.
 
 **Desktop app:** Tauri v2 (Rust), React 19, TypeScript 5.3, Webpack 5, markdown-it, highlight.js, katex. Rust crates: `tauri`, `tauri-plugin-{opener,clipboard-manager,single-instance,deep-link}`, `tokio`, `reqwest`, `serde`.
 
@@ -204,7 +204,7 @@ Pass `DEPENDS` only when the CI build needs targets beyond the `COMMAND` executa
 - Pre-commit hooks: trailing-whitespace, end-of-file-fixer, check-yaml, check-added-large-files
 
 ### TypeScript/React
-- React 19, pure CSS (dark theme), context-based state
+- React 19, pure CSS (dark theme)
 - UI/frontend changes are handled by core maintainers only
 
 ## Key Files
@@ -212,25 +212,28 @@ Pass `DEPENDS` only when the CI build needs targets beyond the `COMMAND` executa
 | File | Purpose |
 |------|---------|
 | `CMakeLists.txt` | Root build config (version, deps, targets) |
-| `src/cpp/server/server.cpp` | HTTP route registration and all handlers |
+| `src/cpp/server/server.cpp` | Server startup and wiring |
+| `src/cpp/server/routes/` | HTTP endpoint handlers, one folder per API family |
+| `src/cpp/server/core/` | HTTP listener, route registration, auth, web app serving |
 | `src/cpp/server/router.cpp` | Request routing and multi-model orchestration |
-| `src/cpp/server/model_manager.cpp` | Model registry, downloads, recipe resolution |
+| `src/cpp/server/model_manager.cpp` | Entry point for the model registry, downloads, recipe resolution |
+| `src/cpp/server/models/` | Model registry, download, and path-resolution code behind `ModelManager` |
 | `src/cpp/include/lemon/wrapped_server.h` | Backend abstract base class |
 | `src/cpp/include/lemon/server_capabilities.h` | Backend capability interfaces |
 | `src/cpp/resources/server_models.json` | Model registry |
 | `src/cpp/resources/backend_versions.json` | Backend version pins |
 | `docs/tools/gen_backend_boilerplate.py` | Regenerates committed artifacts from the C++ backend descriptors. Outputs: the whole of `src/cpp/resources/defaults.json` (per-recipe sections only; global keys stay hand-maintained in that file), and `<!-- BEGIN/END GENERATED -->` regions in `docs/dev/backends-reference.md`, root `README.md`, `docs/guide/cli.md`, `docs/guide/configuration/{README,multi-model,custom-models}.md`, and `docs/assets/models.js`. Don't hand-edit those regions/sections; CI runs `--check` and fails on drift. |
 | `docs/tools/gen_model_source_boilerplate.py` | Regenerates the model-source doc regions (`docs/dev/model-registries.md`, the catalog/`--source` regions of `docs/guide/configuration/custom-models.md` and `docs/guide/cli.md`) from the live `GET /internal/model-sources` payload. Facts come from `RegistryDescriptor` and `CatalogDescriptor`; rows whose `CatalogDescriptor.host_specific` is true vary by machine and are never written to a committed page. CI runs `--check` and fails on drift. |
-| `src/cpp/server/anthropic_api.cpp` | Anthropic API compatibility |
-| `src/cpp/server/ollama_api.cpp` | Ollama API compatibility |
+| `src/cpp/server/routes/anthropic/` | Anthropic API compatibility |
+| `src/cpp/server/routes/ollama/` | Ollama API compatibility |
 | `src/cpp/server/mcp_server.cpp` | MCP gateway (POST /mcp) |
 | `src/cpp/include/lemon/websocket_server.h` | WebSocket Realtime API server |
 | `src/cpp/include/lemon/model_types.h` | Model type and device type enums |
 | `src/cpp/include/lemon/config_file.h` | config.json load/save/migrate |
 | `src/cpp/include/lemon/recipe_options.h` | Per-recipe JSON configuration |
 | `src/cpp/tray/tray_app.cpp` | Tray application UI and logic |
-| `src/app/src/renderer/ModelManager.tsx` | Model management UI |
-| `src/app/src/renderer/ChatWindow.tsx` | Chat interface |
+| `src/app/src/components/ModelManager.tsx` | Model management UI |
+| `src/app/src/components/ChatView.tsx` | Chat interface |
 
 ## Critical Invariants
 
