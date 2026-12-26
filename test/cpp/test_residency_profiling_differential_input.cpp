@@ -1,6 +1,6 @@
 #include "lemon/residency/profiling_differential_input.h"
 
-#include <mbedtls/md.h>
+#include <openssl/evp.h>
 #include <nlohmann/json.hpp>
 
 #include <array>
@@ -28,22 +28,13 @@ std::string digest(char value) {
 }
 
 std::string raw_sha256(std::string_view bytes) {
-    const auto *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) throw std::runtime_error("SHA-256 is unavailable");
-
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
     std::array<unsigned char, 32> output{};
-    const bool failed =
-        mbedtls_md_setup(&context, info, 0) != 0 ||
-        mbedtls_md_starts(&context) != 0 ||
-        mbedtls_md_update(
-            &context,
-            reinterpret_cast<const unsigned char *>(bytes.data()),
-            bytes.size()) != 0 ||
-        mbedtls_md_finish(&context, output.data()) != 0;
-    mbedtls_md_free(&context);
-    if (failed) throw std::runtime_error("SHA-256 failed");
+    unsigned int output_size = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), output.data(), &output_size,
+                   EVP_sha256(), nullptr) != 1 ||
+        output_size != output.size()) {
+        throw std::runtime_error("SHA-256 failed");
+    }
 
     static constexpr char hex[] = "0123456789abcdef";
     std::string result;

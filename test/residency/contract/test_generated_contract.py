@@ -596,16 +596,16 @@ def require_cpp_codec_schema_seam(
         f"C++ compiler is unavailable: {configured!r}",
     )
     compiler = Path(configured[0]).name.lower()
-    explicit_crypto_flags = os.environ.get("RESIDENCY_CONTRACT_MBEDCRYPTO_FLAGS")
+    explicit_crypto_flags = os.environ.get("RESIDENCY_CONTRACT_CRYPTO_FLAGS")
     if explicit_crypto_flags is not None:
         crypto_flags = shlex.split(explicit_crypto_flags)
     elif compiler in {"cl", "cl.exe"}:
-        crypto_flags = ["mbedcrypto.lib"]
+        crypto_flags = ["libcrypto.lib"]
     else:
         pkg_config = shutil.which("pkg-config")
         discovered = (
             subprocess.run(
-                [pkg_config, "--cflags", "--libs", "mbedcrypto"],
+                [pkg_config, "--cflags", "--libs", "libcrypto"],
                 cwd=REPO_ROOT,
                 check=False,
                 text=True,
@@ -617,7 +617,7 @@ def require_cpp_codec_schema_seam(
         crypto_flags = (
             shlex.split(discovered.stdout)
             if discovered is not None and discovered.returncode == 0
-            else ["-lmbedcrypto"]
+            else ["-lcrypto"]
         )
 
     with tempfile.TemporaryDirectory(prefix="residency-overlay-codec-") as directory:

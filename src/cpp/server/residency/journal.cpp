@@ -1,7 +1,7 @@
 #include "lemon/residency/journal.h"
 
-#include <mbedtls/md.h>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -274,23 +274,19 @@ OperationKind parse_operation_kind_value(std::string_view wire) {
 }
 
 std::string sha256_hex(std::string_view domain, std::string_view payload) {
-    const auto *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) {
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
+        EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!context) {
         reject(JournalStatus::DigestUnavailable, "SHA-256 is unavailable");
     }
 
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
     std::array<unsigned char, 32> digest{};
-    const bool failed =
-        mbedtls_md_setup(&context, info, 0) != 0 || mbedtls_md_starts(&context) != 0 ||
-        mbedtls_md_update(&context, reinterpret_cast<const unsigned char *>(domain.data()),
-                          domain.size()) != 0 ||
-        mbedtls_md_update(&context, reinterpret_cast<const unsigned char *>(payload.data()),
-                          payload.size()) != 0 ||
-        mbedtls_md_finish(&context, digest.data()) != 0;
-    mbedtls_md_free(&context);
-    if (failed) {
+    unsigned int digest_size = 0;
+    if (EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(context.get(), domain.data(), domain.size()) != 1 ||
+        EVP_DigestUpdate(context.get(), payload.data(), payload.size()) != 1 ||
+        EVP_DigestFinal_ex(context.get(), digest.data(), &digest_size) != 1 ||
+        digest_size != digest.size()) {
         reject(JournalStatus::DigestUnavailable, "SHA-256 failed");
     }
 

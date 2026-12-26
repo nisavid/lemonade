@@ -1,15 +1,10 @@
 #include "profiling_common.h"
 
-#include <mbedtls/md.h>
-#include <mbedtls/version.h>
-#if MBEDTLS_VERSION_MAJOR >= 4
-#include <psa/crypto.h>
-#endif
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <mutex>
 #include <type_traits>
 
 namespace lemon::residency::profiling_internal {
@@ -54,30 +49,13 @@ void append_string(std::string &bytes, std::string_view value) {
 }
 
 std::optional<std::string> sha256_hex(std::string_view bytes) {
-#if MBEDTLS_VERSION_MAJOR >= 4
-    static std::once_flag initialized;
-    static psa_status_t initialization_status = PSA_ERROR_BAD_STATE;
-    std::call_once(initialized,
-                   [] { initialization_status = psa_crypto_init(); });
-    if (initialization_status != PSA_SUCCESS) return std::nullopt;
-#endif
-
-    const auto *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) return std::nullopt;
-
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
     std::array<unsigned char, 32> digest{};
-    const bool failed =
-        mbedtls_md_setup(&context, info, 0) != 0 ||
-        mbedtls_md_starts(&context) != 0 ||
-        mbedtls_md_update(
-            &context,
-            reinterpret_cast<const unsigned char *>(bytes.data()),
-            bytes.size()) != 0 ||
-        mbedtls_md_finish(&context, digest.data()) != 0;
-    mbedtls_md_free(&context);
-    if (failed) return std::nullopt;
+    unsigned int digest_size = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &digest_size,
+                   EVP_sha256(), nullptr) != 1 ||
+        digest_size != digest.size()) {
+        return std::nullopt;
+    }
 
     static constexpr char hex[] = "0123456789abcdef";
     std::string result;

@@ -60,8 +60,8 @@ def compiler_command(
 
     executable = configured[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
     nlohmann_include = environment.get("NLOHMANN_JSON_INCLUDE_DIR")
-    mbedtls_include = environment.get("MBEDTLS_INCLUDE_DIR")
-    mbedcrypto_library = environment.get("MBEDCRYPTO_LIBRARY")
+    openssl_include = environment.get("OPENSSL_INCLUDE_DIR")
+    crypto_library = environment.get("OPENSSL_CRYPTO_LIBRARY")
     sources = [JOURNAL_SOURCE, PUBLIC_SEAM]
 
     if executable in {"cl", "cl.exe", "clang-cl", "clang-cl.exe"}:
@@ -76,18 +76,18 @@ def compiler_command(
         ]
         if nlohmann_include:
             command.append(f"/I{nlohmann_include}")
-        if mbedtls_include:
-            command.append(f"/I{mbedtls_include}")
-        if not mbedcrypto_library:
+        if openssl_include:
+            command.append(f"/I{openssl_include}")
+        if not crypto_library:
             raise RuntimeError(
-                "MBEDCRYPTO_LIBRARY is required for the MSVC public seam"
+                "OPENSSL_CRYPTO_LIBRARY is required for the MSVC public seam"
             )
         command.extend(
             [
                 f"/Fo{output.parent}{os.sep}",
                 f"/Fd{output.with_suffix('.pdb')}",
                 *(str(source) for source in sources),
-                mbedcrypto_library,
+                crypto_library,
                 f"/Fe:{output}",
             ]
         )
@@ -105,12 +105,12 @@ def compiler_command(
     ]
     if nlohmann_include:
         command.extend(["-I", nlohmann_include])
-    if mbedtls_include:
-        command.extend(["-I", mbedtls_include])
+    if openssl_include:
+        command.extend(["-I", openssl_include])
     command.extend(
         [
             *(str(source) for source in sources),
-            mbedcrypto_library or "-lmbedcrypto",
+            crypto_library or "-lcrypto",
             "-o",
             str(output),
         ]
@@ -229,21 +229,21 @@ class JournalCodecAccess {
 def require_posix_command_contract() -> None:
     output = Path("journal-public-seam")
     fallback = compiler_command(output, configured=["c++"], environment={})
-    if "-lmbedcrypto" not in fallback:
-        raise AssertionError("POSIX journal seam omitted the mbedcrypto fallback")
+    if "-lcrypto" not in fallback:
+        raise AssertionError("POSIX journal seam omitted the libcrypto fallback")
 
     environment: Mapping[str, str] = {
         "NLOHMANN_JSON_INCLUDE_DIR": "/fixture/nlohmann",
-        "MBEDTLS_INCLUDE_DIR": "/fixture/mbedtls",
-        "MBEDCRYPTO_LIBRARY": "/fixture/libmbedcrypto.a",
+        "OPENSSL_INCLUDE_DIR": "/fixture/openssl",
+        "OPENSSL_CRYPTO_LIBRARY": "/fixture/libcrypto.a",
     }
     configured = compiler_command(output, configured=["c++"], environment=environment)
     require_posix_include_contract(
-        configured, ("/fixture/nlohmann", "/fixture/mbedtls")
+        configured, ("/fixture/nlohmann", "/fixture/openssl")
     )
-    if "/fixture/libmbedcrypto.a" not in configured:
-        raise AssertionError("POSIX journal seam ignored MBEDCRYPTO_LIBRARY")
-    if "-lmbedcrypto" in configured:
+    if "/fixture/libcrypto.a" not in configured:
+        raise AssertionError("POSIX journal seam ignored OPENSSL_CRYPTO_LIBRARY")
+    if "-lcrypto" in configured:
         raise AssertionError("POSIX journal seam kept fallback with an override")
 
     try:
@@ -272,19 +272,19 @@ def require_msvc_command_contract() -> None:
     except RuntimeError:
         pass
     else:
-        raise AssertionError("MSVC journal seam accepted a missing mbedcrypto library")
+        raise AssertionError("MSVC journal seam accepted a missing libcrypto library")
 
     environment: Mapping[str, str] = {
         "NLOHMANN_JSON_INCLUDE_DIR": "C:/fixture/nlohmann",
-        "MBEDTLS_INCLUDE_DIR": "C:/fixture/mbedtls",
-        "MBEDCRYPTO_LIBRARY": "C:/fixture/mbedcrypto.lib",
+        "OPENSSL_INCLUDE_DIR": "C:/fixture/openssl",
+        "OPENSSL_CRYPTO_LIBRARY": "C:/fixture/libcrypto.lib",
     }
     command = compiler_command(output, configured=["cl.exe"], environment=environment)
-    for include in ("C:/fixture/nlohmann", "C:/fixture/mbedtls"):
+    for include in ("C:/fixture/nlohmann", "C:/fixture/openssl"):
         if f"/I{include}" not in command:
             raise AssertionError(f"MSVC journal seam miswired include {include}")
-    if "C:/fixture/mbedcrypto.lib" not in command:
-        raise AssertionError("MSVC journal seam ignored MBEDCRYPTO_LIBRARY")
+    if "C:/fixture/libcrypto.lib" not in command:
+        raise AssertionError("MSVC journal seam ignored OPENSSL_CRYPTO_LIBRARY")
 
     tokenized = split_compiler_command(
         '"C:\\Program Files\\Microsoft Visual Studio\\VC\\cl.exe" /O2',
@@ -387,7 +387,7 @@ def require_runner_failure_contract() -> None:
         ([f"/{secret}/c++"], {}),
         (
             [f"C:\\{secret}\\cl.exe"],
-            {"MBEDCRYPTO_LIBRARY": f"C:\\{secret}\\mbedcrypto.lib"},
+            {"OPENSSL_CRYPTO_LIBRARY": f"C:\\{secret}\\libcrypto.lib"},
         ),
     ]
     cases = [

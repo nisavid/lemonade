@@ -53,7 +53,7 @@ EXECUTION_TIMED_OUT = "durable journal public-seam execution timed out"
 CONTRACT_ASSERTION_FAILED = "durable journal public-seam contract assertion failed"
 TASK019_HASHES = {
     JOURNAL_HEADER: "afc94955a9fa57dc0154d4fbb2e19ca416d2d33c770616c75c45f031c7b167f7",
-    JOURNAL_SOURCE: "de9ae2b8943e8a539f01809537590cacf8676b6b54256d2f6497094792fa6b73",
+    JOURNAL_SOURCE: "c6675a8021e4d3c4380310f20c6028a6c2c6dbbe4fbd27c0fbf23732078fbb5b",
 }
 
 
@@ -143,8 +143,8 @@ def compiler_command(
 
     executable = configured[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
     nlohmann_include = environment.get("NLOHMANN_JSON_INCLUDE_DIR")
-    mbedtls_include = environment.get("MBEDTLS_INCLUDE_DIR")
-    mbedcrypto_library = environment.get("MBEDCRYPTO_LIBRARY")
+    openssl_include = environment.get("OPENSSL_INCLUDE_DIR")
+    crypto_library = environment.get("OPENSSL_CRYPTO_LIBRARY")
     sources = list(PUBLIC_SEAM_SOURCES)
 
     if executable in {"cl", "cl.exe", "clang-cl", "clang-cl.exe"}:
@@ -162,18 +162,18 @@ def compiler_command(
         ]
         if nlohmann_include:
             command.append(f"/I{nlohmann_include}")
-        if mbedtls_include:
-            command.append(f"/I{mbedtls_include}")
-        if not mbedcrypto_library:
+        if openssl_include:
+            command.append(f"/I{openssl_include}")
+        if not crypto_library:
             raise RuntimeError(
-                "MBEDCRYPTO_LIBRARY is required for the MSVC public seam"
+                "OPENSSL_CRYPTO_LIBRARY is required for the MSVC public seam"
             )
         command.extend(
             [
                 f"/Fo{output.parent}{os.sep}",
                 f"/Fd{output.with_suffix('.pdb')}",
                 *(str(source) for source in sources),
-                mbedcrypto_library,
+                crypto_library,
                 f"/Fe:{output}",
             ]
         )
@@ -197,12 +197,12 @@ def compiler_command(
     ]
     if nlohmann_include:
         command.extend(["-I", nlohmann_include])
-    if mbedtls_include:
-        command.extend(["-I", mbedtls_include])
+    if openssl_include:
+        command.extend(["-I", openssl_include])
     command.extend(
         [
             *(str(source) for source in sources),
-            mbedcrypto_library or "-lmbedcrypto",
+            crypto_library or "-lcrypto",
             "-o",
             str(output),
         ]
@@ -9312,6 +9312,12 @@ def extract_yaml_step_blocks(job_source: str) -> tuple[tuple[str, int], ...]:
     return tuple(blocks)
 
 
+# The one condition a full CI job may carry: it skips small documentation pull requests.
+FULL_CI_GATE = (
+    "    if: >-\n" "      !cancelled() && needs.full-ci-gate.result == 'success'\n"
+)
+
+
 def yaml_execution_metadata_is_live(metadata: dict[str, str]) -> bool:
     if "if" in metadata:
         return False
@@ -9411,7 +9417,7 @@ def require_live_windows_workflow_commands(
     build_command: re.Pattern,
     test_command: re.Pattern,
 ) -> None:
-    job_metadata = direct_yaml_metadata(job_source, 4)
+    job_metadata = direct_yaml_metadata(job_source.replace(FULL_CI_GATE, "", 1), 4)
     if not yaml_execution_metadata_is_live(job_metadata):
         raise AssertionError(
             "Windows durable-residency test job is disabled or ignored"
@@ -9504,7 +9510,7 @@ def require_compiler_selection_contract() -> None:
     failure = execute_public_seam(
         output,
         configured=configured,
-        environment={"MBEDCRYPTO_LIBRARY": "/fixture/libmbedcrypto.a"},
+        environment={"OPENSSL_CRYPTO_LIBRARY": "/fixture/libcrypto.a"},
         runner=recording_runner,
     )
     if failure is not None:
@@ -9529,15 +9535,15 @@ def require_command_contract() -> None:
     if os.name != "nt":
         fallback = compiler_command(output, configured=["c++"], environment={})
         if (
-            "-lmbedcrypto" not in fallback
+            "-lcrypto" not in fallback
             or "-pthread" not in fallback
             or f"-D{TESTING_DEFINITION}" not in fallback
         ):
             raise AssertionError("POSIX public seam omitted required link flags")
         environment: Mapping[str, str] = {
             "NLOHMANN_JSON_INCLUDE_DIR": "/fixture/nlohmann",
-            "MBEDTLS_INCLUDE_DIR": "/fixture/mbedtls",
-            "MBEDCRYPTO_LIBRARY": "/fixture/libmbedcrypto.a",
+            "OPENSSL_INCLUDE_DIR": "/fixture/openssl",
+            "OPENSSL_CRYPTO_LIBRARY": "/fixture/libcrypto.a",
         }
         configured = compiler_command(
             output, configured=["c++"], environment=environment
@@ -9547,17 +9553,17 @@ def require_command_contract() -> None:
             str(INTERNAL_INCLUDE_ROOT),
             str(TEST_INCLUDE_ROOT),
             "/fixture/nlohmann",
-            "/fixture/mbedtls",
+            "/fixture/openssl",
         ):
             if include not in configured:
                 raise AssertionError(f"public seam omitted include {include}")
-        if "/fixture/libmbedcrypto.a" not in configured or "-lmbedcrypto" in configured:
-            raise AssertionError("public seam ignored configured mbedcrypto library")
+        if "/fixture/libcrypto.a" not in configured or "-lcrypto" in configured:
+            raise AssertionError("public seam ignored configured libcrypto library")
 
     environment = {
         "NLOHMANN_JSON_INCLUDE_DIR": "C:/fixture/nlohmann",
-        "MBEDTLS_INCLUDE_DIR": "C:/fixture/mbedtls",
-        "MBEDCRYPTO_LIBRARY": "C:/fixture/mbedcrypto.lib",
+        "OPENSSL_INCLUDE_DIR": "C:/fixture/openssl",
+        "OPENSSL_CRYPTO_LIBRARY": "C:/fixture/libcrypto.lib",
     }
     command = compiler_command(output, configured=["cl.exe"], environment=environment)
     for include in (
@@ -9565,12 +9571,12 @@ def require_command_contract() -> None:
         str(INTERNAL_INCLUDE_ROOT),
         str(TEST_INCLUDE_ROOT),
         "C:/fixture/nlohmann",
-        "C:/fixture/mbedtls",
+        "C:/fixture/openssl",
     ):
         if f"/I{include}" not in command:
             raise AssertionError(f"MSVC public seam omitted include {include}")
-    if "C:/fixture/mbedcrypto.lib" not in command:
-        raise AssertionError("MSVC public seam ignored configured mbedcrypto library")
+    if "C:/fixture/libcrypto.lib" not in command:
+        raise AssertionError("MSVC public seam ignored configured libcrypto library")
     if f"/D{TESTING_DEFINITION}" not in command:
         raise AssertionError("MSVC public seam omitted its test-only definition")
 
@@ -9603,7 +9609,7 @@ def require_command_contract() -> None:
     except RuntimeError:
         pass
     else:
-        raise AssertionError("MSVC public seam accepted a missing mbedcrypto library")
+        raise AssertionError("MSVC public seam accepted a missing libcrypto library")
 
     tokenized = split_compiler_command(
         '"C:\\Program Files\\Microsoft Visual Studio\\VC\\cl.exe" /O2',
@@ -10182,7 +10188,7 @@ def require_runner_failure_contract() -> None:
         ([successful, timeout], EXECUTION_TIMED_OUT),
         ([successful, OSError(secret)], EXECUTABLE_UNAVAILABLE),
     ]
-    environment = {"MBEDCRYPTO_LIBRARY": "/fixture/libmbedcrypto.a"}
+    environment = {"OPENSSL_CRYPTO_LIBRARY": "/fixture/libcrypto.a"}
     for outcomes, expected in cases:
         observed = execute_public_seam(
             Path("durable-journal-public-seam"),

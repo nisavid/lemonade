@@ -371,10 +371,10 @@ def compiler_command(
         ]
         if environment.get("NLOHMANN_JSON_INCLUDE_DIR"):
             command.append(f"/I{environment['NLOHMANN_JSON_INCLUDE_DIR']}")
-        if environment.get("MBEDTLS_INCLUDE_DIR"):
-            command.append(f"/I{environment['MBEDTLS_INCLUDE_DIR']}")
-        library = environment.get("MBEDCRYPTO_LIBRARY")
-        require(library is not None, "MSVC mbedcrypto library is unavailable")
+        if environment.get("OPENSSL_INCLUDE_DIR"):
+            command.append(f"/I{environment['OPENSSL_INCLUDE_DIR']}")
+        library = environment.get("OPENSSL_CRYPTO_LIBRARY")
+        require(library is not None, "MSVC libcrypto library is unavailable")
         command.extend(
             [
                 f"/Fo{output.parent}{os.sep}",
@@ -398,9 +398,9 @@ def compiler_command(
     ]
     if environment.get("NLOHMANN_JSON_INCLUDE_DIR"):
         command.extend(["-I", environment["NLOHMANN_JSON_INCLUDE_DIR"]])
-    if environment.get("MBEDTLS_INCLUDE_DIR"):
-        command.extend(["-I", environment["MBEDTLS_INCLUDE_DIR"]])
-    library = environment.get("MBEDCRYPTO_LIBRARY") or "-lmbedcrypto"
+    if environment.get("OPENSSL_INCLUDE_DIR"):
+        command.extend(["-I", environment["OPENSSL_INCLUDE_DIR"]])
+    library = environment.get("OPENSSL_CRYPTO_LIBRARY") or "-lcrypto"
     command.extend([*(str(source) for source in sources), library, "-o", str(output)])
     return command
 
@@ -409,19 +409,19 @@ def require_compiler_command_contract() -> None:
     output = Path("residency-contract-matrix")
     environment = {
         "NLOHMANN_JSON_INCLUDE_DIR": "/fixture/nlohmann",
-        "MBEDTLS_INCLUDE_DIR": "/fixture/mbedtls",
-        "MBEDCRYPTO_LIBRARY": "/fixture/libmbedcrypto.a",
+        "OPENSSL_INCLUDE_DIR": "/fixture/openssl",
+        "OPENSSL_CRYPTO_LIBRARY": "/fixture/libcrypto.a",
     }
     command = compiler_command(output, configured=["c++"], environment=environment)
-    for include in ("/fixture/nlohmann", "/fixture/mbedtls"):
+    for include in ("/fixture/nlohmann", "/fixture/openssl"):
         include_index = command.index(include)
         require(
             command[include_index - 1] == "-I",
             f"POSIX matrix seam miswired include {include}",
         )
     require(
-        "/fixture/libmbedcrypto.a" in command,
-        "POSIX matrix seam ignored MBEDCRYPTO_LIBRARY",
+        "/fixture/libcrypto.a" in command,
+        "POSIX matrix seam ignored OPENSSL_CRYPTO_LIBRARY",
     )
 
 

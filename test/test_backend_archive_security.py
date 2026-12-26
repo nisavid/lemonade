@@ -3,11 +3,12 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-BACKEND_UTILS = REPO_ROOT / "src/cpp/server/backends/backend_utils.cpp"
+ARCHIVE_PLATFORM_DIR = REPO_ROOT / "src/cpp/server/utils/platform"
+SHELL_CALL = re.compile(r"\b(?:system|popen|_popen|run_command)\s*\(")
 
 
 def _function_body(source: str, name: str) -> str:
-    match = re.search(rf"bool BackendUtils::{name}\b[^\{{]*\{{", source)
+    match = re.search(rf"bool {name}\b[^\{{]*\{{", source)
     if not match:
         raise AssertionError(f"{name} not found")
 
@@ -26,23 +27,29 @@ def _function_body(source: str, name: str) -> str:
 class BackendArchiveExtractionSecurityTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.source = BACKEND_UTILS.read_text(encoding="utf-8")
+        cls.sources = {
+            name: (ARCHIVE_PLATFORM_DIR / name).read_text(encoding="utf-8")
+            for name in ("archive_unix.cpp", "archive_windows.cpp")
+        }
 
     def test_archive_extractors_execute_with_argument_vectors(self):
-        for function in ("extract_zip", "extract_tarball"):
-            with self.subTest(function=function):
-                body = _function_body(self.source, function)
-                self.assertIn("std::vector<std::string> args", body)
-                self.assertIn("run_archive_process(executable, args, output)", body)
-                self.assertNotIn("system(", body)
+        for name, source in self.sources.items():
+            for function in ("extract_zip", "extract_tarball"):
+                with self.subTest(file=name, function=function):
+                    body = _function_body(source, function)
+                    self.assertIn("ProcessManager::run_process_with_output(", body)
+                    self.assertNotRegex(body, SHELL_CALL)
 
-    def test_powershell_zip_fallback_uses_literal_path_arguments(self):
-        body = _function_body(self.source, "extract_zip")
+    def test_powershell_zip_fallback_uses_escaped_literal_paths(self):
+        body = _function_body(self.sources["archive_windows.cpp"], "extract_zip")
         self.assertIn(
-            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+            '"Expand-Archive -LiteralPath \'" + escape_powershell_literal(zip_path)',
             body,
         )
-        self.assertNotIn("Expand-Archive -Path '\" + zip_path", body)
+        self.assertIn(
+            "\"' -DestinationPath '\" + escape_powershell_literal(dest_dir)", body
+        )
+        self.assertNotIn("Expand-Archive -Path", body)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 #include "lemon/config_file.h"
 #include "lemon/error_types.h"
+#include "lemon/model_manager.h"
 #include "lemon/router.h"
 
 #include <atomic>

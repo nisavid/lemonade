@@ -1,0 +1,451 @@
+// POST /v1/load when the load itself downloads and that download moves the model's
+// files. With default_model_source=auto the download reports the update on the
+// loading thread, and the server answers it by unloading or reloading the model,
+// which waits for every prepared load of that model. The route must not hold one
+// then, and must hold one for every other download, so that a delete waits for it.
+
+#include <lemon/backends/backend_descriptor_registry.h>
+#include <lemon/backends/hf_cache_util.h>
+#include <lemon/config_file.h>
+#include <lemon/model_manager.h>
+#include <lemon/models/artifact_layout.h>
+#include <lemon/models/fetchable_repository.h>
+#include <lemon/registry_files.h>
+#include <lemon/router.h>
+#include <lemon/runtime_config.h>
+#include <lemon/server/model_loader.h>
+#include <lemon/server/pin_service.h>
+#include <lemon/server/route_registry.h>
+#include <lemon/server/server_context.h>
+#include <lemon/utils/path_utils.h>
+
+#include "support/test_state_isolation.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+using namespace std::chrono_literals;
+
+namespace lemon {
+
+void register_lemonade_load_routes(RouteRegistry& registry, ServerContext& ctx);
+void register_lemonade_models_routes(RouteRegistry& registry, ServerContext& ctx);
+
+// What the stand-in backend was asked to do, in order.
+struct BackendLog {
+    std::mutex mutex;
+    std::vector<std::string> loaded_paths;
+    int unloads = 0;
+};
+
+class RecordingServer : public WrappedServer {
+public:
+    RecordingServer(const std::string& recipe, std::shared_ptr<BackendLog> log)
+        : WrappedServer("stub", "error", nullptr, nullptr), log_(std::move(log)) {
+        set_descriptor(backends::descriptor_for(recipe));
+    }
+
+    DeviceType effective_device(const RecipeOptions&) const override { return DEVICE_CPU; }
+
+    void load(const std::string&, const ModelInfo& info, const RecipeOptions&, bool) override {
+        std::lock_guard<std::mutex> lock(log_->mutex);
+        log_->loaded_paths.push_back(info.resolved_path());
+    }
+
+    void unload() override {
+        std::lock_guard<std::mutex> lock(log_->mutex);
+        ++log_->unloads;
+    }
+
+    bool is_backend_alive() const override { return true; }
+
+private:
+    std::shared_ptr<BackendLog> log_;
+};
+
+struct RouterModelLifecycleTestHook {
+    static void set_backend(Router& router, std::shared_ptr<BackendLog> log) {
+        router.backend_server_factory_ = [log = std::move(log)](const ModelInfo& info) {
+            return std::make_unique<RecordingServer>(info.recipe, log);
+        };
+    }
+
+    // True once a delete has claimed the model and waits for its prepared loads.
+    static bool mutation_waiting(Router& router, const std::string& model_name) {
+        std::lock_guard<std::mutex> lock(router.load_mutex_);
+        const auto pending = router.pending_reload_states_.find(model_name);
+        return pending != router.pending_reload_states_.end() &&
+               pending->second.phase == Router::PendingReloadPhase::Cancelled;
+    }
+};
+
+} // namespace lemon
+
+namespace {
+
+using namespace lemon;
+using namespace lemon::models;
+
+// Far above what a call here needs, and below the CTest limit, so that a call that
+// waits on itself fails with its name.
+constexpr auto kDeadline = 20s;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("[%s] %s\n", ok ? "PASS" : "FAIL", what.c_str());
+    std::fflush(stdout);
+    if (!ok) ++failures;
+}
+
+// A blocked call cannot be cancelled, and it holds locks that every destructor
+// here needs, so the process ends.
+[[noreturn]] void give_up(const std::string& what) {
+    check(false, what + " (still blocked)");
+    std::_Exit(1);
+}
+
+template <typename Call>
+auto start(Call call) {
+    std::packaged_task<decltype(call())()> task(std::move(call));
+    auto result = task.get_future();
+    std::thread(std::move(task)).detach();
+    return result;
+}
+
+template <typename T>
+T finish(std::future<T>& result, const std::string& what) {
+    if (result.wait_for(kDeadline) != std::future_status::ready) give_up(what);
+    check(true, what);
+    return result.get();
+}
+
+// A registry download that a test can hold open.
+struct Gate {
+    std::promise<void> entered;
+    std::promise<void> opened;
+    std::shared_future<void> open = opened.get_future().share();
+    std::once_flag entered_once;
+    std::atomic<bool> armed{true};
+
+    void pass() {
+        if (!armed) return;
+        std::call_once(entered_once, [this] { entered.set_value(); });
+        open.wait();
+    }
+};
+
+// One repository per id, each holding model.gguf, served from a staged tree.
+class StagedRepository : public FetchableRepository {
+public:
+    StagedRepository(const ArtifactRef& ref, std::string stage, std::shared_ptr<Gate> gate)
+        : FetchableRepository(ref, SourcePlacement{}), stage_(std::move(stage)),
+          gate_(std::move(gate)) {}
+
+    ArtifactKind kind() const override { return ArtifactKind::Registry; }
+    std::string resolve() const override { return present().path; }
+    Presence present() const override {
+        const fs::path snapshot = backends::hf_cache::active_snapshot_path(
+            utils::path_from_utf8(utils::get_hf_cache_dir()) / cache_dir_name(ref_.repo_id));
+        if (snapshot.empty() || !fs::exists(snapshot / ref_.variant)) return {};
+        return Presence{true, utils::path_to_utf8(snapshot / ref_.variant), ""};
+    }
+    Acquisition acquisition() const override { return {}; }
+    Deletion deletion() const override { return Deletion{Deletion::Kind::CacheDir, ""}; }
+    RegistryId id() const override { return ref_.registry.value_or(RegistryId("huggingface")); }
+    Revision default_revision() const override { return {"main", false}; }
+
+    RepoListing list(const std::string& repo_id, const std::string&) const override {
+        if (gate_) gate_->pass();
+        RepoListing listing;
+        listing.repo_id = repo_id;
+        listing.revision = {"snap-1", false};
+        listing.download_revision = "main";
+        RegistryFile file;
+        file.path = "model.gguf";
+        file.size = 0;
+        listing.files = {file};
+        return listing;
+    }
+
+    std::string file_url(const RepoRef& ref) const override {
+        return "file://" + stage_ + "/" + ref.path;
+    }
+
+    bool can_go_stale() const override { return true; }
+    Revision active_revision(const LocalRef&) const override { return {}; }
+    void set_active_revision(const LocalRef&, const Revision&) override {}
+    Staleness compare(const LocalRef&, const RepoListing&) const override { return {}; }
+    void commit(const LocalRef&, const Revision&) override {}
+    std::string cache_dir_name(const std::string& repo_id) const override {
+        return registry_repo_cache_dir_name(repo_id, id());
+    }
+
+private:
+    std::string stage_;
+    std::shared_ptr<Gate> gate_;
+};
+
+json server_config() {
+    json values = ConfigFile::get_defaults();
+    values["max_loaded_models"] = 4;
+    values["log_level"] = "error";
+    values["no_fetch_executables"] = true;
+    values["disable_model_filtering"] = true;
+    return values;
+}
+
+ModelManagerConfig manager_config(const fs::path& stage, std::shared_ptr<Gate> gate,
+                                  std::function<bool()> automatic) {
+    ModelManagerConfig config;
+    config.default_model_source = [] { return std::string("huggingface"); };
+    config.automatic_model_source = std::move(automatic);
+    config.repository_for = [stage = stage.generic_string(),
+                             gate = std::move(gate)](const ArtifactRef& ref) {
+        return std::make_unique<StagedRepository>(ref, stage, gate);
+    };
+    return config;
+}
+
+fs::path make_stage() {
+    const fs::path stage = test::make_scratch_dir("load_route_stage");
+    std::ofstream(stage / "model.gguf", std::ios::binary) << "GGUF" << std::string(2048, 'x');
+    return stage;
+}
+
+// The parts of a server that /v1/load and /v1/delete reach, wired as Server wires them.
+struct LoadServer {
+    explicit LoadServer(std::shared_ptr<Gate> gate = nullptr,
+                        std::function<bool()> automatic = [] { return true; })
+        : log(std::make_shared<BackendLog>()),
+          models(manager_config(make_stage(), std::move(gate), std::move(automatic))),
+          router(&config.value, &models, nullptr),
+          pins(&router, &models, &config.value, ""),
+          loader(&router, &models, &pins) {
+        RouterModelLifecycleTestHook::set_backend(router, log);
+        // Server's own subscriber.
+        models.on_model_updated([this](const std::string& model_name) {
+            if (router.is_model_loaded(model_name)) {
+                if (pins.reload_updated_model(model_name)) return;
+                router.unload_model(model_name);
+            }
+        });
+        ctx.router = &router;
+        ctx.model_manager = &models;
+        ctx.config = &config.value;
+        ctx.pins = &pins;
+        ctx.model_loader = &loader;
+        ctx.registry = &registry;
+        register_lemonade_load_routes(registry, ctx);
+        register_lemonade_models_routes(registry, ctx);
+    }
+
+    json post(const std::string& path, const json& body) {
+        httplib::Request req;
+        req.method = "POST";
+        req.path = path;
+        req.body = body.dump();
+        req.set_header("Content-Type", "application/json");
+        httplib::Response res;
+        if (!registry.dispatch(req, res)) return {{"error", "no route"}};
+        return json::parse(res.body, nullptr, false);
+    }
+
+    json load(const std::string& model_name, json options = json::object()) {
+        options["model_name"] = model_name;
+        options["llamacpp_backend"] = "cpu";
+        options["ctx_size"] = 4096;
+        return post("/v1/load", options);
+    }
+
+    bool is_pinned(const std::string& model_name) {
+        const auto residents = router.snapshot_loaded_models();
+        const auto resident = residents.find(model_name);
+        return resident != residents.end() && resident->second;
+    }
+
+    std::vector<std::string> loaded_paths() {
+        std::lock_guard<std::mutex> lock(log->mutex);
+        return log->loaded_paths;
+    }
+
+    int unloads() {
+        std::lock_guard<std::mutex> lock(log->mutex);
+        return log->unloads;
+    }
+
+    struct GlobalConfig {
+        GlobalConfig() : value(server_config()) { RuntimeConfig::set_global(&value); }
+        ~GlobalConfig() { RuntimeConfig::set_global(nullptr); }
+        RuntimeConfig value;
+    };
+
+    GlobalConfig config;
+    std::shared_ptr<BackendLog> log;
+    ModelManager models;
+    Router router;
+    PinService pins;
+    ModelLoader loader;
+    RouteRegistry registry;
+    ServerContext ctx;
+};
+
+bool succeeded(const json& response) {
+    return response.is_object() && response.value("status", "") == "success";
+}
+
+bool is_under(const std::string& path, const fs::path& dir) {
+    const fs::path relative = utils::path_from_utf8(path).lexically_relative(dir);
+    return !relative.empty() && *relative.begin() != "..";
+}
+
+json definition(const std::string& repo_id) {
+    return {{"type", "llm"},
+            {"recipe", "llamacpp"},
+            {"checkpoints", {{"main", repo_id + ":model.gguf"}}}};
+}
+
+// Sets the models directory the way a change of `models_dir` does.
+fs::path use_new_models_dir(ModelManager& models) {
+    const fs::path dir = test::make_scratch_dir("load_route_models");
+    utils::set_models_dir(utils::path_to_utf8(dir));
+    models.invalidate_models_cache();
+    return dir;
+}
+
+void reload_of_a_running_model_moves_it(bool pinned) {
+    const std::string who = pinned ? "a pinned model: " : "an unpinned model: ";
+    const std::string name = "user.Moved";
+    LoadServer server;
+    const fs::path old_dir = use_new_models_dir(server.models);
+    server.models.register_model(name, definition("vendor/moved"), false, false, true);
+
+    auto first = start([&] { return server.load(name, {{"pinned", pinned}}); });
+    check(succeeded(finish(first, who + "the first load returns")), who + "the first load succeeds");
+    check(server.loaded_paths().size() == 1 && is_under(server.loaded_paths().front(), old_dir),
+          who + "it runs from the first models directory");
+    check(server.is_pinned(name) == pinned, who + "it has the pin state the load asked for");
+
+    const fs::path new_dir = use_new_models_dir(server.models);
+    check(server.router.is_model_loaded(name) && !server.models.is_model_downloaded(name),
+          who + "it still runs, and its files are not in the new directory");
+
+    auto second = start([&] { return server.load(name); });
+    check(succeeded(finish(second, who + "the load that downloads it again returns")),
+          who + "that load succeeds");
+    const auto paths = server.loaded_paths();
+    check(server.unloads() == 1 && paths.size() == 2,
+          who + "the old process is unloaded once and one new process starts");
+    check(is_under(paths.back(), new_dir), who + "the new process runs from the new directory");
+    check(server.router.is_model_loaded(name) && server.is_pinned(name) == pinned,
+          who + "its pin is unchanged");
+
+    auto again = start([&] { server.loader.ensure_loaded(name); return true; });
+    finish(again, who + "an automatic load of it returns");
+    check(server.loaded_paths().size() == 2, who + "the automatic load reuses the new process");
+    auto unload_all = start([&] { server.router.unload_model(); return true; });
+    finish(unload_all, who + "unloading every model returns");
+    check(!server.router.is_model_loaded(), who + "nothing is left running");
+}
+
+void delete_waits_for_a_download(bool running) {
+    const std::string who = running ? "a running model: " : "a model that is not running: ";
+    const std::string name = "user.Deleted";
+    auto gate = std::make_shared<Gate>();
+    auto entered = gate->entered.get_future();
+    // With auto, the route does not hold a running model.
+    LoadServer server(gate, [running] { return !running; });
+    use_new_models_dir(server.models);
+    server.models.register_model(name, definition("vendor/deleted"), false, false, true);
+    if (running) {
+        gate->armed = false;
+        auto first = start([&] { return server.load(name); });
+        check(succeeded(finish(first, who + "the first load returns")),
+              who + "the first load succeeds");
+        gate->armed = true;
+        use_new_models_dir(server.models);
+    }
+
+    auto load = start([&] { return server.load(name); });
+    if (entered.wait_for(kDeadline) != std::future_status::ready) {
+        give_up(who + "the load starts its download");
+    }
+    auto removal = start([&] { return server.post("/v1/delete", {{"model_name", name}}); });
+
+    // The delete either claims the model and waits, or finishes under the download.
+    const auto claimed = [&] {
+        return RouterModelLifecycleTestHook::mutation_waiting(server.router, name);
+    };
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (!claimed() && removal.wait_for(5ms) != std::future_status::ready &&
+           std::chrono::steady_clock::now() < until) {
+    }
+    check(removal.wait_for(500ms) == std::future_status::timeout && claimed(),
+          who + "a delete waits while it downloads");
+    check(server.models.model_exists(name), who + "the waiting delete has removed nothing");
+
+    gate->opened.set_value();
+    check(!succeeded(finish(load, who + "the load returns once its download ends")),
+          who + "the load reports that the delete cancelled it");
+    check(succeeded(finish(removal, who + "the delete then returns")), who + "the delete succeeds");
+    check(!server.models.model_exists(name) && !server.router.is_model_loaded(name),
+          who + "it is gone and not running");
+    check(server.loaded_paths().size() == (running ? 1u : 0u),
+          who + "the cancelled load started no process");
+}
+
+// The setting can become auto at any moment of a load. The route decides from it whether
+// to hold the model, and the download whether to report an update, so the two must agree.
+void a_source_change_during_a_load_never_blocks_it() {
+    const std::string name = "user.Switched";
+    std::atomic<int> reads{0};
+    std::atomic<int> fixed_reads{std::numeric_limits<int>::max()};
+    LoadServer server(nullptr, [&] { return reads++ >= fixed_reads; });
+    use_new_models_dir(server.models);
+    server.models.register_model(name, definition("vendor/switched"), false, false, true);
+    auto first = start([&] { return server.load(name); });
+    check(succeeded(finish(first, "a first load before any source change returns")),
+          "the first load before any source change succeeds");
+
+    // One load for each read that the change can come before, and one with no change.
+    int unchanged = 0;
+    do {
+        use_new_models_dir(server.models);
+        fixed_reads = unchanged;
+        reads = 0;
+        const std::string when = "a load whose source becomes auto after " +
+                                 std::to_string(unchanged) + " reads";
+        auto load = start([&] { return server.load(name); });
+        check(succeeded(finish(load, when + " returns")), when + " succeeds");
+    } while (reads > unchanged++);
+    check(unchanged > 1, "those loads read the source");
+}
+
+} // namespace
+
+int main() {
+    reload_of_a_running_model_moves_it(/*pinned=*/false);
+    reload_of_a_running_model_moves_it(/*pinned=*/true);
+    delete_waits_for_a_download(/*running=*/false);
+    delete_waits_for_a_download(/*running=*/true);
+    a_source_change_during_a_load_never_blocks_it();
+
+    std::printf("%s\n", failures == 0 ? "All load route update tests passed"
+                                      : "Load route update tests FAILED");
+    return failures == 0 ? 0 : 1;
+}

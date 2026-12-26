@@ -15,8 +15,15 @@
 #include <iostream>
 #include <filesystem>
 #include <fstream>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <functional>
+#include <limits>
+#include <thread>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <set>
@@ -27,7 +34,6 @@ using namespace lemon::utils;
 
 namespace lemon {
 namespace backends {
-
 
 namespace {
 bool is_rocm_backend(const std::string& backend) {
@@ -81,218 +87,17 @@ std::string get_therock_version() {
     return trim_version_prefix(config["therock"]["version"].get<std::string>());
 }
 
-int generate_random_seed() {
-    return static_cast<int>(std::random_device{}() & 0x7fffffffU);
-}
-}
+struct SdLaunchEnv {
+    std::string program;
+    std::string working_dir;
+    std::vector<std::pair<std::string, std::string>> env;
+};
 
-InstallParams SDServer::get_install_params(const std::string& backend, const std::string& version) {
-    InstallParams params;
-    params.repo = "leejet/stable-diffusion.cpp";
-    std::string resolved_backend = resolve_sdcpp_backend(backend);
-
-    // Transform generated sd.cpp versions for asset names:
-    // e.g. master-672-1f9ee88 -> master-1f9ee88
-    std::string short_version = version;
-    size_t first_dash = version.find('-');
-    size_t second_dash = first_dash == std::string::npos
-        ? std::string::npos
-        : version.find('-', first_dash + 1);
-
-    if (first_dash != std::string::npos && second_dash != std::string::npos) {
-        std::string middle = version.substr(first_dash + 1, second_dash - first_dash - 1);
-        bool middle_is_number = !middle.empty();
-        for (char ch : middle) {
-            if (!std::isdigit(static_cast<unsigned char>(ch))) {
-                middle_is_number = false;
-                break;
-            }
-        }
-
-        if (middle_is_number) {
-            short_version = version.substr(0, first_dash) + "-" +
-                            version.substr(second_dash + 1);
-        }
-    }
-
-    if (resolved_backend == "metal") {
-#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
-        params.filename = "sd-" + short_version + "-bin-Darwin-macOS-*-arm64.zip";
-#else
-        throw std::runtime_error("Metal sd.cpp backend is currently supported only on Apple Silicon macOS");
-#endif
-    } else if (is_rocm_backend(resolved_backend)) {
-        std::string target_arch = SystemInfo::get_rocm_arch();
-
-        if (target_arch.empty()) {
-            throw std::runtime_error(
-                SystemInfo::get_unsupported_backend_error("sd-cpp", "rocm")
-            );
-        }
-#ifdef __linux__
-        params.filename = "sd-" + short_version + "-bin-Linux-Ubuntu-24.04-x86_64-rocm-" +
-                  get_therock_version() + ".zip";
-#else
-        throw std::runtime_error("ROCm sd.cpp only supported on Linux");
-#endif
-        } else if (resolved_backend == "vulkan") {
-    #ifdef _WIN32
-        params.filename = "sd-" + short_version + "-bin-win-vulkan-x64.zip";
-    #elif defined(__linux__)
-        params.filename = "sd-" + short_version + "-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip";
-    #else
-        throw std::runtime_error("Vulkan sd.cpp only supported on Windows and Linux");
-    #endif
-    } else if (is_cuda_backend(resolved_backend)) {
-        params.repo = "lemonade-sdk/stable-diffusion.cpp";
-        std::string target_arch = SystemInfo::get_cuda_arch();
-        if (target_arch.empty()) {
-            throw std::runtime_error(
-                SystemInfo::get_unsupported_backend_error("sd-cpp", "cuda")
-            );
-        }
-#ifdef _WIN32
-        params.filename = "sd-" + short_version + "-windows-cuda-" + target_arch + "-x64.zip";
-#elif defined(__linux__)
-#if defined(__aarch64__)
-        params.filename = "sd-" + short_version + "-ubuntu-cuda-" + target_arch + "-arm64.tar.xz";
-#else
-        params.filename = "sd-" + short_version + "-ubuntu-cuda-" + target_arch + "-x64.tar.xz";
-#endif
-#else
-        throw std::runtime_error("CUDA sd.cpp is currently supported on Windows and Linux only");
-#endif
-    } else {
-        // CPU build (default)
-    #ifdef _WIN32
-        params.filename = "sd-" + short_version + "-bin-win-cpu-x64.zip";
-#elif defined(__linux__)
-        params.filename = "sd-" + short_version + "-bin-Linux-Ubuntu-24.04-x86_64.zip";
-#else
-        throw std::runtime_error("Unsupported platform for stable-diffusion.cpp");
-#endif
-    }
-
-    return params;
-}
-
-SDServer::SDServer(const std::string& log_level, ModelManager* model_manager, BackendManager* backend_manager)
-    : WrappedServer("sd-server", log_level, model_manager, backend_manager) {
-    LOG(DEBUG, "SDServer") << "Created with log_level=" << log_level << std::endl;
-}
-
-SDServer::~SDServer() {
-    unload();
-}
-
-std::string SDServer::selected_backend(const RecipeOptions& options) const {
-    std::string backend = options.get_option("sd-cpp_backend");
-    if (backend.empty()) {
-        auto supported = SystemInfo::get_supported_backends("sd-cpp");
-        backend = supported.backends.empty() ? "cpu" : supported.backends[0];
-    }
-    return backend;
-}
-
-DeviceType SDServer::effective_device(const RecipeOptions& options) const {
-    return sdcpp::device_for_backend(resolve_sdcpp_backend(selected_backend(options)));
-}
-
-void SDServer::load(const std::string& model_name,
-                    const ModelInfo& model_info,
-                    const RecipeOptions& options,
-                    bool /* do_not_upgrade */) {
-    LOG(INFO, "SDServer") << "Loading model: " << model_name << std::endl;
-    LOG(DEBUG, "SDServer") << "Per-model settings: " << options.to_log_string() << std::endl;
-
-    std::string backend = selected_backend(options);
-    std::string resolved_backend = resolve_sdcpp_backend(backend);
-    std::string sdcpp_args = options.get_option("sdcpp_args");
-
-    RuntimeConfig::validate_backend_choice("sdcpp", backend);
-
-    device_type_ = sdcpp::device_for_backend(resolved_backend);
-
-    backend_manager_->install_backend(sdcpp::spec()->recipe, backend);
-
-    std::string model_path = model_info.resolved_path("main");
-    std::string llm_path = model_info.resolved_path("text_encoder");
-    std::string vae_path = model_info.resolved_path("vae");
-
-    if (model_path.empty()) {
-        throw std::runtime_error("Model file not found for checkpoint: " + model_info.checkpoint());
-    }
-
-    if (fs::is_directory(model_path)) {
-        throw std::runtime_error("Model path is a directory, not a file: " + model_path);
-    }
-
-    if (!fs::exists(model_path)) {
-        throw std::runtime_error("Model file does not exist: " + model_path);
-    }
-
-    LOG(DEBUG, "SDServer") << "Using model: " << model_path << std::endl;
-
-    std::string exe_path = BackendUtils::get_backend_binary_path(*sdcpp::spec(), backend);
-
-    port_ = choose_port();
-    if (port_ == 0) {
-        throw std::runtime_error("Failed to find an available port");
-    }
-
-    LOG(INFO, "SDServer") << "Starting server on port " << port_ << " (backend: " << backend << ")" << std::endl;
-
-    std::vector<std::string> args = {
-        "--listen-port", std::to_string(port_)
-    };
-
-    if (llm_path.empty() || vae_path.empty()) {
-        args.push_back("-m");
-        args.push_back(model_path);
-    } else {
-        args.push_back("--diffusion-model");
-        args.push_back(model_path);
-        args.push_back("--llm");
-        args.push_back(llm_path);
-        args.push_back("--vae");
-        args.push_back(vae_path);
-    }
-
-    if (is_debug()) {
-        args.push_back("-v");
-    }
-
-    if (resolved_backend == "vulkan") {
-        LOG(INFO, "SDServer")
-            << "Applying Vulkan SD workaround: --vae-tiling --diffusion-fa"
-            << std::endl;
-        args.push_back("--vae-tiling");
-        args.push_back("--diffusion-fa");
-    }
-    std::set<std::string> reserved_flags = {
-        "-m",
-        "--model",
-        "--diffusion-model",
-        "--llm",
-        "--vae",
-        "-v",
-        "--listen-port"
-    };
-
-    if (!sdcpp_args.empty()) {
-        std::string validation_error = validate_custom_args(sdcpp_args, reserved_flags);
-        if (!validation_error.empty()) {
-            throw std::invalid_argument(
-                "Invalid custom sd-server arguments:\n" + validation_error
-            );
-        }
-
-        LOG(DEBUG, "SDServer") << "Adding custom arguments: " << sdcpp_args << std::endl;
-        std::vector<std::string> custom_args_vec = parse_custom_args(sdcpp_args);
-        args.insert(args.end(), custom_args_vec.begin(), custom_args_vec.end());
-    }
-
-    std::vector<std::pair<std::string, std::string>> env_vars;
+// The process environment sd-server needs to find its runtime libraries. Shared
+// by load() and the --list-devices probe so both see the same devices.
+SdLaunchEnv sdcpp_launch_env(const std::string& resolved_backend, const std::string& exe_path) {
+    SdLaunchEnv launch;
+    auto& env_vars = launch.env;
     fs::path exe_dir = fs::path(exe_path).parent_path();
 #ifdef _WIN32
     fs::path executable_path = fs::absolute(fs::path(exe_path));
@@ -336,19 +141,7 @@ void SDServer::load(const std::string& model_name,
                         new_path = *it + ";" + new_path;
                     }
 
-                    fs::path therock_dll = fs::path(therock_bin) / "amdhip64_7.dll";
-                    fs::path target_dll = exe_dir / "amdhip64_7.dll";
-                    if (fs::exists(therock_dll)) {
-                        std::error_code ec;
-                        fs::copy_file(therock_dll, target_dll, fs::copy_options::overwrite_existing, ec);
-                        if (!ec) {
-                            LOG(INFO, "SDServer") << "Copied amdhip64_7.dll from TheRock to " << path_to_utf8(target_dll) << std::endl;
-                        } else {
-                            LOG(ERROR, "SDServer") << "Failed to copy amdhip64_7.dll: " << ec.message() << std::endl;
-                        }
-                    } else {
-                        LOG(DEBUG, "SDServer") << "amdhip64_7.dll not found in TheRock at " << path_to_utf8(therock_dll) << std::endl;
-                    }
+                    BackendUtils::stage_therock_hip_runtime(rocm_arch, exe_dir);
                 }
             }
         }
@@ -362,8 +155,7 @@ void SDServer::load(const std::string& model_name,
         LOG(INFO, "SDServer") << "ROCm backend: added " << path_to_utf8(exe_dir) << " to PATH" << std::endl;
     } else if (is_cuda_backend(resolved_backend)) {
         // CUDA Windows builds bundle cudart64_*.dll, cublas64_*.dll, etc. next to
-        // sd-server.exe. Prepend the executable directory to PATH so the loader
-        // resolves them before any system-wide CUDA install.
+        // sd-server.exe.
         std::string new_path = path_to_utf8(exe_dir);
 
         const char* existing_path = std::getenv("PATH");
@@ -375,48 +167,365 @@ void SDServer::load(const std::string& model_name,
     }
 #endif
 
-    if (is_cuda_backend(resolved_backend)) {
-        BackendUtils::apply_cuda_env_vars(env_vars, "SDServer");
-    }
-
-    std::string process_exe_path = exe_path;
-    std::string working_dir;
+    launch.program = exe_path;
 #ifdef _WIN32
-    process_exe_path = path_to_utf8(executable_path);
-    working_dir = path_to_utf8(executable_path.parent_path());
+    launch.program = path_to_utf8(executable_path);
+    launch.working_dir = path_to_utf8(executable_path.parent_path());
 #endif
-
-    ProcessHandle started_handle = utils::ProcessManager::start_process(
-        process_exe_path,
-        args,
-        working_dir,
-        is_debug(),  // inherit_output
-        false,  // filter_health_logs
-        env_vars
-    );
-    set_process_handle(started_handle, process_exe_path, args);
-
-    if (!has_process_handle(started_handle)) {
-        throw std::runtime_error("Failed to start sd-server process");
-    }
-
-    LOG(INFO, "SDServer") << "Process started with PID: " << started_handle.pid << std::endl;
-
-    if (!wait_for_ready("/")) {
-        unload();
-        throw std::runtime_error("sd-server failed to start or become ready");
-    }
-
-    LOG(INFO, "SDServer") << "Server is ready at http://127.0.0.1:" << get_backend_port() << std::endl;
+    return launch;
 }
 
-void SDServer::unload() {
-    stop_backend_watchdog();
-    const ProcessHandle handle = consume_process_handle_for_cleanup();
-    if (has_process_handle(handle)) {
-        LOG(INFO, "SDServer") << "Stopping server (PID: " << handle.pid << ")" << std::endl;
-        utils::ProcessManager::stop_process(handle);
+using GgmlDevices = std::vector<std::pair<std::string, std::string>>;
+
+struct DeviceProbe {
+    GgmlDevices devices;
+    std::string error;
+};
+
+// A failed probe is cached too, so a broken build is not re-run on every request.
+GgmlDevices probe_sdcpp_devices(const std::string& resolved_backend, const std::string& exe_path) {
+    static std::mutex cache_mutex;
+    static std::map<std::string, DeviceProbe> cache;
+
+    std::error_code ec;
+    const auto mtime = fs::last_write_time(path_from_utf8(exe_path), ec);
+    const std::string key = exe_path + "|" +
+        (ec ? std::string() : std::to_string(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                mtime.time_since_epoch()).count()));
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        auto it = cache.find(key);
+        if (it != cache.end()) {
+            if (!it->second.error.empty()) throw std::runtime_error(it->second.error);
+            return it->second.devices;
+        }
     }
+
+    DeviceProbe probe;
+    try {
+        const SdLaunchEnv launch = sdcpp_launch_env(resolved_backend, exe_path);
+        std::string output;
+        // stderr carries ggml's init logging; only stdout holds the device table.
+        const int rc = ProcessManager::run_process_with_output(
+            launch.program, {"--list-devices"},
+            [&output](const std::string& line) { output += line + "\n"; return true; },
+            launch.working_dir, 60, /*capture_stderr=*/false, launch.env);
+        if (rc != 0) {
+            probe.error = "sd-server --list-devices failed with exit code " + std::to_string(rc);
+        } else {
+            probe.devices = BackendUtils::parse_ggml_device_list(output);
+        }
+    } catch (const std::exception& e) {
+        probe.error = std::string("sd-server --list-devices failed: ") + e.what();
+    }
+    LOG(DEBUG, "SDServer") << "sd-server (" << resolved_backend << ") reports "
+                           << probe.devices.size() << " device(s)"
+                           << (probe.error.empty() ? "" : ": " + probe.error) << std::endl;
+
+    {
+        std::lock_guard<std::mutex> lock(cache_mutex);
+        cache[key] = probe;
+    }
+    if (!probe.error.empty()) throw std::runtime_error(probe.error);
+    return probe.devices;
+}
+
+int generate_random_seed() {
+    return static_cast<int>(std::random_device{}() & 0x7fffffffU);
+}
+}
+
+InstallParams SDServer::get_install_params(const std::string& backend, const std::string& version) {
+    InstallParams params;
+    params.repo = "lemonade-sdk/stable-diffusion.cpp";
+    std::string resolved_backend = resolve_sdcpp_backend(backend);
+
+    // Transform generated sd.cpp versions for asset names:
+    // e.g. master-672-1f9ee88 -> master-1f9ee88
+    std::string short_version = version;
+    size_t first_dash = version.find('-');
+    size_t second_dash = first_dash == std::string::npos
+        ? std::string::npos
+        : version.find('-', first_dash + 1);
+
+    if (first_dash != std::string::npos && second_dash != std::string::npos) {
+        std::string middle = version.substr(first_dash + 1, second_dash - first_dash - 1);
+        bool middle_is_number = !middle.empty();
+        for (char ch : middle) {
+            if (!std::isdigit(static_cast<unsigned char>(ch))) {
+                middle_is_number = false;
+                break;
+            }
+        }
+
+        if (middle_is_number) {
+            short_version = version.substr(0, first_dash) + "-" +
+                            version.substr(second_dash + 1);
+        }
+    }
+
+    if (resolved_backend == "metal") {
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+        params.filename = "sd-" + short_version + "-bin-Darwin-macOS-*-arm64.zip";
+#else
+        throw std::runtime_error("Metal sd.cpp backend is currently supported only on Apple Silicon macOS");
+#endif
+    } else if (is_rocm_backend(resolved_backend)) {
+        std::string target_arch = SystemInfo::get_rocm_arch();
+
+        if (target_arch.empty()) {
+            throw std::runtime_error(
+                SystemInfo::get_unsupported_backend_error("sd-cpp", "rocm")
+            );
+        }
+#ifdef _WIN32
+        params.filename = "sd-" + short_version + "-bin-win-rocm-" + get_therock_version() + "-x64.zip";
+#elif defined(__linux__)
+        params.filename = "sd-" + short_version + "-bin-Linux-Ubuntu-24.04-x86_64-rocm-" +
+                  get_therock_version() + ".zip";
+#else
+        throw std::runtime_error("ROCm sd.cpp only supported on Windows and Linux");
+#endif
+        } else if (resolved_backend == "vulkan") {
+    #ifdef _WIN32
+        params.filename = "sd-" + short_version + "-bin-win-vulkan-x64.zip";
+    #elif defined(__linux__)
+        params.filename = "sd-" + short_version + "-bin-Linux-Ubuntu-24.04-x86_64-vulkan.zip";
+    #else
+        throw std::runtime_error("Vulkan sd.cpp only supported on Windows and Linux");
+    #endif
+    } else if (is_cuda_backend(resolved_backend)) {
+        std::string target_arch = SystemInfo::get_cuda_arch();
+        if (target_arch.empty()) {
+            throw std::runtime_error(
+                SystemInfo::get_unsupported_backend_error("sd-cpp", "cuda")
+            );
+        }
+#ifdef _WIN32
+        params.filename = "sd-" + short_version + "-windows-cuda-" + target_arch + "-x64.zip";
+#elif defined(__linux__)
+#if defined(__aarch64__)
+        params.filename = "sd-" + short_version + "-ubuntu-cuda-" + target_arch + "-arm64.tar.xz";
+#else
+        params.filename = "sd-" + short_version + "-ubuntu-cuda-" + target_arch + "-x64.tar.xz";
+#endif
+#else
+        throw std::runtime_error("CUDA sd.cpp is currently supported on Windows and Linux only");
+#endif
+    } else {
+        // CPU build (default)
+    #ifdef _WIN32
+        params.filename = "sd-" + short_version + "-bin-win-cpu-x64.zip";
+#elif defined(__linux__)
+        params.filename = "sd-" + short_version + "-bin-Linux-Ubuntu-24.04-x86_64.zip";
+#else
+        throw std::runtime_error("Unsupported platform for stable-diffusion.cpp");
+#endif
+    }
+
+    return params;
+}
+
+std::vector<std::pair<std::string, std::string>> SDServer::list_devices(const std::string& backend) {
+    return probe_sdcpp_devices(resolve_sdcpp_backend(backend),
+                               BackendUtils::get_backend_binary_path(*sdcpp::spec(), backend));
+}
+
+SDServer::SDServer(const std::string& log_level, ModelManager* model_manager, BackendManager* backend_manager)
+    : WrappedServer("sd-server", log_level, model_manager, backend_manager) {
+    LOG(DEBUG, "SDServer") << "Created with log_level=" << log_level << std::endl;
+}
+
+std::string SDServer::selected_backend(const RecipeOptions& options) const {
+    std::string backend = options.string_option("sd-cpp_backend").value_or("");
+    if (backend.empty()) {
+        auto supported = SystemInfo::get_supported_backends("sd-cpp");
+        backend = supported.backends.empty() ? "cpu" : supported.backends[0];
+    }
+    return backend;
+}
+
+DeviceType SDServer::effective_device(const RecipeOptions& options) const {
+    return sdcpp::device_for_backend(resolve_sdcpp_backend(selected_backend(options)));
+}
+
+void SDServer::load(const std::string& model_name,
+                    const ModelInfo& model_info,
+                    const RecipeOptions& options,
+                    bool /* do_not_upgrade */) {
+    LOG(INFO, "SDServer") << "Loading model: " << model_name << std::endl;
+    LOG(DEBUG, "SDServer") << "Per-model settings: " << options.to_log_string() << std::endl;
+
+    std::string backend = selected_backend(options);
+    std::string resolved_backend = resolve_sdcpp_backend(backend);
+    std::string sdcpp_args = options.string_option("sdcpp_args").value_or("");
+    const std::string selected_device = options.get_option("sd-cpp_device");
+
+    RuntimeConfig::validate_backend_choice("sdcpp", backend);
+
+    device_type_ = sdcpp::device_for_backend(resolved_backend);
+
+    backend_manager_->install_backend(sdcpp::spec()->recipe, backend, false, nullptr, load_cancel_flag());
+
+    std::string model_path = model_info.resolved_path("main");
+    std::string llm_path = model_info.resolved_path("text_encoder");
+    // sd-cpp routes the text encoder by family: --llm for LLM-style encoders
+    // (Flux2/Qwen-Image use qwen, LTX uses gemma), --t5xxl for T5-family ones
+    // (Wan uses umt5). The slots are independent -- HunyuanVideo 1.5 fills both
+    // -- and a model declares which it fills by the checkpoint keys it
+    // provides, so neither is guessed from the filename.
+    std::string t5xxl_path = model_info.resolved_path("t5xxl");
+    std::string vae_path = model_info.resolved_path("vae");
+
+    if (model_path.empty()) {
+        throw std::runtime_error("Model file not found for checkpoint: " + model_info.checkpoint());
+    }
+
+    if (fs::is_directory(model_path)) {
+        throw std::runtime_error("Model path is a directory, not a file: " + model_path);
+    }
+
+    if (!fs::exists(model_path)) {
+        throw std::runtime_error("Model file does not exist: " + model_path);
+    }
+
+    LOG(DEBUG, "SDServer") << "Using model: " << model_path << std::endl;
+
+    std::string exe_path = BackendUtils::get_backend_binary_path(*sdcpp::spec(), backend);
+
+    port_ = choose_port();
+    if (port_ == 0) {
+        throw std::runtime_error("Failed to find an available port");
+    }
+
+    LOG(INFO, "SDServer") << "Starting server on port " << port_ << " (backend: " << backend << ")" << std::endl;
+
+    std::vector<std::string> args = {
+        "--listen-port", std::to_string(port_)
+    };
+
+    if ((llm_path.empty() && t5xxl_path.empty()) || vae_path.empty()) {
+        args.push_back("-m");
+        args.push_back(model_path);
+        if (!t5xxl_path.empty()) {
+            args.push_back("--t5xxl");
+            args.push_back(t5xxl_path);
+        }
+    } else {
+        args.push_back("--diffusion-model");
+        args.push_back(model_path);
+        if (!llm_path.empty()) {
+            args.push_back("--llm");
+            args.push_back(llm_path);
+        }
+        if (!t5xxl_path.empty()) {
+            args.push_back("--t5xxl");
+            args.push_back(t5xxl_path);
+        }
+        args.push_back("--vae");
+        args.push_back(vae_path);
+    }
+
+    if (is_debug()) {
+        args.push_back("-v");
+    }
+
+    std::set<std::string> reserved_flags = {
+        "-m",
+        "--model",
+        "--diffusion-model",
+        "--llm",
+        "--t5xxl",
+        "--vae",
+        "-v",
+        "--listen-port"
+    };
+    // Keep existing custom --backend support when the GUI device is automatic.
+    // An explicit selection must not be overridden by sdcpp_args.
+    if (!selected_device.empty() && selected_device != "auto") {
+        reserved_flags.insert("--backend");
+    }
+
+    // Parse the user's arguments before adding any of our own, so a flag they
+    // set explicitly is not also appended by us. These are not in
+    // reserved_flags on purpose -- passing them is legitimate, it just must not
+    // produce the same flag twice on the command line.
+    std::vector<std::string> custom_args_vec;
+    std::set<std::string> user_flags;
+    if (!sdcpp_args.empty()) {
+        std::string validation_error = validate_custom_args(sdcpp_args, reserved_flags);
+        if (!validation_error.empty()) {
+            throw std::invalid_argument(
+                "Invalid custom sd-server arguments:\n" + validation_error
+            );
+        }
+
+        LOG(DEBUG, "SDServer") << "Adding custom arguments: " << sdcpp_args << std::endl;
+        custom_args_vec = parse_custom_args(sdcpp_args);
+        for (const std::string& token : custom_args_vec) {
+            if (token.rfind("--", 0) == 0 || (token.size() > 1 && token[0] == '-')) {
+                user_flags.insert(token);
+            }
+        }
+    }
+
+    if (resolved_backend == "vulkan") {
+        std::vector<std::string> applied;
+        for (const char* flag : {"--vae-tiling", "--diffusion-fa"}) {
+            if (user_flags.count(flag) == 0) {
+                args.push_back(flag);
+                applied.push_back(flag);
+            }
+        }
+        if (!applied.empty()) {
+            std::ostringstream joined;
+            for (size_t i = 0; i < applied.size(); ++i) {
+                if (i > 0) joined << " ";
+                joined << applied[i];
+            }
+            LOG(INFO, "SDServer")
+                << "Applying Vulkan SD workaround: " << joined.str() << std::endl;
+        }
+    }
+
+    args.insert(args.end(), custom_args_vec.begin(), custom_args_vec.end());
+
+    const SdLaunchEnv launch = sdcpp_launch_env(resolved_backend, exe_path);
+    std::vector<std::pair<std::string, std::string>> env_vars = launch.env;
+    const std::string& process_exe_path = launch.program;
+    const std::string& working_dir = launch.working_dir;
+
+    const bool explicit_device = !selected_device.empty() && selected_device != "auto";
+    if (explicit_device && (resolved_backend == "vulkan" || is_rocm_backend(resolved_backend))) {
+        const std::string prefix = resolved_backend == "vulkan" ? "vulkan" : "rocm";
+        // ggml numbers ROCm devices in HIP order, so a GPU id resolves to its HIP index.
+        const std::string device = BackendUtils::ggml_device_for_selection(
+            BackendUtils::resolve_gpu_selection(selected_device, resolved_backend), prefix,
+            probe_sdcpp_devices(resolved_backend, exe_path));
+        args.push_back("--backend");
+        args.push_back(device);
+        LOG(INFO, "SDServer") << "Selecting " << device << " via --backend" << std::endl;
+    } else if (is_cuda_backend(resolved_backend)) {
+        BackendUtils::apply_accelerator_device_env_vars(env_vars, "SDServer",
+                                                        resolved_backend, selected_device,
+                                                        SystemInfo::get_cuda_arch());
+    } else if (explicit_device && !is_rocm_backend(resolved_backend) &&
+               resolved_backend != "vulkan" &&
+               !(resolved_backend == "metal" && selected_device == "metal") &&
+               !(resolved_backend == "cpu" && selected_device == "cpu")) {
+        throw std::invalid_argument("Device '" + selected_device +
+                                    "' is incompatible with sd.cpp backend '" + resolved_backend + "'");
+    }
+
+    ServerCommand command;
+    command.program = process_exe_path;
+    command.args = std::move(args);
+    command.env = std::move(env_vars);
+    command.port = port_;
+    command.ready_endpoint = "/";
+    start_server(std::make_unique<NativeProcess>(ProcessOutput{is_debug(), false}, working_dir),
+                 command);
 }
 
 json SDServer::build_extra_args(const json& request, bool include_flow_shift) const {
@@ -427,10 +536,8 @@ json SDServer::build_extra_args(const json& request, bool include_flow_shift) co
     // cfg scale under "sample_params.guidance"; the old flat keys (`steps`,
     // `cfg_scale`) are silently ignored.
     // Per-value precedence, highest → lowest: per-request body fields, then the
-    // effective recipe options, which already fold user-saved > model
-    // recipe_options > image_defaults > architecture > global config (via
-    // RecipeOptions::merge_precedence_layers / inherit); a value absent from
-    // every layer is omitted, letting sd-server apply its own defaults.
+    // effective recipe options. A value no layer sets is omitted, letting
+    // sd-server apply its own defaults.
     json extra_args;
     json sample_params = json::object();
     json guidance = json::object();
@@ -448,10 +555,10 @@ json SDServer::build_extra_args(const json& request, bool include_flow_shift) co
         return fallback;
     };
     auto option_int = [&](const std::string& key) -> int {
-        return recipe_options_.has_option(key) ? static_cast<int>(recipe_options_.get_option(key)) : 0;
+        return recipe_options_.stored_int_option(key).value_or(0);
     };
     auto option_string = [&](const std::string& key) -> std::string {
-        return recipe_options_.has_option(key) ? recipe_options_.get_option(key).get<std::string>() : "";
+        return recipe_options_.has_option(key) ? recipe_options_.string_option(key).value_or("") : "";
     };
 
     // steps -> sample_params.sample_steps
@@ -459,12 +566,12 @@ json SDServer::build_extra_args(const json& request, bool include_flow_shift) co
     if (steps > 0) sample_params["sample_steps"] = steps;
 
     // cfg_scale -> sample_params.guidance.txt_cfg
-    // 0.0 is a valid explicit value (disables CFG guidance); only omit the key
-    // when it is absent from every layer so sd-server applies its own default.
+    // 0.0 is a valid explicit value (disables CFG guidance); omit the key when no
+    // layer names it or its value is unusable, leaving the default to sd-server.
     if (request.contains("cfg_scale") && request["cfg_scale"].is_number()) {
         guidance["txt_cfg"] = request["cfg_scale"].get<float>();
-    } else if (recipe_options_.has_option("cfg_scale")) {
-        guidance["txt_cfg"] = static_cast<float>(recipe_options_.get_option("cfg_scale"));
+    } else if (const auto cfg = recipe_options_.stored_number_option("cfg_scale")) {
+        guidance["txt_cfg"] = static_cast<float>(*cfg);
     }
 
     // sample_method -> sample_params.sample_method
@@ -472,12 +579,12 @@ json SDServer::build_extra_args(const json& request, bool include_flow_shift) co
     if (!sample_method.empty()) sample_params["sample_method"] = sample_method;
 
     // flow_shift -> sample_params.flow_shift
-    // Like cfg_scale, 0.0 is a real value here; only omit when unset everywhere.
+    // Like cfg_scale, 0.0 is a real value here; omit when unset or unusable.
     if (include_flow_shift) {
         if (request.contains("flow_shift") && request["flow_shift"].is_number()) {
             sample_params["flow_shift"] = request["flow_shift"].get<float>();
-        } else if (recipe_options_.has_option("flow_shift")) {
-            sample_params["flow_shift"] = static_cast<float>(recipe_options_.get_option("flow_shift"));
+        } else if (const auto shift = recipe_options_.stored_number_option("flow_shift")) {
+            sample_params["flow_shift"] = static_cast<float>(*shift);
         }
     }
 
@@ -508,13 +615,11 @@ std::string SDServer::resolve_size(const json& request) const {
         return std::to_string(request["width"].get<int>()) + "x"
              + std::to_string(request["height"].get<int>());
     }
-    // Fall back to the effective recipe options (ladder in build_extra_args()).
-    // Return "" when unset so sd-server picks its own native defaults.
-    if (!recipe_options_.has_option("width") || !recipe_options_.has_option("height")) return "";
-    int w = static_cast<int>(recipe_options_.get_option("width"));
-    int h = static_cast<int>(recipe_options_.get_option("height"));
-    if (w <= 0 || h <= 0) return "";
-    return std::to_string(w) + "x" + std::to_string(h);
+    // A size reaches sd-server only when an option layer names both edges.
+    const auto w = recipe_options_.stored_int_option("width");
+    const auto h = recipe_options_.stored_int_option("height");
+    if (!w || !h || *w <= 0 || *h <= 0) return "";
+    return std::to_string(*w) + "x" + std::to_string(*h);
 }
 
 // ICompletionServer implementation - not supported for image generation
@@ -545,8 +650,8 @@ json SDServer::image_generations(const json& request) {
 
     // sd-server's /v1/images/generations reads size only from top-level
     // `size: "WxH"` -- separate `width`/`height` fields are silently dropped.
-    // Collapse them here so both client styles work, and fill in image_defaults
-    // when nothing is specified (important for OmniRouter tool calls, which
+    // Collapse them here so both client styles work, and fill in the model's own
+    // size when nothing is specified (important for OmniRouter tool calls, which
     // pass only the prompt).
     std::string size = resolve_size(sd_request);
     sd_request.erase("width");
@@ -565,7 +670,260 @@ json SDServer::image_generations(const json& request) {
                   << sd_request.dump(2) << std::endl;
 
     // Image generation can take 20+ minutes for large models; avoid timeout.
-    return forward_request("/v1/images/generations", sd_request, 0);
+    return forward_request("/v1/images/generations", sd_request, HttpClient::kNoTimeout);
+}
+
+json SDServer::video_generations(const json& request, std::atomic<bool>* cancel,
+                                 const ProgressFn& progress) {
+    if (request.contains("output_format") && request["output_format"] == "mp4") {
+        return ErrorResponse::from_exception(
+            InvalidRequestException("stable-diffusion.cpp video supports output_format webm, webp or avi"));
+    }
+
+    // /sdcpp/v1/vid_gen is sd-cpp's NATIVE route and takes a real JSON body --
+    // unlike /v1/images/generations, which is OpenAI-shaped and reads its
+    // parameters from a <sd_cpp_extra_args> blob smuggled inside the prompt.
+    // Reusing that convention here silently loses every parameter (the server
+    // falls back to 512x512) and corrupts the prompt with the blob text, so the
+    // body is built from scratch. Field names and nesting come from the
+    // backend's own /sdcpp/v1/capabilities defaults.
+    json body = json::object();
+    body["prompt"] = request.value("prompt", std::string());
+    if (request.contains("negative_prompt") && request["negative_prompt"].is_string()) {
+        body["negative_prompt"] = request["negative_prompt"];
+    }
+
+    if (request.contains("image") && !request["image"].is_null()) {
+        body["init_image"] = request["image"];
+    }
+
+    // Prefer explicit request dimensions, then the model's recipe options.
+    // Omitted entirely when neither supplies them, so sd-server keeps its own
+    // defaults rather than us inventing a resolution the model wasn't trained on.
+    auto dimension = [&](const char* key) -> std::optional<int> {
+        if (request.contains(key) && request[key].is_number_integer()) {
+            return request[key].get<int>();
+        }
+        if (recipe_options_.has_option(key)) {
+            json value = recipe_options_.get_option(key);
+            if (value.is_number() && value.get<int>() > 0) return value.get<int>();
+        }
+        return std::nullopt;
+    };
+    if (auto width = dimension("width")) body["width"] = *width;
+    if (auto height = dimension("height")) body["height"] = *height;
+
+    // Same ladder, but with the descriptor's default as a last rung rather
+    // than stopping at what this model happens to set -- see the video_frames
+    // option in sdcpp.h for why leaving it unset is not a viable outcome.
+    auto video_param = [&](const char* key) -> std::optional<int> {
+        if (request.contains(key) && request[key].is_number_integer()) {
+            return request[key].get<int>();
+        }
+        json value = recipe_options_.get_option(key);
+        if (value.is_number() && value.get<int>() > 0) return value.get<int>();
+        return std::nullopt;
+    };
+    const auto fps = video_param("fps");
+    std::optional<int> frames;
+    if (request.contains("video_frames") && request["video_frames"].is_number_integer()) {
+        frames = request["video_frames"].get<int>();
+    } else if (request.contains("duration") && request["duration"].is_number()) {
+        // sd.cpp only generates 4n+1 frames and floors any other count, which
+        // would cut a short clip by up to a third, so round to the nearest one.
+        const double wanted = request["duration"].get<double>() * fps.value_or(16);
+        const double max_steps = static_cast<double>((std::numeric_limits<int>::max() - 1) / 4);
+        const double steps = std::clamp(std::round((wanted - 1.0) / 4.0), 0.0, max_steps);
+        frames = 4 * static_cast<int>(steps) + 1;
+    } else {
+        frames = video_param("video_frames");
+    }
+    if (frames) body["video_frames"] = *frames;
+    if (fps) body["fps"] = *fps;
+    // A negative seed means random, as for images; sd-server would otherwise
+    // fall back to its fixed default and give every clip the same noise.
+    if (request.contains("seed") && request["seed"].is_number_integer()) {
+        const int64_t seed = request["seed"].get<int64_t>();
+        body["seed"] = seed >= 0 ? seed : static_cast<int64_t>(generate_random_seed());
+    }
+    if (request.contains("output_format") && request["output_format"].is_string()) {
+        body["output_format"] = request["output_format"];
+    }
+
+    // Sampling knobs live under sample_params, and cfg under its guidance
+    // object -- flat top-level copies are ignored by this route.
+    json sample_params = json::object();
+    auto sampling = [&](const char* request_key, const char* option_key) -> std::optional<double> {
+        if (request.contains(request_key) && request[request_key].is_number()) {
+            return request[request_key].get<double>();
+        }
+        if (recipe_options_.has_option(option_key)) {
+            json value = recipe_options_.get_option(option_key);
+            if (value.is_number()) return value.get<double>();
+        }
+        return std::nullopt;
+    };
+    if (auto steps = sampling("steps", "steps")) {
+        // A recipe option is not range-checked like a request, and casting a double
+        // outside int's range is undefined.
+        if (*steps >= 1 && *steps <= std::numeric_limits<int>::max())
+            sample_params["sample_steps"] = static_cast<int>(*steps);
+    }
+    if (auto flow_shift = sampling("flow_shift", "flow_shift")) {
+        sample_params["flow_shift"] = *flow_shift;
+    }
+    if (request.contains("sampling_method") && request["sampling_method"].is_string()) {
+        sample_params["sample_method"] = request["sampling_method"];
+    } else if (recipe_options_.has_option("sampling_method")) {
+        json method = recipe_options_.get_option("sampling_method");
+        if (method.is_string()) {
+            sample_params["sample_method"] = method;
+        }
+    }
+    if (auto cfg = sampling("cfg_scale", "cfg_scale")) {
+        sample_params["guidance"] = json{{"txt_cfg", *cfg}};
+    }
+    if (!sample_params.empty()) {
+        body["sample_params"] = sample_params;
+    }
+
+    // A cancel that lands while the model is loading must not reach sd-server:
+    // it starts generating at once, so the cancel below would have to stop it.
+    if (cancel && cancel->load()) {
+        return ErrorResponse::from_exception(
+            BackendException(server_name_, "video generation canceled", 499));
+    }
+
+    if (body.contains("init_image")) {
+        LOG(DEBUG, "SDServer") << "Forwarding image-conditioned video request to sd-server" << std::endl;
+    } else {
+        LOG(DEBUG, "SDServer") << "Forwarding video request to sd-server: "
+                               << body.dump(2) << std::endl;
+    }
+
+    // vid_gen is asynchronous: it answers 202 with a job handle and does the
+    // work in the background. forward_request reports any non-200 as a backend
+    // error, so the 202 body is accepted here and the job polled to completion.
+    // The submit carries the job's cancel flag so a stalled sd-server cannot
+    // hold a cancel or a shutdown for the 300 s default timeout.
+    json accepted;
+    {
+        RequestCancelScope cancel_scope(utils::RequestCancelToken{cancel, nullptr});
+        accepted = forward_request("/sdcpp/v1/vid_gen", body, 0);
+    }
+    const bool submitted = !(accepted.contains("error") && accepted["error"].is_object() &&
+                             accepted["error"].value("status_code", 0) != 202);
+    if (cancel && cancel->load() && !submitted) {
+        // The abort can land after sd-server queued the clip but before its
+        // 202 reached us, which leaves a job with no handle to cancel it by.
+        LOG(INFO, "SDServer") << "video submit canceled before sd-server answered; "
+                              << "stopping sd-server in case it accepted the clip" << std::endl;
+        stop_server();
+        return ErrorResponse::from_exception(
+            BackendException(server_name_, "video generation canceled", 499));
+    }
+    const json* handle = &accepted;
+    if (accepted.contains("error") && accepted["error"].is_object()) {
+        const json& err = accepted["error"];
+        if (err.value("status_code", 0) == 202 && err.contains("details") &&
+            err["details"].is_object() && err["details"].contains("response")) {
+            handle = &err["details"]["response"];
+        } else {
+            return accepted;
+        }
+    }
+
+    const std::string poll_url = handle->value("poll_url", std::string());
+    if (poll_url.empty()) {
+        // Some builds may answer synchronously; pass that straight through.
+        return *handle;
+    }
+
+    // sd-server only cancels a job that is still queued: once frames are being
+    // produced it answers 409 and keeps the GPU busy. Stopping the process is the
+    // only way to free it, and returning after the stop keeps the job from
+    // reporting canceled while the clip is still running. stop_server() rather
+    // than a watchdog reset, which the router would answer by reloading and
+    // replaying the canceled request; the next request reloads the model instead.
+    // Both calls answer at once from a healthy sd-server, so a short timeout
+    // only cuts off a stalled one; the global 300 s default would hold a cancel
+    // or a shutdown for that long.
+    static constexpr long kBackendCallTimeoutSeconds = 5;
+
+    auto cancel_backend_job = [this, &poll_url]() {
+        json reply;
+        try {
+            reply = forward_request(poll_url + "/cancel", json::object(),
+                                    kBackendCallTimeoutSeconds);
+        } catch (const std::exception& e) {
+            reply = {{"error", {{"message", e.what()}}}};
+        }
+        if (!(reply.contains("error") && reply["error"].is_object())) {
+            LOG(INFO, "SDServer") << "canceled backend video job " << poll_url << std::endl;
+            return;
+        }
+        LOG(INFO, "SDServer") << "backend declined to cancel " << poll_url << ": "
+                              << reply["error"].dump() << "; stopping sd-server" << std::endl;
+        stop_server();
+    };
+
+    // No wall-clock deadline: a long clip legitimately runs for many minutes.
+    // Give up when the caller cancels, or when the backend dies, which
+    // is_backend_alive() catches via forward_get_request.
+    constexpr int kMaxFailedPolls = 5;
+    int failed_polls = 0;
+    while (true) {
+        if (cancel && cancel->load()) {
+            cancel_backend_job();
+            return ErrorResponse::from_exception(
+                BackendException(server_name_, "video generation canceled", 499));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        json status = forward_get_request(poll_url, kBackendCallTimeoutSeconds);
+        // A job payload always carries a string "status"; anything else is a
+        // transport/backend error envelope from forward_get_request. Checking
+        // for a "status" field rather than for "error" matters: the job payload
+        // itself always has an "error" key, null while the job is healthy.
+        if (!status.contains("status") || !status["status"].is_string()) {
+            // A dead backend is left to the router, which reloads it and retries.
+            if (!is_backend_alive()) {
+                return status;
+            }
+            if (++failed_polls < kMaxFailedPolls) {
+                continue;
+            }
+            // Failing the job while sd-server may still be generating would free the
+            // slot with the GPU still busy, the same mismatch a refused cancel causes.
+            LOG(WARNING, "SDServer") << "lost track of video job " << poll_url << " after "
+                                     << failed_polls << " failed polls: " << status.dump()
+                                     << "; stopping sd-server" << std::endl;
+            stop_server();
+            return status;
+        }
+        failed_polls = 0;
+        const std::string state = status.value("status", std::string());
+        if (state == "queued" || state == "generating") {
+            if (progress && status.contains("progress") && status["progress"].is_object()) {
+                const json& reported = status["progress"];
+                auto count = [&](const char* key) {
+                    return reported.contains(key) && reported[key].is_number_integer() ? reported[key] : json(nullptr);
+                };
+                const bool named = reported.contains("stage") && reported["stage"].is_string();
+                progress({{"stage", named ? reported["stage"].get<std::string>() : std::string()},
+                          {"completed", count("completed")},
+                          {"total", count("total")}});
+            }
+            continue;
+        }
+        if (!status.value("error", json()).is_null()) {
+            return ErrorResponse::from_exception(
+                BackendException(server_name_, status["error"].dump(), 500));
+        }
+        if (status.contains("result") && !status["result"].is_null()) {
+            return status["result"];
+        }
+        return status;
+    }
 }
 
 json SDServer::image_edits(const json& request) {
@@ -587,10 +945,25 @@ json SDServer::image_edits(const json& request) {
         fields.push_back({"size", size, "", ""});
     }
 
-    if (request.contains("image_data")) {
+    if (request.contains("image_files") && request["image_files"].is_array()
+        && !request["image_files"].empty()) {
+        // A repeated multipart image[] is one reference, in its upload order.
+        for (const auto& image : request["image_files"]) {
+            std::string image_binary = JsonUtils::base64_decode(
+                image.at("data").get<std::string>());
+            std::string filename = image.value("filename", std::string("image.png"));
+            std::string mime = image.value("content_type", std::string("application/octet-stream"));
+            fields.push_back({"image[]", image_binary,
+                              filename.empty() ? "image.png" : filename,
+                              mime.empty() ? "application/octet-stream" : mime});
+        }
+    } else if (request.contains("image_data")) {
+        // Backward compatibility for direct single-image requests.
         std::string image_binary = JsonUtils::base64_decode(
             request["image_data"].get<std::string>());
-        fields.push_back({"image[]", image_binary, "image.png", "image/png"});
+        fields.push_back({"image[]", image_binary,
+                          request.value("image_filename", std::string("image.png")),
+                          request.value("image_content_type", std::string("image/png"))});
     }
     if (request.contains("mask_data")) {
         std::string mask_binary = JsonUtils::base64_decode(
@@ -604,7 +977,7 @@ json SDServer::image_edits(const json& request) {
                   << " size=" << size
                   << std::endl;
 
-    return forward_multipart_request("/v1/images/edits", fields, 0);
+    return forward_multipart_request("/v1/images/edits", fields, HttpClient::kNoTimeout);
 }
 
 json SDServer::image_variations(const json& request) {
@@ -636,12 +1009,13 @@ json SDServer::image_variations(const json& request) {
                   << " size=" << size
                   << std::endl;
 
-    return forward_multipart_request("/v1/images/edits", fields, 0);
+    return forward_multipart_request("/v1/images/edits", fields, HttpClient::kNoTimeout);
 }
 
 std::string SDServer::upscale_via_cli(
     const std::string& b64_image,
-    const std::string& upscale_model_path) {
+    const std::string& upscale_model_path,
+    double /* upscale_factor */) {
 
     std::string backend;
     if (auto* cfg = RuntimeConfig::global()) {
@@ -670,9 +1044,6 @@ std::string SDServer::upscale_via_cli(
         return "";
     }
 
-    std::vector<std::pair<std::string, std::string>> env_vars;
-    std::filesystem::path cli_dir = cli_exe.parent_path();
-
     std::string resolved_backend = backend;
     if (backend == "rocm") {
         std::string channel = "stable";
@@ -681,61 +1052,8 @@ std::string SDServer::upscale_via_cli(
         }
         resolved_backend = "rocm-" + channel;
     }
-#ifndef _WIN32
-    std::string lib_path = cli_dir.string();
-
-    if (resolved_backend == "rocm-stable") {
-        std::string rocm_arch = SystemInfo::get_rocm_arch();
-        if (!rocm_arch.empty()) {
-            std::string therock_dirs = BackendUtils::join_runtime_dirs(
-                BackendUtils::get_therock_lib_paths(rocm_arch));
-            if (!therock_dirs.empty()) {
-                lib_path = therock_dirs + ":" + lib_path;
-            }
-        }
-    }
-
-    const char* existing_ld_path = std::getenv("LD_LIBRARY_PATH");
-    if (existing_ld_path && strlen(existing_ld_path) > 0) {
-        lib_path = lib_path + ":" + std::string(existing_ld_path);
-    }
-    env_vars.push_back({"LD_LIBRARY_PATH", lib_path});
-#else
-    if (resolved_backend == "rocm-stable") {
-        std::string new_path = cli_dir.string();
-        std::string rocm_arch = SystemInfo::get_rocm_arch();
-        std::vector<std::string> therock_dirs;
-        if (!rocm_arch.empty()) {
-            therock_dirs =
-                BackendUtils::get_therock_lib_paths(rocm_arch);
-            for (auto it = therock_dirs.rbegin(); it != therock_dirs.rend(); ++it) {
-                if (!it->empty()) {
-                    new_path = *it + ";" + new_path;
-                }
-            }
-        }
-
-        const char* existing_path = std::getenv("PATH");
-        if (existing_path && strlen(existing_path) > 0) new_path += ";" + std::string(existing_path);
-        env_vars.push_back({"PATH", new_path});
-
-        if (!therock_dirs.empty()) {
-            fs::path therock_dll = fs::path(therock_dirs.front()) / "amdhip64_7.dll";
-            fs::path target_dll = cli_exe.parent_path() / "amdhip64_7.dll";
-            if (fs::exists(therock_dll)) {
-                std::error_code ec;
-                fs::copy_file(therock_dll, target_dll, fs::copy_options::overwrite_existing, ec);
-                if (!ec) {
-                    LOG(INFO, "SDServer") << "Copied amdhip64_7.dll from TheRock to "
-                        << path_to_utf8(target_dll) << std::endl;
-                } else {
-                    LOG(ERROR, "SDServer") << "Failed to copy amdhip64_7.dll: "
-                        << ec.message() << std::endl;
-                }
-            }
-        }
-    }
-#endif
+    std::vector<std::pair<std::string, std::string>> env_vars =
+        sdcpp_launch_env(resolved_backend, cli_exe.string()).env;
 
     std::string raw = JsonUtils::base64_decode(b64_image);
 
@@ -827,13 +1145,21 @@ namespace lemon {
 namespace backends {
 namespace sdcpp {
 
+class SDCppOps final : public BackendOps {
+public:
+    std::optional<std::vector<std::pair<std::string, std::string>>> runtime_devices(
+        const std::string& backend) const override {
+        if (backend != "rocm" && backend != "vulkan") return std::nullopt;
+        return SDServer::list_devices(backend);
+    }
+};
+
 std::unique_ptr<WrappedServer> create(const BackendContext& ctx) {
     return make_server<SDServer>(ctx);
 }
 
-
 const BackendSpec* spec() { return make_spec<SDServer>(descriptor); }
-const BackendOps* ops() { return default_backend_ops(); }
+const BackendOps* ops() { return single_ops<SDCppOps>(); }
 }  // namespace sdcpp
 }  // namespace backends
 }  // namespace lemon
