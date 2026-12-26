@@ -20,6 +20,8 @@ Otherwise it does not count. The description then lists it as one of these:
 - **New with upstream:** a bug in something that `main` does not have, with a ticket.
 - **Already on `main`:** a bug that the sync only brought to light, with a ticket.
 
+The description is the author's account of what the fork owner decided, and you cannot check it. Where you rely on it, say so in your summary.
+
 When a problem is not listed, say which kind you think it is, so that it can be fixed or listed.
 
 If the description says that a security finding is held privately and that the fork owner decided on it, it gives no kind or ticket for it. You then cannot tell whether a security problem that is not listed is the one held privately. Report it, say that you cannot tell, and count it until the description says that the fork owner decided on the problem that you reported. In any report of a security problem, name the file and the kind of weakness, but leave out how to exploit it.
