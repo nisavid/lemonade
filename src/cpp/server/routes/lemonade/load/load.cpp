@@ -311,11 +311,13 @@ public:
 
             if (!model_manager.is_model_downloaded(model_name) && !is_model_collection_recipe(info.recipe)) {
                 LOG(INFO, "Server") << "Model not downloaded, downloading..." << std::endl;
-                // A download that moves a live model's files reloads or unloads it on
-                // this thread, and that waits for every preparation of the model.
-                const bool live = ctx_.router->is_model_loaded(model_name);
+                // Hold the preparation, so that a delete waits for the download, unless the
+                // download can report an update: answering that waits for every preparation.
+                const bool can_report = model_manager.download_can_report_update(info);
+                const bool live = can_report && ctx_.router->is_model_loaded(model_name);
                 if (live) preparation.reset();
-                model_manager.download_registered_model(info);
+                model_manager.download_registered_model(info, false, nullptr, utils::CancelToken(),
+                                                        can_report);
                 if (live) prepare();
                 info = model_manager.get_model_info(model_name);
             }

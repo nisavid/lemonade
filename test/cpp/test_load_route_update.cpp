@@ -2,7 +2,7 @@
 // files. With default_model_source=auto the download reports the update on the
 // loading thread, and the server answers it by unloading or reloading the model,
 // which waits for every prepared load of that model. The route must not hold one
-// then, and must hold one while it downloads a model that is not running.
+// then, and must hold one for every other download, so that a delete waits for it.
 
 #include <lemon/backends/backend_descriptor_registry.h>
 #include <lemon/backends/hf_cache_util.h>
@@ -21,6 +21,7 @@
 
 #include "support/test_state_isolation.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -139,8 +141,10 @@ struct Gate {
     std::promise<void> opened;
     std::shared_future<void> open = opened.get_future().share();
     std::once_flag entered_once;
+    std::atomic<bool> armed{true};
 
     void pass() {
+        if (!armed) return;
         std::call_once(entered_once, [this] { entered.set_value(); });
         open.wait();
     }
@@ -206,10 +210,11 @@ json server_config() {
     return values;
 }
 
-ModelManagerConfig manager_config(const fs::path& stage, std::shared_ptr<Gate> gate) {
+ModelManagerConfig manager_config(const fs::path& stage, std::shared_ptr<Gate> gate,
+                                  std::function<bool()> automatic) {
     ModelManagerConfig config;
     config.default_model_source = [] { return std::string("huggingface"); };
-    config.automatic_model_source = [] { return true; };
+    config.automatic_model_source = std::move(automatic);
     config.repository_for = [stage = stage.generic_string(),
                              gate = std::move(gate)](const ArtifactRef& ref) {
         return std::make_unique<StagedRepository>(ref, stage, gate);
@@ -225,9 +230,10 @@ fs::path make_stage() {
 
 // The parts of a server that /v1/load and /v1/delete reach, wired as Server wires them.
 struct LoadServer {
-    explicit LoadServer(std::shared_ptr<Gate> gate = nullptr)
+    explicit LoadServer(std::shared_ptr<Gate> gate = nullptr,
+                        std::function<bool()> automatic = [] { return true; })
         : log(std::make_shared<BackendLog>()),
-          models(manager_config(make_stage(), std::move(gate))),
+          models(manager_config(make_stage(), std::move(gate), std::move(automatic))),
           router(&config.value, &models, nullptr),
           pins(&router, &models, &config.value, ""),
           loader(&router, &models, &pins) {
@@ -357,36 +363,77 @@ void reload_of_a_running_model_moves_it(bool pinned) {
     check(!server.router.is_model_loaded(), who + "nothing is left running");
 }
 
-void delete_waits_for_a_first_download() {
-    const std::string name = "user.Fresh";
+void delete_waits_for_a_download(bool running) {
+    const std::string who = running ? "a running model: " : "a model that is not running: ";
+    const std::string name = "user.Deleted";
     auto gate = std::make_shared<Gate>();
     auto entered = gate->entered.get_future();
-    LoadServer server(gate);
+    // With auto, the route does not hold a running model.
+    LoadServer server(gate, [running] { return !running; });
     use_new_models_dir(server.models);
-    server.models.register_model(name, definition("vendor/fresh"), false, false, true);
+    server.models.register_model(name, definition("vendor/deleted"), false, false, true);
+    if (running) {
+        gate->armed = false;
+        auto first = start([&] { return server.load(name); });
+        check(succeeded(finish(first, who + "the first load returns")),
+              who + "the first load succeeds");
+        gate->armed = true;
+        use_new_models_dir(server.models);
+    }
 
     auto load = start([&] { return server.load(name); });
     if (entered.wait_for(kDeadline) != std::future_status::ready) {
-        give_up("the load of a model that is not running starts its download");
+        give_up(who + "the load starts its download");
     }
     auto removal = start([&] { return server.post("/v1/delete", {{"model_name", name}}); });
 
     // The delete either claims the model and waits, or finishes under the download.
+    const auto claimed = [&] {
+        return RouterModelLifecycleTestHook::mutation_waiting(server.router, name);
+    };
     const auto until = std::chrono::steady_clock::now() + kDeadline;
-    while (!RouterModelLifecycleTestHook::mutation_waiting(server.router, name) &&
-           removal.wait_for(5ms) != std::future_status::ready &&
+    while (!claimed() && removal.wait_for(5ms) != std::future_status::ready &&
            std::chrono::steady_clock::now() < until) {
     }
-    check(removal.wait_for(500ms) == std::future_status::timeout,
-          "a delete waits while a model that is not running downloads");
-    check(server.models.model_exists(name), "the waiting delete has removed nothing");
+    check(removal.wait_for(500ms) == std::future_status::timeout && claimed(),
+          who + "a delete waits while it downloads");
+    check(server.models.model_exists(name), who + "the waiting delete has removed nothing");
 
     gate->opened.set_value();
-    check(!succeeded(finish(load, "the load returns once its download ends")),
-          "the load reports that the delete cancelled it");
-    check(succeeded(finish(removal, "the delete then returns")), "the delete succeeds");
-    check(!server.models.model_exists(name) && server.loaded_paths().empty(),
-          "the model is gone and was never started");
+    check(!succeeded(finish(load, who + "the load returns once its download ends")),
+          who + "the load reports that the delete cancelled it");
+    check(succeeded(finish(removal, who + "the delete then returns")), who + "the delete succeeds");
+    check(!server.models.model_exists(name) && !server.router.is_model_loaded(name),
+          who + "it is gone and not running");
+    check(server.loaded_paths().size() == (running ? 1u : 0u),
+          who + "the cancelled load started no process");
+}
+
+// The setting can become auto at any moment of a load. The route decides from it whether
+// to hold the model, and the download whether to report an update, so the two must agree.
+void a_source_change_during_a_load_never_blocks_it() {
+    const std::string name = "user.Switched";
+    std::atomic<int> reads{0};
+    std::atomic<int> fixed_reads{std::numeric_limits<int>::max()};
+    LoadServer server(nullptr, [&] { return reads++ >= fixed_reads; });
+    use_new_models_dir(server.models);
+    server.models.register_model(name, definition("vendor/switched"), false, false, true);
+    auto first = start([&] { return server.load(name); });
+    check(succeeded(finish(first, "a first load before any source change returns")),
+          "the first load before any source change succeeds");
+
+    // One load for each read that the change can come before, and one with no change.
+    int unchanged = 0;
+    do {
+        use_new_models_dir(server.models);
+        fixed_reads = unchanged;
+        reads = 0;
+        const std::string when = "a load whose source becomes auto after " +
+                                 std::to_string(unchanged) + " reads";
+        auto load = start([&] { return server.load(name); });
+        check(succeeded(finish(load, when + " returns")), when + " succeeds");
+    } while (reads > unchanged++);
+    check(unchanged > 1, "those loads read the source");
 }
 
 } // namespace
@@ -394,7 +441,9 @@ void delete_waits_for_a_first_download() {
 int main() {
     reload_of_a_running_model_moves_it(/*pinned=*/false);
     reload_of_a_running_model_moves_it(/*pinned=*/true);
-    delete_waits_for_a_first_download();
+    delete_waits_for_a_download(/*running=*/false);
+    delete_waits_for_a_download(/*running=*/true);
+    a_source_change_during_a_load_never_blocks_it();
 
     std::printf("%s\n", failures == 0 ? "All load route update tests passed"
                                       : "Load route update tests FAILED");

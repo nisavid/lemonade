@@ -28,15 +28,16 @@ RestartSec=5s
 KillSignal=SIGINT
 AmbientCapabilities=CAP_SYS_RESOURCE
 
-# Security hardening. Rootless Podman creates user namespaces and runs the
-# setuid newuidmap/newgidmap helpers, so NoNewPrivileges and RestrictNamespaces
-# stay off. With no login session, it keeps its runtime state in /tmp, which
-# must be the host's: that is where pasta's AppArmor profile lets it write, and
-# where `podman` run as lemonade outside the service finds the same state, so
-# PrivateTmp stays off too.
+# Security hardening. PrivateTmp, NoNewPrivileges, and RestrictNamespaces also
+# keep rootless Podman from running under this service. Container backends need
+# one of the setups in this guide:
+# https://github.com/nisavid/lemonade/blob/main/docs/guide/configuration/container-backends.md
+PrivateTmp=yes
+NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes
 RestrictRealtime=yes
+RestrictNamespaces=yes
 LockPersonality=yes
 
 [Install]

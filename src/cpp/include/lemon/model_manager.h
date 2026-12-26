@@ -194,11 +194,19 @@ public:
                        DownloadProgressCallback progress_callback,
                        const utils::CancelToken& cancel, bool allow_backend_args);
 
+    // Whether download_registered_model() can report that the model's files moved. The
+    // server answers that report on the downloading thread, by unloading or reloading a
+    // running model, and that waits for every prepared load of it.
+    bool download_can_report_update(const ModelInfo& info) const;
+
     // Download a model
     void download_registered_model(const ModelInfo& info,
                                 bool do_not_upgrade = false,
                                 DownloadProgressCallback progress_callback = nullptr,
-                                const utils::CancelToken& cancel = utils::CancelToken());
+                                const utils::CancelToken& cancel = utils::CancelToken(),
+                                // The caller's own download_can_report_update(), for a caller that
+                                // acted on it: the setting behind it can change in between.
+                                std::optional<bool> can_report_update = std::nullopt);
 
     // Search a remote catalog. Throws std::runtime_error for a source that has
     // no search to give.

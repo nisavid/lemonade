@@ -267,7 +267,7 @@ Container backends are hidden on Windows and macOS.
 The setup assistant tells the user every setup step that is missing and how to fix it, at once. While any of its checks fails, the container backend's state is `action_required`, and it reports:
 
 - `message`: each failed check's "Fails when" text, one per line.
-- `action`: the commands that fix them, one step per line.
+- `action`: the commands that fix them, one step per line. It never names the sandbox of `lemond.service`, which blocks [rootless Podman](#lemondservice-and-rootless-podman) until a drop-in relaxes it.
 
 `/system-info` reports both fields. The Backend Manager panel in the desktop and web apps shows `message`, with a help button that copies `action`, and `lemonade backends` prints both. Checks rerun on each `/system-info` request, so the backend changes to `installable` as soon as a fix takes effect.
 
@@ -335,7 +335,7 @@ The Debian (`.deb`/PPA) and Fedora (`.rpm`) packages install `lemond` as `lemond
 
 What the user does:
 
-- **With Podman:** nothing; `podman` installs with the package.
+- **With Podman:** `podman` installs with the package. The user turns off three sandbox settings in a drop-in (see [`lemond.service` and rootless Podman](#lemondservice-and-rootless-podman)), or gives `lemonade` a root Podman socket.
 - **With Docker:**
   1. Runs `sudo usermod -aG docker lemonade`.
   2. Runs `sudo systemctl restart lemond`.
@@ -353,7 +353,7 @@ Containers are started by:
 
 | Container tool | Containers started by |
 | --- | --- |
-| Podman | `lemond.service` itself, rootless, as the `lemonade` account |
+| Podman | `lemond.service` itself, rootless, as the `lemonade` account; with `CONTAINER_HOST` set, the Podman service behind that socket |
 | Docker | The Docker daemon that `docker` connects to (`DOCKER_HOST` or the active Docker context) |
 
 When the container tool is Podman, the checks are:
@@ -377,7 +377,7 @@ When the container tool is Docker, the checks are:
 
 #### `lemond.service` and rootless Podman
 
-`lemond` runs `podman` as a child process, the same way it runs every native backend. The unit is configured to give rootless Podman what it needs:
+`lemond` runs `podman` as a child process, the same way it runs every native backend. The unit's default sandbox protects the server and those backends, but it blocks rootless Podman. To use rootless Podman, an administrator sets `PrivateTmp`, `NoNewPrivileges` and `RestrictNamespaces` to `no` in a drop-in. The unit then gives rootless Podman what it needs:
 
 - It lets `lemond` create user namespaces and run the setuid `newuidmap`/`newgidmap` helpers that rootless Podman relies on, by running without `NoNewPrivileges` and `RestrictNamespaces`. The unit keeps `LockPersonality`, `RestrictRealtime`, `ProtectSystem` and `ProtectHome`: systemd applies them while it still runs as root, before it switches to the `lemonade` account, so they leave the no-new-privileges flag unset and the account's user namespace unchanged.
 - It leaves `XDG_RUNTIME_DIR` unset and runs without `PrivateTmp`, so Podman keeps its runtime state in the host's `/tmp` (`/tmp/storage-run-<uid>`, or `/tmp/containers-user-<uid>` before Podman 5), where Podman's own `tmpfiles.d` exempts it from age-based cleanup. The AppArmor profile that Ubuntu and Debian give `pasta` lets it write only under `/tmp`, `/run/user/<uid>` and home directories under `/home`, and `ProtectHome` hides `/run/user`. The host's `/tmp` also means `podman` run as `lemonade` outside the service finds the same runtime state: in a private `/tmp` it finds none, and Podman 5 then resets the state of containers `lemond` is running.

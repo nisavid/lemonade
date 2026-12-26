@@ -44,7 +44,18 @@ Rootless Podman must run containers with crun, not runc. Containers reach the GP
 
 Docker Desktop and rootless Docker can't run container backends. With either one, install Podman instead.
 
-When `lemond` runs as `lemond.service`, installed by the `.deb`, PPA or `.rpm` package, it runs under the `lemonade` account. The package pulls in Podman unless Docker is already installed, and crun, adds `lemonade` to `render`, and allocates its subordinate UID and GID range, so rootless Podman needs no further setup.
+When `lemond` runs as `lemond.service`, installed by the `.deb`, PPA or `.rpm` package, it runs under the `lemonade` account. The package pulls in Podman unless Docker is already installed, and crun, adds `lemonade` to `render`, and allocates its subordinate UID and GID range. The service's sandbox keeps rootless Podman from running, so container backends need one of the three setups below.
+
+**`lemond.service` with rootless Podman:** turn off the three sandbox settings that block it. This weakens the protection of the server and of every native backend, not only of the container backends. It still gives `lemonade` less control of the host than the other two setups, which are root-equivalent.
+
+1. Run `sudo systemctl edit lemond` and add:
+   ```ini
+   [Service]
+   PrivateTmp=no
+   NoNewPrivileges=no
+   RestrictNamespaces=no
+   ```
+2. `sudo systemctl restart lemond`
 
 **`lemond.service` with rootful Podman:** give `lemonade` its own root Podman socket, leaving root's `podman.socket` as it is. Rootful Podman needs the netavark network backend, Podman's default; on Podman 4's older CNI backend, `lemond` cannot reach its containers. Switching root's Podman to netavark (`network_backend = "netavark"` in `/etc/containers/containers.conf`) needs `podman system reset`, which deletes all of root's containers and images.
 
@@ -76,7 +87,7 @@ When `lemond` runs as `lemond.service`, installed by the `.deb`, PPA or `.rpm` p
 
 **With SELinux enforcing**, as on Fedora, ROCm backends also need containers allowed to map GPU devices: `sudo setsebool -P container_use_devices 1`.
 
-Until setup is complete, the backend's state is `action_required`. `lemonade backends` lists every missing step and the commands that complete them, and the Backend Manager shows the same. The state updates as soon as a step takes effect.
+Until setup is complete, the backend's state is `action_required`. `lemonade backends` lists every missing step and the commands that complete them, and the Backend Manager shows the same. The state updates as soon as a step takes effect. Under `lemond.service`, the sandbox is the exception: while it blocks rootless Podman, the only step listed for it is to run `podman info` and fix the error it prints, although that command can succeed in your own shell. Use one of the three setups above.
 
 ## Install and Run
 

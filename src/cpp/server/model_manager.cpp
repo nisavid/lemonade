@@ -742,11 +742,16 @@ backends::DownloadPolicy ModelManager::download_policy(const ModelInfo& info) co
     return artifacts_->download_policy(info);
 }
 
+bool ModelManager::download_can_report_update(const ModelInfo& info) const {
+    return config_.automatic_model_source && config_.automatic_model_source() &&
+           download_policy(info) == backends::DownloadPolicy::Repository;
+}
+
 void ModelManager::download_registered_model(const ModelInfo& info, bool do_not_upgrade,
                                              DownloadProgressCallback progress_callback,
-                                             const utils::CancelToken& cancel) {
-    if (config_.automatic_model_source && config_.automatic_model_source() &&
-        download_policy(info) == backends::DownloadPolicy::Repository) {
+                                             const utils::CancelToken& cancel,
+                                             std::optional<bool> can_report_update) {
+    if (can_report_update ? *can_report_update : download_can_report_update(info)) {
         ingest_->pull(info.model_name, json::object(), do_not_upgrade, progress_callback,
                       cancel, /*allow_backend_args=*/true);
         return;
