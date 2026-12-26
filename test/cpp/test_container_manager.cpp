@@ -1,7 +1,9 @@
 // Asserts the container backends spec's Command Contract and setup checks
 // against ContainerManager, with a fake host in place of Podman and Docker, and
-// checks every container backend's descriptor and pin.
+// checks every container backend's descriptor and pin. Also asserts that a
+// removal waits for a running install, with a stand-in podman on PATH.
 
+#include "lemon/backend_manager.h"
 #include "lemon/backends/backend_descriptor_registry.h"
 #include "lemon/backends/backend_ops.h"
 #include "lemon/backends/backend_registry.h"
@@ -14,11 +16,15 @@
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/container_manager.h"
 #include "lemon/utils/path_utils.h"
+#include "support/test_state_isolation.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -967,6 +973,67 @@ void test_remove_image() {
     AixLog::Log::init();
 }
 
+#ifdef __linux__
+// A Podman whose images are files beside it. A pull waits for the file finish-pull,
+// but gives up after about a minute so that a killed run cannot leave it looping.
+constexpr const char* kStandInPodman = R"(#!/bin/sh
+d=$(dirname "$0")
+image=$d/images/$(echo "$2" | tr / _)
+case $1 in
+info) echo "false netavark crun" ;;
+pull)
+    : > "$d/pull-started"
+    i=0
+    while [ ! -e "$d/finish-pull" ] && [ $((i += 1)) -le 6000 ]; do sleep 0.01; done
+    : > "$image" ;;
+rmi) rm -f "$image" ;;
+*) exit 1 ;;
+esac
+)";
+
+void test_removal_waits_for_an_install() {
+    using namespace std::chrono_literals;
+    const fs::path root = lemon::test::make_scratch_dir("container-removal");
+    fs::create_directories(root / "images");
+    std::ofstream(root / "podman") << kStandInPodman;
+    fs::permissions(root / "podman", fs::perms::owner_all);
+    const std::string previous_path = std::getenv("PATH");
+    ::setenv("PATH", (root.string() + ":" + previous_path).c_str(), 1);
+
+    lemon::BackendManager backends;
+    const auto start = [](auto action) {
+        return std::async(std::launch::async, [action] {
+            try {
+                action();
+                return true;
+            } catch (const std::exception& e) {
+                std::printf("%s\n", e.what());
+                return false;
+            }
+        });
+    };
+    // With a rootful tool and no /dev/kfd, no GPU or SELinux setting of the host matters.
+    auto install = start([&backends] { backends.install_backend("llamacpp", "nathanw"); });
+    while (!fs::exists(root / "pull-started") &&
+           install.wait_for(5ms) != std::future_status::ready) {
+    }
+    check("the install starts its pull", fs::exists(root / "pull-started"));
+
+    auto removal = start([&backends] { backends.uninstall_backend("llamacpp", "nathanw"); });
+    check("a removal waits for the install",
+          removal.wait_for(500ms) != std::future_status::ready);
+    std::ofstream(root / "finish-pull").flush();
+    check("the install succeeds", install.get());
+    check("the removal then succeeds", removal.get());
+    check("the image and its record are both gone",
+          fs::is_empty(root / "images") &&
+              lemon::backends::BackendUtils::get_installed_backend_image("llamacpp", "nathanw")
+                  .empty());
+
+    ::setenv("PATH", previous_path.c_str(), 1);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -990,6 +1057,9 @@ int main() {
     test_descriptors_and_pins();
     test_installed_images();
     test_remove_image();
+#ifdef __linux__
+    test_removal_waits_for_an_install();
+#endif
 
     if (failures == 0) {
         std::printf("\nAll container manager checks passed.\n");

@@ -1129,6 +1129,7 @@ void BackendManager::uninstall_backend(const std::string& recipe, const std::str
                                     resolved_backend + "'; it is managed outside Lemonade");
     }
 
+    std::lock_guard<std::mutex> serialized_install(install_mutex(recipe, resolved_backend));
     if (backends::BackendUtils::get_container_policy(recipe, resolved_backend)) {
         uninstall_container_backend(recipe, resolved_backend);
         return;
@@ -1139,7 +1140,6 @@ void BackendManager::uninstall_backend(const std::string& recipe, const std::str
         throw std::runtime_error("[BackendManager] Unknown recipe: " + recipe);
     }
 
-    std::lock_guard<std::mutex> serialized_install(install_mutex(recipe, resolved_backend));
     const auto install_dir = backends::BackendUtils::get_install_directory(
         spec->recipe, recipe == "loom" && resolved_backend == "hrx" ? "" : resolved_backend);
 
