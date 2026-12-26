@@ -11,7 +11,8 @@ It counts when any of these is true:
 - The merge broke it: the two sides do not fit together, or a conflict was resolved wrongly.
 - Something that works on `main` stops working, and the description does not say that the fork owner accepted that loss.
 - It is a security or data-loss problem, and the description does not say that the fork owner decided on it.
-- The description does not list it, or lists it under a kind that asks less of the merge than the right one.
+- The description does not list it, lists it under a kind that asks less of the merge than the right one, or gives no ticket where the kind needs one.
+- The description says that the fork owner wants it fixed before the merge, and the sync does not fix it.
 
 Otherwise it does not count. The description then lists it as one of these:
 
@@ -19,4 +20,6 @@ Otherwise it does not count. The description then lists it as one of these:
 - **New with upstream:** a bug in something that `main` does not have, with a ticket.
 - **Already on `main`:** a bug that the sync only brought to light, with a ticket.
 
-When a problem is not listed, say which kind you think it is, so that it can be fixed or listed. If the description says that a security finding is held privately, it gives no kind or ticket for it. When you find a security problem that is not listed, say that you cannot tell whether it is the one held privately. Name the file and the kind of weakness, but leave out how to exploit it.
+When a problem is not listed, say which kind you think it is, so that it can be fixed or listed.
+
+If the description says that a security finding is held privately and that the fork owner decided on it, it gives no kind or ticket for it. You then cannot tell whether a security problem that is not listed is the one held privately. Report it, say that you cannot tell, and count it until the description says that the fork owner decided on the problem that you reported. In any report of a security problem, name the file and the kind of weakness, but leave out how to exploit it.
