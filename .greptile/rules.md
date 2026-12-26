@@ -8,14 +8,15 @@ Report every problem you find, as usual. Then decide whether it counts against t
 
 It counts when any of these is true:
 
-- The merge broke it: the two sides do not fit together, or a conflict was resolved wrongly.
-- Something that works on `main` stops working, and the description does not say that the fork owner accepted that loss.
+- The merge broke it: the two sides do not fit together, or a conflict was resolved wrongly. The one exception is a bug that the description lists as broken by the merge, with a ticket, and says that the fork owner allowed to be fixed after the merge.
+- Something that works on `main` stops working because upstream changed or dropped it, and the description does not say that the fork owner accepted that loss.
 - It is a security or data-loss problem, and the description does not say that the fork owner decided on it.
 - The description does not list it, lists it under a kind that asks less of the merge than the right one, or gives no ticket where the kind needs one.
 - The description says that the fork owner wants it fixed before the merge, and the sync does not fix it.
 
 Otherwise it does not count. The description then lists it as one of these:
 
+- **Broken by the merge:** a bug that the fork owner allowed by name to be fixed after the merge, with a ticket.
 - **Lost from `main`:** a loss that the fork owner accepted by name.
 - **New with upstream:** a bug in something that `main` does not have, with a ticket.
 - **Already on `main`:** a bug that the sync only brought to light, with a ticket.
