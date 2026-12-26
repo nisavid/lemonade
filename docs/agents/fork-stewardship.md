@@ -92,6 +92,7 @@ Sort every finding before the merge. Someone who did not write the sync tests it
 - A security or data-loss finding of any kind needs the fork owner's decision before the merge, unless the sync fixes it. Until the fix is in, keep details that would help an attacker out of public text, and track the finding in a private record that the fork owner can open. The description then says only that a finding is held privately and that the fork owner decided on it.
 - List every other finding that the sync leaves open in a "What is left" section of the description, with its kind and its ticket. List each loss under "Breaking Changes", and say that the fork owner accepted it.
 - Reviewers check that the merge broke nothing, that every finding is listed under the right kind, and that the fork owner decided what is theirs to decide. A bug that is listed correctly does not count against the sync.
+- Before a release or an installation that contains the sync, the agent that prepares it names the sync's bugs that are still open to whoever approves it.
 - For a bug in unchanged upstream code, say that it is out of scope for the sync and tracked as a `nisavid/lemonade` follow-up. Never say it "belongs upstream" or call it an "upstream follow-up". When you ask a review bot to file the issue, ask for it in `nisavid/lemonade` with no upstream-coordination steps. Report upstream only when the fork owner asks.
 
 `.greptile/rules.md` tells Greptile how to review a sync under these rules. Change the two together.
