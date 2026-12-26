@@ -39,6 +39,11 @@ class MacosPackageCheck(unittest.TestCase):
         self.write(self.bin / "pkgutil", FAKE_PKGUTIL)
         self.write(self.bin / "sudo", '#!/bin/sh\necho "sudo $*"\n')
         self.write(self.bin / "lemond", "#!/bin/sh\necho lemond\n")
+        self.app = (
+            self.root / "Applications/lemonade-app.app/Contents/MacOS/lemonade-app"
+        )
+        self.write(self.app, "#!/bin/sh\n")
+        (self.bin / "lemonade-app").symlink_to(self.app)
         self.write(self.root / "Lemonade.pkg", "")
         self.package = self.root / "package"
         self.write(self.package / "Distribution", "")
@@ -89,7 +94,9 @@ class MacosPackageCheck(unittest.TestCase):
     def verify(self) -> "subprocess.CompletedProcess[str]":
         script = step_script("Verify installation")
         script = script.replace("${{ steps.install.outputs.bin-path }}", str(self.bin))
-        return self.run_script(script.replace("/Library/", f"{self.root}/Library/"))
+        for directory in ("/Library/", "/Applications/"):
+            script = script.replace(directory, f"{self.root}{directory}")
+        return self.run_script(script)
 
     def assert_passes(self, result: "subprocess.CompletedProcess[str]") -> None:
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -199,6 +206,22 @@ class MacosPackageCheck(unittest.TestCase):
         second.unlink()
         installed.write_text("{}", encoding="utf-8")
         self.assert_fails(self.verify(), "differs from the source")
+
+    def test_verify_checks_the_app_command(self) -> None:
+        self.add_catalog(self.root / CATALOG_MEMBER)
+        self.assert_passes(self.verify())
+        command = self.bin / "lemonade-app"
+        old_app = self.root / "Applications/Lemonade.app/Contents/MacOS/Lemonade"
+        self.write(old_app, "#!/bin/sh\n")
+        command.unlink()
+        self.assert_fails(self.verify(), "lemonade-app command")
+        command.symlink_to(old_app)
+        self.assert_fails(self.verify(), "lemonade-app command", str(old_app))
+        command.unlink()
+        command.symlink_to(self.app)
+        self.assert_passes(self.verify())
+        self.app.unlink()
+        self.assert_fails(self.verify(), "lemonade-app command")
 
     @unittest.skipIf(os.geteuid() == 0, "root can read every directory")
     def test_verify_reads_only_the_installed_resources(self) -> None:

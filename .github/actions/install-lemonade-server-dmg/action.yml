@@ -138,6 +138,13 @@ runs:
             echo "WARNING: lemonade not found at $BIN_PATH"
         fi
 
+        APP_BINARY="/Applications/lemonade-app.app/Contents/MacOS/lemonade-app"
+        [[ -x "$APP_BINARY" && "$BIN_PATH/lemonade-app" -ef "$APP_BINARY" ]] ||
+            fail "The lemonade-app command does not lead to the installed app" \
+                "expected: a link to $APP_BINARY" \
+                "found: $(ls -ld "$BIN_PATH/lemonade-app" /Applications/*emonade*.app/Contents/MacOS/* 2>&1)"
+        echo "Found: lemonade-app"
+
         echo "Installation verification complete!"
 
     - name: Wait for server to be ready
