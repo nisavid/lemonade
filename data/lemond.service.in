@@ -28,7 +28,10 @@ RestartSec=5s
 KillSignal=SIGINT
 AmbientCapabilities=CAP_SYS_RESOURCE
 
-# Security hardening
+# Security hardening. PrivateTmp, NoNewPrivileges, and RestrictNamespaces also
+# keep rootless Podman from running under this service. Container backends need
+# one of the setups in this guide:
+# https://github.com/nisavid/lemonade/blob/main/docs/guide/configuration/container-backends.md
 PrivateTmp=yes
 NoNewPrivileges=yes
 ProtectSystem=full

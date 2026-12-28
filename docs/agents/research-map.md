@@ -68,8 +68,8 @@ environment-override precedence and ROCm channel-to-key mapping.
 
 For timeout changes, follow `effective_timeout` and the streaming low-speed
 options in `src/cpp/server/utils/http_client.cpp`: zero selects the configured
-default, and `kNoTimeout` disables the timeout. llama.cpp's `wait_for_ready`
-call uses the separate polling budget declared in `src/cpp/include/lemon/wrapped_server.h`.
+default, and `kNoTimeout` disables the timeout. llama.cpp's `start_server`
+call uses the separate readiness timeout declared in `src/cpp/include/lemon/wrapped_server.h`.
 
 ### API surfaces
 
@@ -91,12 +91,14 @@ call uses the separate polling budget declared in `src/cpp/include/lemon/wrapped
 
 ### C++ server architecture
 
-- `src/cpp/server/server.cpp`: HTTP route registration, auth, web app serving, handlers.
+- `src/cpp/server/server.cpp`: server startup and wiring.
+- `src/cpp/server/routes/` and `src/cpp/server/services/`: endpoint handlers, one folder per API family, and the logic they share.
+- `src/cpp/server/core/`: HTTP listener, route registration, auth, web app serving.
 - `src/cpp/server/router.cpp` and `src/cpp/include/lemon/router.h`: model routing, LRU eviction, NPU exclusivity, busy protection.
 - `upstream/main:src/cpp/server/eviction_engine.cpp` and `upstream/main:src/cpp/include/lemon/eviction_engine.h`: upstream automatic idle, soft-reclamation, and memory-pressure policy. These paths are not present at the checked-out fork ref.
 - `upstream/main:src/cpp/server/system_info.cpp` and `upstream/main:src/cpp/include/lemon/system_info.h`: upstream platform memory and accelerator-pressure signals, including AMD APU GTT accounting.
 - `upstream/main:src/cpp/server/recipe_options.cpp` and `upstream/main:src/cpp/include/lemon/recipe_options.h`: upstream per-model load preferences, including the saved `pinned` option. The checked-out fork stores durable pins separately in `pinned_models`.
-- `src/cpp/server/model_manager.cpp` and `src/cpp/include/lemon/model_manager.h`: checked-out-fork registry loading, user models, extra models, path resolution, and downloads. `upstream/main:src/cpp/server/model_manager.cpp`, `upstream/main:src/cpp/include/lemon/registry_files.h`, and the backend-ops dispatch files are the source route for artifact-aware main/auxiliary selection and reuse; those newer paths are not present at the checked-out fork ref.
+- `src/cpp/server/model_manager.cpp` and `src/cpp/include/lemon/model_manager.h`: entry point for registry loading, user models, extra models, path resolution, and downloads. Most of the code behind it is in `src/cpp/server/models/`. `upstream/main:src/cpp/server/model_manager.cpp`, `upstream/main:src/cpp/include/lemon/registry_files.h`, and the backend-ops dispatch files are the source route for artifact-aware main/auxiliary selection and reuse; those newer paths are not present at the checked-out fork ref.
 - `src/cpp/include/lemon/wrapped_server.h`: backend subprocess abstraction.
 - `src/cpp/include/lemon/server_capabilities.h`: completion, embedding, reranking, audio, image, TTS, and slots capability interfaces.
 - `src/cpp/include/lemon/model_types.h`: model type and device type classification.
@@ -105,10 +107,10 @@ call uses the separate polling budget declared in `src/cpp/include/lemon/wrapped
 
 ### Frontend architecture
 
-- `src/app/src/renderer/`: shared React renderer for desktop and web.
-- `src/app/styles/variables-light.css`, `src/app/styles/variables-dark.css`, and `src/app/styles/styles.css`: canonical implemented product-app tokens and component styling.
-- `src/app/src/renderer/tauriShim.ts`: desktop `window.api` bridge.
-- `src/app/src/renderer/utils/toolDefinitions.json`: canonical OmniRouter tool definitions.
+- `src/app/src/`: shared React renderer for desktop and web.
+- `src/app/src/styles/tokens.css` and `src/app/src/styles/styles.css`: canonical implemented product-app tokens and component styling.
+- `src/app/src/tauriShim.ts`: desktop `window.api` bridge.
+- `src/app/src/tools/toolDefinitions.json`: canonical OmniRouter tool definitions.
 - `src/app/src-tauri/`: Tauri Rust host, settings, beacon discovery, window and event plumbing.
 - `src/web-app/`: browser build wrapper around the shared renderer.
 - `PRODUCT.md`, `DESIGN.md`, and `.impeccable/design.json`: Impeccable v4 product context, Stitch-compatible design tokens and guidance, and the schema-version-2 extension sidecar. The documentation website is a separate brand surface, not the root product design-system source.

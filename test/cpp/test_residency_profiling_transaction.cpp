@@ -1,10 +1,10 @@
 #include "lemon/config_file.h"
 #include "lemon/residency/profiling_transaction.h"
 #include "lemon/router.h"
-#include "lemon/server.h"
+#include "lemon/server/residency_profiling_gate.h"
 
-#include <mbedtls/md.h>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #include <array>
 #include <atomic>
@@ -42,29 +42,6 @@ struct ProfilingTransactionTestHook {
     }
 };
 
-struct ServerProfilingTestHook {
-    static std::unique_ptr<Server> create(
-        std::shared_ptr<RuntimeConfig> config,
-        residency::ProfilingTransactionOptions options) {
-        return std::unique_ptr<Server>(new Server(
-            Server::ProfilingTestTag{}, std::move(config), std::move(options)));
-    }
-
-    static residency::ProfilingTransactionResult run(
-        Server &server,
-        residency::ProfilingTransactionContext context,
-        residency::ProfilingTransaction::Capture capture,
-        std::function<void(const residency::ProfilingTransactionResult &)> before_handoff) {
-        return server.run_residency_profiling_transaction(
-            std::move(context), std::move(capture), nullptr, std::move(before_handoff));
-    }
-
-    static void advance_lifecycle_epoch(Server &server) {
-        std::lock_guard<std::mutex> lock(server.lifecycle_mutex_);
-        server.profiling_lifecycle_epoch_.fetch_add(1);
-    }
-};
-
 } // namespace lemon
 
 namespace {
@@ -76,18 +53,13 @@ using namespace lemon::residency;
 std::string digest(char value) { return std::string(64, value); }
 
 std::string raw_sha256(std::string_view bytes) {
-    const auto *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) throw std::runtime_error("SHA-256 is unavailable");
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
     std::array<unsigned char, 32> output{};
-    const bool failed =
-        mbedtls_md_setup(&context, info, 0) != 0 || mbedtls_md_starts(&context) != 0 ||
-        mbedtls_md_update(&context, reinterpret_cast<const unsigned char *>(bytes.data()),
-                          bytes.size()) != 0 ||
-        mbedtls_md_finish(&context, output.data()) != 0;
-    mbedtls_md_free(&context);
-    if (failed) throw std::runtime_error("SHA-256 failed");
+    unsigned int output_size = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), output.data(), &output_size,
+                   EVP_sha256(), nullptr) != 1 ||
+        output_size != output.size()) {
+        throw std::runtime_error("SHA-256 failed");
+    }
     static constexpr char hex[] = "0123456789abcdef";
     std::string result;
     result.reserve(64);
@@ -1205,9 +1177,93 @@ void test_exception_releases_gate(TestState &state, Router &router) {
     if (reacquired) router.end_exclusive();
 }
 
-void test_server_rejects_evidence_after_lifecycle_handoff(
-    TestState &state, const std::shared_ptr<RuntimeConfig> &config) {
-    auto server = lemon::ServerProfilingTestHook::create(config, options());
+ProfilingTransactionCapture capture_for_gate(Router &,
+                                             const ProfilingTransactionContext &transaction_context,
+                                             const ProfilingCancellationCheck &) {
+    return capture(transaction_context);
+}
+
+void test_gate_admits_only_while_open(TestState &state, Router &router) {
+    lemon::ResidencyProfilingGate gate(router, options());
+    const auto refused = gate.run(context("profile/gate-closed"), capture_for_gate);
+    state.require(refused.status == ProfilingTransactionStatus::Restarted,
+                  "a gate that never opened refuses profiling");
+    state.require(refused.diagnostic == "server lifecycle is not accepting profiling",
+                  "a closed gate reports why it refused");
+
+    gate.open();
+    const auto accepted = gate.run(context("profile/gate-open"), capture_for_gate);
+    state.require(accepted.status == ProfilingTransactionStatus::Accepted,
+                  "an open gate accepts profiling");
+    state.require(accepted.evidence.has_value(), "an open gate returns the evidence");
+
+    {
+        const auto suspension = gate.suspend();
+        state.require(suspension.held(), "a caller outside the capture holds the suspension");
+        state.require(gate.run(context("profile/gate-suspended"), capture_for_gate).status ==
+                          ProfilingTransactionStatus::Restarted,
+                      "a suspended gate refuses profiling");
+    }
+    state.require(gate.run(context("profile/gate-resumed"), capture_for_gate).status ==
+                      ProfilingTransactionStatus::Accepted,
+                  "the gate reopens when the suspension ends");
+
+    {
+        const auto suspension = gate.suspend();
+        gate.close();
+    }
+    state.require(gate.run(context("profile/gate-superseded"), capture_for_gate).status ==
+                      ProfilingTransactionStatus::Restarted,
+                  "a suspension does not undo a later close");
+
+    gate.open();
+    state.require(gate.shut_down(), "shutdown drains the gate");
+    gate.open();
+    state.require(gate.run(context("profile/gate-shut-down"), capture_for_gate).status ==
+                      ProfilingTransactionStatus::Restarted,
+                  "a gate stays closed after shutdown");
+}
+
+void test_gate_refuses_while_a_change_is_requested(TestState &state, Router &router) {
+    std::atomic<bool> changing{false};
+    lemon::ResidencyProfilingGate gate(router, options(), [&] { return changing.load(); });
+    gate.open();
+    changing = true;
+    state.require(gate.run(context("profile/gate-change-requested"), capture_for_gate).status ==
+                      ProfilingTransactionStatus::Restarted,
+                  "a requested lifecycle change refuses profiling before the gate closes");
+    changing = false;
+    const auto result = gate.run(
+        context("profile/gate-change-at-handoff"), capture_for_gate, nullptr,
+        [&](const ProfilingTransactionResult &) { changing = true; });
+    state.require(result.status == ProfilingTransactionStatus::Restarted &&
+                      !result.evidence.has_value(),
+                  "a change requested at the handoff discards the evidence");
+}
+
+void test_gate_capture_cannot_wait_for_itself(TestState &state, Router &router) {
+    lemon::ResidencyProfilingGate gate(router, options());
+    gate.open();
+    bool held = true;
+    bool drained = true;
+    const auto result = gate.run(
+        context("profile/gate-reentrant"),
+        [&](Router &, const ProfilingTransactionContext &transaction_context,
+            const ProfilingCancellationCheck &) {
+            held = gate.suspend().held();
+            drained = gate.shut_down();
+            return capture(transaction_context);
+        });
+    state.require(!held, "the capture thread cannot hold a suspension");
+    state.require(!drained, "shutdown from the capture thread does not wait for the capture");
+    state.require(result.status != ProfilingTransactionStatus::Accepted &&
+                      !result.evidence.has_value(),
+                  "evidence captured across the capture's own shutdown is discarded");
+}
+
+void test_gate_rejects_evidence_after_lifecycle_handoff(TestState &state, Router &router) {
+    lemon::ResidencyProfilingGate gate(router, options());
+    gate.open();
     std::mutex handoff_mutex;
     std::condition_variable handoff_changed;
     bool handoff_entered = false;
@@ -1224,18 +1280,14 @@ void test_server_rejects_evidence_after_lifecycle_handoff(
             handoff_changed.notify_one();
         };
         try {
-            auto result = lemon::ServerProfilingTestHook::run(
-                *server, context("profile/server-lifecycle-handoff"),
-                [](Router &, const ProfilingTransactionContext &transaction_context,
-                   const ProfilingCancellationCheck &) {
-                    return capture(transaction_context);
-                },
-                [&](const ProfilingTransactionResult &result) {
+            auto result = gate.run(
+                context("profile/gate-lifecycle-handoff"), capture_for_gate, nullptr,
+                [&](const ProfilingTransactionResult &transaction_result) {
                     state.require(
-                        result.status == ProfilingTransactionStatus::Accepted,
-                        "Server handoff probe observes accepted transaction");
-                    state.require(result.evidence.has_value(),
-                                  "Server handoff probe observes accepted evidence");
+                        transaction_result.status == ProfilingTransactionStatus::Accepted,
+                        "gate handoff probe observes accepted transaction");
+                    state.require(transaction_result.evidence.has_value(),
+                                  "gate handoff probe observes accepted evidence");
                     {
                         std::lock_guard<std::mutex> lock(handoff_mutex);
                         handoff_entered = true;
@@ -1257,23 +1309,24 @@ void test_server_rejects_evidence_after_lifecycle_handoff(
         if (run_completed) {
             lock.unlock();
             const auto early_result = run.get();
-            state.require(false, "Server transaction reaches the lifecycle handoff");
+            state.require(false, "gate transaction reaches the lifecycle handoff");
             state.require(early_result.status != ProfilingTransactionStatus::Accepted,
-                          "Server cannot accept evidence without invoking the handoff");
+                          "the gate cannot accept evidence without invoking the handoff");
             return;
         }
     }
-    lemon::ServerProfilingTestHook::advance_lifecycle_epoch(*server);
+    // Reopened before the capture finishes, so only the epoch can reveal the change.
+    gate.close();
+    gate.open();
     release_handoff.set_value();
 
     const auto result = run.get();
     state.require(result.status == ProfilingTransactionStatus::Restarted,
-                  "Server rejects evidence after a lifecycle-epoch handoff");
+                  "the gate rejects evidence after a lifecycle-epoch handoff");
     state.require(!result.evidence.has_value(),
-                  "Server clears evidence after a lifecycle-epoch handoff");
-    state.require(result.diagnostic ==
-                      "profiling lifecycle changed before publication",
-                  "Server reports the lifecycle handoff diagnostic");
+                  "the gate clears evidence after a lifecycle-epoch handoff");
+    state.require(result.diagnostic == "profiling lifecycle changed before publication",
+                  "the gate reports the lifecycle handoff diagnostic");
 }
 
 } // namespace
@@ -1282,8 +1335,6 @@ int main() {
     TestState state;
     RuntimeConfig config = make_config();
     RuntimeConfig::set_global(&config);
-    auto config_handle =
-        std::shared_ptr<RuntimeConfig>(&config, [](RuntimeConfig *) {});
     {
         Router router(&config, nullptr, nullptr);
         test_cross_router_request_ownership(state, router, config);
@@ -1297,7 +1348,10 @@ int main() {
         test_gate_timeout_bounds_router_lock(state, router);
         test_gate_timeout_clears_pending_intent(state, router);
         test_exception_releases_gate(state, router);
-        test_server_rejects_evidence_after_lifecycle_handoff(state, config_handle);
+        test_gate_admits_only_while_open(state, router);
+        test_gate_refuses_while_a_change_is_requested(state, router);
+        test_gate_capture_cannot_wait_for_itself(state, router);
+        test_gate_rejects_evidence_after_lifecycle_handoff(state, router);
     }
     RuntimeConfig::set_global(nullptr);
     return state.ok.load() ? 0 : 1;

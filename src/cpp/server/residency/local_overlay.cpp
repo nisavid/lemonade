@@ -1,7 +1,7 @@
 #include "lemon/residency/local_overlay.h"
 
-#include <mbedtls/md.h>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -180,27 +181,20 @@ void require_advancing_time(std::string_view earlier, std::string_view later,
 }
 
 std::string sha256_hex(std::string_view domain, std::string_view payload) {
-    const auto *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) {
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
+        EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!context) {
         reject(OverlayContractStatus::DigestUnavailable,
                "SHA-256 is unavailable");
     }
 
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
     std::array<unsigned char, 32> digest{};
-    const bool failed =
-        mbedtls_md_setup(&context, info, 0) != 0 ||
-        mbedtls_md_starts(&context) != 0 ||
-        mbedtls_md_update(
-            &context, reinterpret_cast<const unsigned char *>(domain.data()),
-            domain.size()) != 0 ||
-        mbedtls_md_update(
-            &context, reinterpret_cast<const unsigned char *>(payload.data()),
-            payload.size()) != 0 ||
-        mbedtls_md_finish(&context, digest.data()) != 0;
-    mbedtls_md_free(&context);
-    if (failed) {
+    unsigned int digest_size = 0;
+    if (EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1 ||
+        EVP_DigestUpdate(context.get(), domain.data(), domain.size()) != 1 ||
+        EVP_DigestUpdate(context.get(), payload.data(), payload.size()) != 1 ||
+        EVP_DigestFinal_ex(context.get(), digest.data(), &digest_size) != 1 ||
+        digest_size != digest.size()) {
         reject(OverlayContractStatus::DigestUnavailable, "SHA-256 failed");
     }
 

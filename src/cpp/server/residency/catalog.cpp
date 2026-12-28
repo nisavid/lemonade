@@ -1,7 +1,7 @@
 #include "lemon/residency/catalog.h"
 
-#include <mbedtls/md.h>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -1091,23 +1091,11 @@ ParseResult try_parse_catalog(std::string_view bytes) {
 }
 
 std::optional<std::string> sha256_hex(std::string_view bytes) {
-    const auto* info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) {
-        return std::nullopt;
-    }
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
     std::array<unsigned char, 32> digest{};
-    const bool failed =
-        mbedtls_md_setup(&context, info, 0) != 0 ||
-        mbedtls_md_starts(&context) != 0 ||
-        mbedtls_md_update(
-            &context,
-            reinterpret_cast<const unsigned char*>(bytes.data()),
-            bytes.size()) != 0 ||
-        mbedtls_md_finish(&context, digest.data()) != 0;
-    mbedtls_md_free(&context);
-    if (failed) {
+    unsigned int digest_size = 0;
+    if (EVP_Digest(bytes.data(), bytes.size(), digest.data(), &digest_size,
+                   EVP_sha256(), nullptr) != 1 ||
+        digest_size != digest.size()) {
         return std::nullopt;
     }
     constexpr std::string_view hexadecimal = "0123456789abcdef";

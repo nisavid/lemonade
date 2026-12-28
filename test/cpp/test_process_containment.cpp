@@ -48,7 +48,8 @@ using lemon::utils::ProcessManager;
 using Environment = std::vector<std::pair<std::string, std::string>>;
 using LegacyStartProcess = ProcessHandle (*)(
     const std::string &, const std::vector<std::string> &,
-    const std::string &, bool, bool, const Environment &);
+    const std::string &, bool, bool, const Environment &,
+    const lemon::utils::ProcessLineClassifier &);
 
 static_assert(std::is_trivially_copyable_v<ProcessHandle>);
 static_assert(std::is_standard_layout_v<ProcessHandle>);

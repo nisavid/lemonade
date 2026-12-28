@@ -125,6 +125,7 @@ runs:
         $expectedItems = @(
             "bin\LemonadeServer.exe",
             "bin\lemonade.exe",
+            "bin\lemonade-hip-probe.exe",
             "bin\resources\residency_profiles.json"
         )
 

@@ -7,7 +7,7 @@
 #include "durable_local_overlay_test_factory.h"
 #endif
 
-#include <mbedtls/md.h>
+#include <openssl/evp.h>
 
 #include <array>
 #include <cstddef>
@@ -39,30 +39,21 @@ using Sha256Digest = std::array<unsigned char, 32>;
 
 std::optional<Sha256Digest>
 sha256_digest(std::initializer_list<std::string_view> parts) {
-    const auto *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    if (info == nullptr) {
+    const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
+        EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!context ||
+        EVP_DigestInit_ex(context.get(), EVP_sha256(), nullptr) != 1) {
         return std::nullopt;
     }
-
-    mbedtls_md_context_t context;
-    mbedtls_md_init(&context);
-    Sha256Digest digest{};
-    bool failed = mbedtls_md_setup(&context, info, 0) != 0 ||
-                  mbedtls_md_starts(&context) != 0;
     for (const auto part : parts) {
-        if (!failed &&
-            mbedtls_md_update(
-                &context,
-                reinterpret_cast<const unsigned char *>(part.data()),
-                part.size()) != 0) {
-            failed = true;
+        if (EVP_DigestUpdate(context.get(), part.data(), part.size()) != 1) {
+            return std::nullopt;
         }
     }
-    if (!failed && mbedtls_md_finish(&context, digest.data()) != 0) {
-        failed = true;
-    }
-    mbedtls_md_free(&context);
-    if (failed) {
+    Sha256Digest digest{};
+    unsigned int digest_size = 0;
+    if (EVP_DigestFinal_ex(context.get(), digest.data(), &digest_size) != 1 ||
+        digest_size != digest.size()) {
         return std::nullopt;
     }
     return digest;

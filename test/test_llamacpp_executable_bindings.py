@@ -570,6 +570,23 @@ class LlamaCppExecutableBindingTests(unittest.TestCase):
             BOUND_BACKEND_ARGS, effective.get("llamacpp_args", ""), effective
         )
 
+        # Saving a backend is checked against the binding of the model it names.
+        for model_name, status in (
+            (shadowed_unbound, 200),
+            (SHADOWING_BOUND_MODEL, 400),
+            (f"builtin.{SHADOWED_BOUND_BUILTIN}", 400),
+            (SHADOWING_UNBOUND_MODEL, 200),
+        ):
+            response = requests.post(
+                _url(f"/api/v1/models/{model_name}/options"),
+                json={"llamacpp_backend": CONFLICTING_BACKEND, "dry_run": True},
+                headers=_auth_headers(),
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(
+                response.status_code, status, f"{model_name}: {response.text}"
+            )
+
     def test_010_public_name_key_warns_and_binds_nothing(self):
         """A key that is a public name, not a cache key, warns at startup."""
         warning = f"names no known model: '{_bare(PUBLIC_KEY_MODEL)}'"

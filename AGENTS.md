@@ -67,7 +67,7 @@ All core endpoints are registered under **4 path prefixes**:
 
 **Anthropic-compatible endpoint:** `POST /v1/messages` — supports message completion, tool use, and SSE streaming.
 
-**MCP gateway endpoint:** `POST /mcp` — Model Context Protocol (Streamable HTTP transport, spec `2025-06-18`). Single JSON-RPC 2.0 endpoint exposing 5 tools (`lemonade_list_models`, `lemonade_chat`, `lemonade_transcribe_audio`, `lemonade_generate_image`, `lemonade_omni`). GET returns 405.
+**MCP gateway endpoint:** `POST /mcp` — Model Context Protocol (Streamable HTTP transport, spec `2025-06-18`). Exposes a canonical tools/list catalog through one JSON-RPC 2.0 endpoint; keep the detailed tool contract in docs/api/mcp.md.
 
 **WebSocket Realtime API**: OpenAI-compatible Realtime protocol for real-time audio transcription. `/realtime` and `/logs/stream` accept WebSocket upgrades directly on the main HTTP port; a dedicated listener on an OS-assigned port (9000+, exposed via the `websocket_port` field in the `/health` response) also remains for backward compatibility.
 
@@ -77,12 +77,12 @@ Optional API key auth via `LEMONADE_API_KEY` env var (regular API endpoints) or 
 
 ### Desktop & Web App
 
-- **Tauri app** — React 19 + TypeScript in `src/app/`, Rust host in `src/app/src-tauri/`. Uses native OS webview (WebView2 on Windows, WKWebView on macOS, webkit2gtk on Linux). Pure CSS (dark theme), context-based state. Key components: `ChatWindow.tsx`, `ModelManager.tsx`, `DownloadManager.tsx`, `BackendManager.tsx`. Feature panels: LLMChat, ImageGeneration, Transcription, TTS, Embedding, Reranking. The renderer keeps its `window.api` contract via `src/app/src/renderer/tauriShim.ts`, which maps each call to a Tauri `invoke()` or event `listen()`.
-- **Web app** — Browser-only version in `src/web-app/`. Reuses the shared renderer from `src/app/src/` via webpack's `entry`/`template` paths (no OS symlinks); the `BuildWebApp.cmake` script stages both trees side-by-side under `build/web-app-staging/` for the actual webpack build. Built via CMake `BUILD_WEB_APP=ON`. Served at `/app`. A mock `window.api` is injected by the C++ server (`src/cpp/server/server.cpp`) so the shared renderer works unchanged in the browser.
+- **Tauri app** — React 19 + TypeScript in `src/app/`, Rust host in `src/app/src-tauri/`. Uses native OS webview (WebView2 on Windows, WKWebView on macOS, webkit2gtk on Linux). Pure CSS (dark theme). Key components (`src/app/src/components/`): `ChatView.tsx`, `ModelManager.tsx`, `DownloadManager.tsx`, `BackendManager.tsx`. `ChatView.tsx` also handles image generation, transcription, and TTS. The renderer keeps its `window.api` contract via `src/app/src/tauriShim.ts`, which maps each call to a Tauri `invoke()` or event `listen()`.
+- **Web app** — Browser-only version in `src/web-app/`. Reuses the shared renderer from `src/app/src/` via webpack's `entry`/`template` paths (no OS symlinks); the `BuildWebApp.cmake` script stages both trees side-by-side under `build/web-app-staging/` for the actual webpack build. Built via CMake `BUILD_WEB_APP=ON`. Served at `/app`. A mock `window.api` is injected by the C++ server (`src/cpp/server/core/web_ui.cpp`) so the shared renderer works unchanged in the browser.
 
 ### Key Dependencies
 
-**C++ (FetchContent):** cpp-httplib, nlohmann/json, CLI11, libcurl, zstd, libwebsockets, brotli (macOS). Platform SSL: Schannel (Windows), SecureTransport (macOS), OpenSSL (Linux).
+**C++ (FetchContent):** cpp-httplib, nlohmann/json, CLI11, libcurl, zstd, libwebsockets, brotli (macOS). Platform SSL: Schannel (Windows), SecureTransport (macOS), OpenSSL (Linux). OpenSSL 3 is also required on every platform, for cpp-httplib and digest checks.
 
 **Desktop app:** Tauri v2 (Rust), React 19, TypeScript 5.3, Webpack 5, markdown-it, highlight.js, katex. Rust crates: `tauri`, `tauri-plugin-{opener,clipboard-manager,single-instance,deep-link}`, `tokio`, `reqwest`, `serde`.
 
@@ -204,7 +204,7 @@ Pass `DEPENDS` only when the CI build needs targets beyond the `COMMAND` executa
 - Pre-commit hooks: trailing-whitespace, end-of-file-fixer, check-yaml, check-added-large-files
 
 ### TypeScript/React
-- React 19, pure CSS (dark theme), context-based state
+- React 19, pure CSS (dark theme)
 - UI/frontend changes are handled by core maintainers only
 
 ## Key Files
@@ -212,42 +212,46 @@ Pass `DEPENDS` only when the CI build needs targets beyond the `COMMAND` executa
 | File | Purpose |
 |------|---------|
 | `CMakeLists.txt` | Root build config (version, deps, targets) |
-| `src/cpp/server/server.cpp` | HTTP route registration and all handlers |
+| `src/cpp/server/server.cpp` | Server startup and wiring |
+| `src/cpp/server/routes/` | HTTP endpoint handlers, one folder per API family |
+| `src/cpp/server/core/` | HTTP listener, route registration, auth, web app serving |
 | `src/cpp/server/router.cpp` | Request routing and multi-model orchestration |
-| `src/cpp/server/model_manager.cpp` | Model registry, downloads, recipe resolution |
+| `src/cpp/server/model_manager.cpp` | Entry point for the model registry, downloads, recipe resolution |
+| `src/cpp/server/models/` | Model registry, download, and path-resolution code behind `ModelManager` |
 | `src/cpp/include/lemon/wrapped_server.h` | Backend abstract base class |
 | `src/cpp/include/lemon/server_capabilities.h` | Backend capability interfaces |
 | `src/cpp/resources/server_models.json` | Model registry |
 | `src/cpp/resources/backend_versions.json` | Backend version pins |
 | `docs/tools/gen_backend_boilerplate.py` | Regenerates committed artifacts from the C++ backend descriptors. Outputs: the whole of `src/cpp/resources/defaults.json` (per-recipe sections only; global keys stay hand-maintained in that file), and `<!-- BEGIN/END GENERATED -->` regions in `docs/dev/backends-reference.md`, root `README.md`, `docs/guide/cli.md`, `docs/guide/configuration/{README,multi-model,custom-models}.md`, and `docs/assets/models.js`. Don't hand-edit those regions/sections; CI runs `--check` and fails on drift. |
-| `src/cpp/server/anthropic_api.cpp` | Anthropic API compatibility |
-| `src/cpp/server/ollama_api.cpp` | Ollama API compatibility |
+| `docs/tools/gen_model_source_boilerplate.py` | Regenerates the model-source doc regions (`docs/dev/model-registries.md`, the catalog/`--source` regions of `docs/guide/configuration/custom-models.md` and `docs/guide/cli.md`) from the live `GET /internal/model-sources` payload. Facts come from `RegistryDescriptor` and `CatalogDescriptor`; rows whose `CatalogDescriptor.host_specific` is true vary by machine and are never written to a committed page. CI runs `--check` and fails on drift. |
+| `src/cpp/server/routes/anthropic/` | Anthropic API compatibility |
+| `src/cpp/server/routes/ollama/` | Ollama API compatibility |
 | `src/cpp/server/mcp_server.cpp` | MCP gateway (POST /mcp) |
 | `src/cpp/include/lemon/websocket_server.h` | WebSocket Realtime API server |
 | `src/cpp/include/lemon/model_types.h` | Model type and device type enums |
 | `src/cpp/include/lemon/config_file.h` | config.json load/save/migrate |
 | `src/cpp/include/lemon/recipe_options.h` | Per-recipe JSON configuration |
 | `src/cpp/tray/tray_app.cpp` | Tray application UI and logic |
-| `src/app/src/renderer/ModelManager.tsx` | Model management UI |
-| `src/app/src/renderer/ChatWindow.tsx` | Chat interface |
+| `src/app/src/components/ModelManager.tsx` | Model management UI |
+| `src/app/src/components/ChatView.tsx` | Chat interface |
 
 ## Critical Invariants
 
 These MUST be maintained in all changes:
 
-1. **Quad-prefix registration** — Every new endpoint MUST be registered under `/api/v0/`, `/api/v1/`, `/v0/`, AND `/v1/`. Documented exceptions: Ollama (`/api/*` without version prefix), Anthropic (`POST /v1/messages` only), and MCP (`POST /mcp`) — each of those protocols mandates a fixed URL shape that conflicts with the quad-prefix scheme.
-2. **NPU exclusivity** — Exclusive-NPU recipes (`ryzenai-llm`, `whispercpp` on NPU) cannot coexist with conflicting NPU residents. FastFlowLM (`flm`) can coexist with other FLM types (max 1 per FLM type) but not with exclusive-NPU recipes. Exclusivity must not bypass model protection: automatic admission may evict only conflicting residents that are unpinned and idle; a pinned or in-use conflict rejects the incoming load without changing residency. Admission reserves the compatibility slot and complete conflict set before changing residency.
-3. **WrappedServer contract** — New backends MUST implement all core virtual methods: `load()`, `unload()`, `chat_completion()`, `completion()`, `responses()`.
-4. **Subprocess model** — Backends run as subprocesses (llama-server, whisper-server, sd-server, koko, flm, ryzenai-server, moonshine-server). They must NOT run in-process.
-5. **Recipe integrity** — Changes to `server_models.json` must have valid recipes referencing backends in `backend_versions.json`. When adding or updating `vllm` models, also update `src/cpp/resources/vllm_model_config.json` if the model family needs vLLM-specific args such as tool-call parser settings.
-6. **Cross-platform** — Code must compile on Windows (MSVC), Linux (GCC/Clang), macOS (AppleClang). Platform-specific code must use `#ifdef` guards.
-7. **No hardcoded paths** — Use path utilities. Windows/Linux/macOS paths differ.
-8. **Thread safety** — Router serves concurrent HTTP requests. Shared state must be properly guarded.
-9. **Ollama compatibility** — Changes to model listing or management must not break `/api/*` Ollama endpoints.
-10. **API key passthrough** — When `LEMONADE_API_KEY` is set, all API routes must enforce authentication.
-11. **Many-clients-one-server topology** — A single `lemond` can be driven by multiple desktop/tray/CLI clients, potentially on different machines. Per-client UI state (layout, zoom, view selection, the client's own base URL and API key) MUST live locally in the client, never in `lemond`. Do not move `app_settings.json` behind an HTTP endpoint. **Shared infrastructure config** (cloud provider URLs, backend version pins) lives in `lemond`'s `config.json` so it's visible to every client and to the CLI. **Cloud API keys** specifically MUST NOT be written to disk: they live in `LEMONADE_<PROVIDER>_API_KEY` env vars (persistent) or in `lemond`'s process memory via `POST /v1/cloud/auth` (ephemeral, dies on restart).
-12. **Web-app dependencies constrained by Debian native packaging** — `src/web-app/package.json` is kept separate from `src/app/package.json` because the native Debian package (`lemonade-server` .deb) must build using only npm modules available in Debian's `/usr/share/nodejs` (see `USE_SYSTEM_NODEJS_MODULES` in `src/web-app/webpack.config.js`). The old Electron app depended on packages Debian does not ship. Do NOT consolidate the two `package.json` files — the split is required for reproducible distro packaging.
-13. **Desktop app is on-demand; `lemond` runs independently** — On Windows, `LemonadeServer.exe` (which embeds `lemond` + tray icon) is the always-on process, auto-started via the Windows startup folder. The Tauri desktop app (`lemonade-app.exe`) is opened on demand when the user wants the UI and must not be added to startup. The desktop app must not embed or manage `lemond`'s lifecycle — it discovers the already-running server (UDP beacon for local, explicit base URL for remote) and speaks to it over HTTP.
+1. **Many-clients-one-server topology** — A single `lemond` can be driven by multiple desktop/tray/CLI clients, potentially on different machines. Per-client UI state (layout, zoom, view selection, the client's own base URL and API key) MUST live locally in the client, never in `lemond`. Do not move `app_settings.json` behind an HTTP endpoint. **Shared infrastructure config** (cloud provider URLs, backend version pins) lives in `lemond`'s `config.json` so it's visible to every client and to the CLI. **Cloud API keys** specifically MUST NOT be written to disk: they live in `LEMONADE_<PROVIDER>_API_KEY` env vars (persistent) or in `lemond`'s process memory via `POST /v1/cloud/auth` (ephemeral, dies on restart).
+2. **API key passthrough** — When `LEMONADE_API_KEY` is set, all API routes must enforce authentication.
+3. **Subprocess model** — Backends run as subprocesses (llama-server, whisper-server, sd-server, koko, flm, ryzenai-server, moonshine-server). They must NOT run in-process.
+4. **Recipe integrity** — Changes to `server_models.json` must have valid recipes referencing backends in `backend_versions.json`.
+5. **Cross-platform** — Code must compile on Windows (MSVC), Linux (GCC/Clang), macOS (AppleClang). Platform-specific code must use `#ifdef` guards.
+6. **No hardcoded paths** — Use path utilities. Windows/Linux/macOS paths differ.
+7. **Thread safety** — Router serves concurrent HTTP requests. Shared state must be properly guarded.
+8. **Web-app dependencies constrained by Debian native packaging** — `src/web-app/package.json` is kept separate from `src/app/package.json` because the native Debian package (`lemonade-server` .deb) must build using only npm modules available in Debian's `/usr/share/nodejs` (see `USE_SYSTEM_NODEJS_MODULES` in `src/web-app/webpack.config.js`). The old Electron app depended on packages Debian does not ship. Do NOT consolidate the two `package.json` files — the split is required for reproducible distro packaging.
+9. **Desktop app is on-demand; `lemond` runs independently** — On Windows, `LemonadeServer.exe` (which embeds `lemond` + tray icon) is the always-on process, auto-started via the Windows startup folder. The Tauri desktop app (`lemonade-app.exe`) is opened on demand when the user wants the UI and must not be added to startup. The desktop app must not embed or manage `lemond`'s lifecycle — it discovers the already-running server (UDP beacon for local, explicit base URL for remote) and speaks to it over HTTP.
+10. **Client disconnect non-blocking guarantee (OpenAI non-streaming)** — Unrecoverable client socket disconnects or timeouts during OpenAI-compatible non-streaming inference (`chat/completions`, `completions`, `responses`; prefill or token generation) MUST trigger non-blocking upstream HTTP transfer aborts to the backend process without re-entering `Router` mutex scopes or triggering nuclear model reloads. Not currently covered: non-streaming paths through the Anthropic/Ollama/MCP gateways and streaming Omni (which runs inside the SSE content-provider after the handler scope ends).
+11. **NPU exclusivity** — Exclusive-NPU recipes (`ryzenai-llm`, `whispercpp` on NPU) cannot coexist with conflicting NPU residents. FastFlowLM (`flm`) can coexist with other FLM types (max 1 per FLM type) but not with exclusive-NPU recipes. Exclusivity must not bypass model protection: automatic admission may evict only conflicting residents that are unpinned and idle; a pinned or in-use conflict rejects the incoming load without changing residency. Admission reserves the compatibility slot and complete conflict set before changing residency.
+12. **WrappedServer contract** — New backends MUST implement all core virtual methods: `load()`, `unload()`, `chat_completion()`, `completion()`, `responses()`.
+13. **Ollama compatibility** — Changes to model listing or management must not break `/api/*` Ollama endpoints.
 
 ## Contributing
 

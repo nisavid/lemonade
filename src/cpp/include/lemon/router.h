@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
@@ -15,15 +17,17 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <nlohmann/json.hpp>
 #include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include "backend_manager.h"
 #include "gpu_memory_planner.h"
 #include "gpu_memory_selection.h"
-#include "wrapped_server.h"
+#include "lemon/live_throughput.h"
+#include "lemon/model_manager_types.h"
 #include "model_residency.h"
-#include "model_manager.h"
-#include "backend_manager.h"
 #include "runtime_config.h"
+#include "wrapped_server.h"
 
 // 5 seconds is generous enough for inference to complete but prevents
 // indefinite blocking if a backend is stuck.
@@ -127,10 +131,28 @@ class SuspendInhibitor;
 
 class Router {
 public:
+    class RoutingHelperLease {
+    public:
+        RoutingHelperLease() = default;
+        ~RoutingHelperLease();
+        RoutingHelperLease(const RoutingHelperLease&) = delete;
+        RoutingHelperLease& operator=(const RoutingHelperLease&) = delete;
+        RoutingHelperLease(RoutingHelperLease&& other) noexcept;
+        RoutingHelperLease& operator=(RoutingHelperLease&& other) noexcept;
+
+    private:
+        friend class Router;
+        RoutingHelperLease(Router* router, std::set<std::string> model_names);
+        void reset() noexcept;
+
+        Router* router_ = nullptr;
+        std::set<std::string> model_names_;
+    };
+
     friend class EvictionEngine;
-    // Test-only access to routing-helper reconciliation internals (inject stub
-    // servers, seed the needed set, drive prune). Defined in the test binary.
+    // Test-only access to router internals (inject stub servers, drive prune/unload).
     friend struct RoutingHelperTestHook;
+    friend struct LoomRouterTestHook;
     friend struct RouterModelLifecycleTestHook;
     friend struct LlamaCppExecutableBindingTestHook;
     friend struct ProfilingTransactionTestHook;
@@ -279,23 +301,30 @@ public:
 
     // Keep the preparation alive across registry lookup and artifact download.
     // A same-model mutation waits for that lease, and load_prepared_model
-    // consumes it before the backend can publish.
+    // consumes it before the backend can publish. A set `cancel` stops the wait
+    // for another load with "load cancelled"; that load goes on.
     [[nodiscard]] PreparedModelLoad prepare_model_load(
         const std::string& model_name,
         LoadPurpose load_purpose,
         ExistingModelPolicy existing_model_policy =
             ExistingModelPolicy::ReuseExisting,
         RecoveryResidencyPolicy recovery_residency_policy =
-            RecoveryResidencyPolicy::ApplyRequested);
+            RecoveryResidencyPolicy::ApplyRequested,
+        std::atomic<bool>* cancel = nullptr);
 
     void abandon_prepared_model_load(PreparedModelLoad preparation);
+
+    // Keep transient policy helpers eligible for residency while an ad-hoc
+    // policy is being evaluated. The lease releases them when evaluation ends.
+    RoutingHelperLease lease_transient_routing_helpers(
+        const std::vector<std::string>& model_names);
 
     // Record the authoritative set of routing-helper models the active policies
     // need resident (the union across all active policies, as policy-authored
     // names — resolved internally), then reclaim any live helper no longer in
-    // it. The set is published immediately so a helper still mid-load validates
-    // against it at load-completion (see load_prepared_model), making reconciliation
-    // durable rather than a one-time snapshot; only the eviction pass is deferred
+    // it. The registered-policy set is published immediately so a helper still
+    // mid-load validates against it at load-completion (see load_prepared_model),
+    // making reconciliation durable rather than a one-time snapshot; only the eviction pass is deferred
     // to a safe point. Pinned and busy helpers are left resident; a busy helper
     // is marked pending-stale and reclaimed the moment its last request releases
     // (see WrappedServer::release_inference), or by a later reconcile.
@@ -304,7 +333,19 @@ public:
     void reconcile_routing_helpers(const std::set<std::string>& needed_helper_models,
                                    uint64_t generation);
 
+    static bool should_reload_for_option_change(const WrappedServer& existing,
+                                                const RecipeOptions& requested_options,
+                                                const std::string& recipe);
+    static bool should_reload_for_option_change(const WrappedServer& existing,
+                                                json existing_opts,
+                                                const RecipeOptions& requested_options,
+                                                json requested_opts,
+                                                const std::string& recipe);
+
     void unload_model(const std::string& model_name = "");  // Empty = unload all
+    // Unload every model running on a backend that is about to be removed,
+    // pinned and busy models included: their files are going away.
+    void unload_models_for_backend(const std::string& recipe, const std::string& backend);
     // Unload a pinned model and reload it on its updated files through normal
     // admission, which may refuse it. Returns false, leaving the model
     // untouched, when it is not loaded and pinned.
@@ -358,6 +399,7 @@ public:
     json embeddings(const json& request);
     json reranking(const json& request);
     json classify(const json& request);
+    nlohmann::ordered_json systemone(const nlohmann::ordered_json& request);
     json get_slots();
     json slots_action(int slot_id, const std::string& action, const json& request_body);
     json tokenize(const json& request);
@@ -370,9 +412,11 @@ public:
     AudioFormatMetadata audio_speech_format_metadata(
         const std::string& model_name, const std::string& response_format);
 
-    json image_generations(const json& request);
-    json image_edits(const json& request);
-    json image_variations(const json& request);
+    json image_generations(const json& request, std::atomic<bool>* cancel = nullptr);
+    json video_generations(const json& request, std::atomic<bool>* cancel = nullptr,
+                           const IVideoServer::ProgressFn& progress = {});
+    json image_edits(const json& request, std::atomic<bool>* cancel = nullptr);
+    json image_variations(const json& request, std::atomic<bool>* cancel = nullptr);
 
     void audio_generations(const json& request, httplib::DataSink& sink);
     std::vector<std::string> audio_generation_supported_formats(const std::string& model_name);
@@ -419,6 +463,8 @@ public:
     // Registry lookup for seams that need ModelInfo without owning ModelManager
     // (e.g. routing CostServices). Returns nullopt when the name is unknown.
     std::optional<ModelInfo> try_get_model_info(const std::string& model_name) const;
+    // ModelManager::models_generation(), for caches keyed on registry contents.
+    std::uint64_t models_generation() const;
 
     // Test hooks
     void simulate_vram_pressure(double pct);
@@ -455,10 +501,13 @@ private:
     std::function<double()> gpu_memory_sampler_;
     std::function<double(DeviceType, GpuMemoryVendor, const std::string&)>
         available_memory_sampler_;
+    // Replaces the capacity read from the system inventory when set.
+    std::function<double()> total_gpu_capacity_sampler_;
 
     mutable std::mutex telemetry_mutex_;
     Telemetry aggregate_telemetry_;
     std::map<std::string, ModelTelemetryRecord> telemetry_by_model_;
+    LiveThroughput live_throughput_;
 
     uint64_t routing_decisions_total_ = 0;
     uint64_t routing_switches_total_ = 0;
@@ -474,11 +523,12 @@ private:
     bool all_model_mutation_active_ = false;
     std::condition_variable load_cv_;            // Signals when load completes
 
-    // Canonicalized routing-helper models the active policies need resident.
-    // Guarded by load_mutex_; the authoritative snapshot a freshly loaded helper
-    // validates itself against and a prune pass reclaims against.
+    // Canonicalized helpers required by registered policies, transient leases,
+    // and their union. Guarded by load_mutex_; new loads and pruning use the union.
+    std::set<std::string> active_policy_helper_models_;
+    std::map<std::string, std::size_t> transient_helper_refcounts_;
     std::set<std::string> needed_helper_models_;
-    // Highest policy-notification generation applied to needed_helper_models_.
+    // Highest policy-notification generation applied to active_policy_helper_models_.
     // Guarded by load_mutex_; an out-of-order (older) reconcile is ignored.
     uint64_t last_reconcile_generation_ = 0;
     // Set during ~Router (under load_mutex_) so a reclaim task waiting for the
@@ -496,23 +546,31 @@ private:
         std::optional<std::chrono::steady_clock::time_point> deadline);
     ExclusiveAcquireResult try_begin_exclusive_impl(
         ExclusiveRequest& request, std::atomic<bool>* cancel);
+    // Returns false when `cancel` was set before the predicate held, so a
+    // canceled caller stops waiting for another client's load; that load is not
+    // affected.
     template <typename Predicate>
-    void wait_for_load_state(std::unique_lock<std::mutex>& lock,
-                             Predicate predicate) {
+    bool wait_for_load_state(std::unique_lock<std::mutex>& lock,
+                             Predicate predicate,
+                             std::atomic<bool>* cancel = nullptr) {
         // Timed retries are required while lock-free cancellation can clear a
-        // pending generation between predicate evaluation and a CV wait.
+        // pending generation between predicate evaluation and a CV wait, or set
+        // the caller's own cancel flag.
         while (true) {
             const auto pending_before = exclusive_pending_generation_.load(
                 std::memory_order_acquire);
             if (predicate()) {
-                return;
+                return true;
+            }
+            if (cancel && cancel->load()) {
+                return false;
             }
             const auto pending_after = exclusive_pending_generation_.load(
                 std::memory_order_acquire);
             if (pending_before != pending_after) {
                 continue;
             }
-            if (pending_after != 0) {
+            if (pending_after != 0 || cancel) {
                 load_cv_.wait_for(lock, std::chrono::milliseconds(25));
             } else {
                 load_cv_.wait(lock);
@@ -553,7 +611,8 @@ private:
         const std::string& model_name,
         LoadPurpose load_purpose,
         ExistingModelPolicy existing_model_policy,
-        RecoveryResidencyPolicy recovery_residency_policy);
+        RecoveryResidencyPolicy recovery_residency_policy,
+        std::atomic<bool>* cancel = nullptr);
     void load_model_impl(
         PreparedModelLoad& preparation,
         const ModelInfo& model_info,
@@ -594,27 +653,26 @@ private:
     // reconcile_routing_helpers so the set is visible to a mid-load helper's
     // load-completion validation even while is_loading_ is still true.
     void apply_routing_helper_reconcile(std::set<std::string> needed, uint64_t generation);
-    // Evict idle, unpinned routing helpers whose model is not in
-    // needed_helper_models_. A busy not-needed helper is marked pending-stale so
-    // it self-reclaims on its final release instead of blocking this pass on an
-    // eviction timeout. Caller holds load_mutex_.
+    RoutingHelperLease lease_transient_routing_helpers_canonical(
+        std::set<std::string> canonical_models);
+    void rebuild_needed_helper_models_locked();
+    void release_transient_routing_helpers(
+        const std::set<std::string>& model_names) noexcept;
+    // Reclaim stale helpers without waiting for busy backends. Caller holds load_mutex_.
     void prune_stale_routing_helpers_locked();
     // Shared decision for a live routing helper (caller holds load_mutex_): if it
     // is still needed or pinned, cancel any pending reclaim and return false; if
     // it is stale but busy, arm the release-triggered reclaim and return false;
     // if it is stale and idle, return true so the caller evicts it now.
     bool reclaim_or_defer_helper_locked(WrappedServer* server);
-    // Whether a routing-helper model is still referenced by an active policy
-    // (present in needed_helper_models_). The single source of truth for the
-    // needed-set membership test. Caller holds load_mutex_.
     bool is_needed_helper_locked(const std::string& canonical_model_name) const;
-    // Whether a routing helper of the given residency/pin state is no longer
-    // referenced by any active policy (absent from needed_helper_models_). Non
-    // routing-helper and pinned models are never considered stale. Caller holds
-    // load_mutex_.
+    // Non-helper and pinned models are never stale. Caller holds load_mutex_.
     bool routing_helper_no_longer_needed(const std::string& canonical_model_name,
                                          ResidencyClass requested_residency_class,
                                          bool pinned) const;
+    bool should_skip_nuclear_retry_for_transient_helper_locked(
+        const std::string& canonical_model_name,
+        ResidencyClass requested_residency_class) const;
     // Release-triggered reclaim: unload a pending-stale routing helper once its
     // last request drains. Looks the server up by name (never a captured raw
     // pointer) and re-validates staleness under load_mutex_. Waits for the
@@ -652,6 +710,12 @@ private:
 
     template<typename Func>
     auto execute_inference(const json& request, Func&& inference_func) -> decltype(inference_func(nullptr));
+
+    // One classifier call with its telemetry span. `report_usage` adds the
+    // prompt token count; label scores are never reported.
+    nlohmann::ordered_json classifier_inference(
+        const json& request, const std::string& operation, bool report_usage,
+        const std::function<nlohmann::ordered_json(WrappedServer*)>& call);
 
     template<typename Func>
     void execute_streaming(const std::string& request_body, httplib::DataSink& sink, Func&& streaming_func, std::shared_ptr<telemetry::InferenceSpan> span = nullptr);

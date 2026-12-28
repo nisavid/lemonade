@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,7 @@ def shutdown_existing_server():
             break
 
 
-def start_server(env_overrides=None):
+def start_server(env_overrides=None, binary=None):
     """Start lemond with given env overrides in isolated temp cache and config dirs.
 
     Returns (subprocess.Popen, cache_dir, config_dir).
@@ -76,7 +77,7 @@ def start_server(env_overrides=None):
         env.update(env_overrides)
 
     proc = subprocess.Popen(
-        [_lemond_binary, cache_dir, config_dir],
+        [binary or _lemond_binary, cache_dir, config_dir],
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -457,6 +458,49 @@ class TestDefaults(unittest.TestCase):
 
     def test_default_extra_models_dir(self):
         self.assertEqual(self.snapshot["extra_models_dir"], "")
+
+
+# ---------------------------------------------------------------------------
+# Test: distribution defaults beside the installed binary
+# ---------------------------------------------------------------------------
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux packages only")
+class TestDistributionDefaults(unittest.TestCase):
+    """<prefix>/bin/lemond reads <prefix>/share/lemonade/defaults.json."""
+
+    proc = None
+
+    @classmethod
+    def setUpClass(cls):
+        cls.prefix = tempfile.mkdtemp(prefix="lemon_prefix_")
+        cls.addClassCleanup(shutil.rmtree, cls.prefix, ignore_errors=True)
+        bin_dir = os.path.join(cls.prefix, "bin")
+        share_dir = os.path.join(cls.prefix, "share", "lemonade")
+        os.makedirs(bin_dir)
+        os.makedirs(share_dir)
+        binary = shutil.copy2(_lemond_binary, bin_dir)
+        resources = os.path.join(
+            os.path.dirname(os.path.abspath(_lemond_binary)), "resources"
+        )
+        if os.path.isdir(resources):
+            os.symlink(resources, os.path.join(bin_dir, "resources"))
+        with open(os.path.join(share_dir, "defaults.json"), "w") as f:
+            json.dump({"global_timeout": 777}, f)
+        cls.proc, cls.cache_dir, cls.config_dir = start_server(binary=binary)
+        wait_for_server(port=PORT)
+        cls.snapshot = get_config()
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.proc:
+            stop_server(cls.proc)
+
+    def test_packaged_default_applies(self):
+        self.assertEqual(self.snapshot["global_timeout"], 777)
+
+    def test_other_defaults_stay(self):
+        self.assertEqual(self.snapshot["max_loaded_models"], 1)
 
 
 # ---------------------------------------------------------------------------

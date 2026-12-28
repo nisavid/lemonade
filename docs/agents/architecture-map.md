@@ -13,7 +13,7 @@ This file captures implementation landmarks that are useful before changing Lemo
 
 ## Server Core
 
-- `src/cpp/server/server.cpp` registers HTTP routes, serves the web app, applies auth, and owns endpoint handlers.
+- `src/cpp/server/server.cpp` starts the server and wires it together. Endpoint handlers live in `src/cpp/server/routes/`, one folder per API family, and share logic in `src/cpp/server/services/`. In `src/cpp/server/core/`, `route_registry.cpp` registers the routes, `request_middleware.cpp` applies auth, and `web_ui.cpp` serves the web app.
 - Core API endpoints are registered under `/api/v0/`, `/api/v1/`, `/v0/`, and `/v1/`.
 - Ollama-compatible routes live under `/api/` without the Lemonade/OpenAI version prefix.
 - Internal endpoints live under `/internal/`: `shutdown`, `set`, `config`, and `cleanup-cache`. They are loopback-restricted admin/local lifecycle, configuration, and cache-management APIs, not OpenAI-compatible routes.
@@ -23,7 +23,7 @@ This file captures implementation landmarks that are useful before changing Lemo
 
 - `Router` (`src/cpp/server/router.cpp`) selects loaded servers, applies model-type LRU, enforces NPU constraints, and forwards inference.
 - `WrappedServer` (`src/cpp/include/lemon/wrapped_server.h`) is the in-process abstraction for one backend subprocess.
-- `ModelManager` (`src/cpp/server/model_manager.cpp`) loads built-in and user registries, resolves paths, registers user models, discovers extra GGUF models, and downloads artifacts.
+- `ModelManager` (`src/cpp/server/model_manager.cpp`) is the entry point for built-in and user registries, path resolution, user-model registration, extra GGUF model discovery, and artifact downloads. The code for most of these lives in `src/cpp/server/models/`.
 - `server_models.json` is the built-in model registry.
 - `backend_versions.json` pins downloadable backend artifact versions.
 - `recipe_options.json` stores per-model runtime options in the Lemonade cache.
@@ -129,8 +129,8 @@ This file captures implementation landmarks that are useful before changing Lemo
 
 ## Frontend Split
 
-- `src/app/src/renderer/` is the shared React renderer.
-- The Tauri desktop app uses `src/app/src-tauri/` and installs `window.api` through `tauriShim.ts`.
+- `src/app/src/` is the shared React renderer.
+- The Tauri desktop app uses `src/app/src-tauri/` and installs `window.api` through `src/app/src/tauriShim.ts`.
 - The browser web app in `src/web-app/` reuses the shared renderer with a separate package/dependency tree.
 - Do not consolidate `src/app/package.json` and `src/web-app/package.json`; the split supports Debian native packaging with system Node modules.
 
@@ -146,7 +146,7 @@ This file captures implementation landmarks that are useful before changing Lemo
 ## OmniRouter
 
 - `docs/dev/omni-router.md` explains the upstream design intent.
-- `src/app/src/renderer/utils/toolDefinitions.json` is the canonical local source for tool definitions.
+- `src/app/src/tools/toolDefinitions.json` is the canonical local source for tool definitions.
 - Collections are virtual multi-model entries. They are hidden from the default `/v1/models` response and surfaced through `?show_all=true` for the app.
 
 ## Before Changing Architecture

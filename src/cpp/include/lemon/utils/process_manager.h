@@ -14,6 +14,12 @@ namespace utils {
 // Returns true to continue, false to kill the process
 using OutputLineCallback = std::function<bool(const std::string& line)>;
 
+enum class ProcessLineLevel { Drop, Debug, Info, Warning, Error };
+
+// Picks the log level of each line of filtered child output. Every output
+// stream is read with its own copy, so a classifier may keep per-stream state.
+using ProcessLineClassifier = std::function<ProcessLineLevel(const std::string& line)>;
+
 class ProcessManager {
 public:
     static ProcessHandle start_process(
@@ -22,7 +28,8 @@ public:
         const std::string& working_dir = "",
         bool inherit_output = false,
         bool filter_health_logs = false,
-        const std::vector<std::pair<std::string, std::string>>& env_vars = {});
+        const std::vector<std::pair<std::string, std::string>>& env_vars = {},
+        const ProcessLineClassifier& classify_line = {});
 
     static ProcessContainmentPrepareResult prepare_process_containment(
         const ProcessContainmentRequest &request,
@@ -58,7 +65,8 @@ public:
         OutputLineCallback on_line,
         const std::string& working_dir = "",
         int timeout_seconds = -1,
-        bool capture_stderr = true);
+        bool capture_stderr = true,
+        const std::vector<std::pair<std::string, std::string>>& env_vars = {});
 
     static void stop_process(ProcessHandle handle);
 

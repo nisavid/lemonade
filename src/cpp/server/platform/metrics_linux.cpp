@@ -1,20 +1,136 @@
 #include <lemon/amdxdna_accel.h>
 #include <lemon/system_metrics_platform.h>
 
+#include "amd_gpu_type.h"
+#include "nvidia_metrics.h"
+
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <libdrm/drm.h>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 
 namespace lemon {
+
+namespace {
+
+bool read_sysfs_u64(const fs::path& path, uint64_t& result) {
+    std::ifstream file(path);
+    return file.is_open() && static_cast<bool>(file >> result);
+}
+
+struct CachedAmdGpuInfo {
+    bool shared = false;
+    bool confirmed = false;
+    std::string marketing_name;
+    std::chrono::steady_clock::time_point retry_after{};
+};
+
+CachedAmdGpuInfo amd_static_info(const fs::path& card_path,
+                                 const std::string& id) {
+    static std::mutex mutex;
+    static std::map<std::string, CachedAmdGpuInfo> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto& value = cache[id];
+    const auto now = std::chrono::steady_clock::now();
+    // Retry inconclusive probes occasionally; never freeze a sandbox guess.
+    if (!value.confirmed && now >= value.retry_after) {
+        value.shared = gpu_metrics_detail::is_amd_apu(
+            card_path, &value.marketing_name, true, &value.confirmed);
+        value.retry_after = now + std::chrono::seconds(30);
+    }
+    return value;
+}
+
+std::vector<GpuDeviceMetrics> query_amd_gpu_metrics() {
+    std::vector<GpuDeviceMetrics> devices;
+    try {
+        const fs::path drm_path = "/sys/class/drm";
+        if (!fs::is_directory(drm_path)) return devices;
+        // First-poll order must not depend on unspecified directory iteration.
+        // Use numeric DRM card order (card2 before card10) for AMD devices.
+        std::vector<fs::directory_entry> cards;
+        for (const auto& entry : fs::directory_iterator(drm_path)) {
+            const std::string card = entry.path().filename().string();
+            if (card.size() <= 4 || card.rfind("card", 0) != 0 ||
+                !std::all_of(card.begin() + 4, card.end(),
+                             [](char c) { return c >= '0' && c <= '9'; }))
+                continue;
+            cards.push_back(entry);
+        }
+        std::sort(cards.begin(), cards.end(), [](const auto& a, const auto& b) {
+            const auto ai = a.path().filename().string().substr(4);
+            const auto bi = b.path().filename().string().substr(4);
+            return ai.size() != bi.size() ? ai.size() < bi.size() : ai < bi;
+        });
+        for (const auto& entry : cards) {
+            const std::string card = entry.path().filename().string();
+            const fs::path device_path = entry.path() / "device";
+            std::ifstream vendor_file(device_path / "vendor");
+            std::string vendor;
+            if (!std::getline(vendor_file, vendor) || vendor != "0x1002")
+                continue;
+
+            GpuDeviceMetrics gpu;
+            std::error_code ec;
+            const auto canonical = fs::canonical(device_path, ec);
+            gpu.id = "amd:" + (ec ? "drm:" + card : canonical.filename().string());
+            gpu.vendor = "amd";
+            gpu.name = "AMD GPU (" + card + ")";
+            const auto static_info = amd_static_info(entry.path(), gpu.id);
+            const bool shared = static_info.shared;
+            if (!static_info.marketing_name.empty())
+                gpu.name = static_info.marketing_name;
+            gpu.memory_type = shared ? "shared" : "dedicated";
+            std::ifstream usage_file(device_path / "gpu_busy_percent");
+            double usage = -1.0;
+            if (usage_file >> usage) gpu.gpu_percent = usage;
+
+            uint64_t vram_total = 0, vram_used = 0;
+            uint64_t gtt_total = 0, gtt_used = 0;
+            const bool has_vram_total = read_sysfs_u64(
+                device_path / "mem_info_vram_total", vram_total);
+            const bool has_vram_used = read_sysfs_u64(
+                device_path / "mem_info_vram_used", vram_used);
+            const bool has_gtt_total = read_sysfs_u64(
+                device_path / "mem_info_gtt_total", gtt_total);
+            const bool has_gtt_used = read_sysfs_u64(
+                device_path / "mem_info_gtt_used", gtt_used);
+
+            if (shared) {
+                if (has_vram_total && has_gtt_total)
+                    gpu.memory_total_gb = static_cast<double>(vram_total + gtt_total)
+                        / BYTES_PER_GIB;
+                if (has_vram_used && has_gtt_used)
+                    gpu.memory_used_gb = static_cast<double>(vram_used + gtt_used)
+                        / BYTES_PER_GIB;
+            } else {
+                if (has_vram_total)
+                    gpu.memory_total_gb = static_cast<double>(vram_total) / BYTES_PER_GIB;
+                if (has_vram_used)
+                    gpu.memory_used_gb = static_cast<double>(vram_used) / BYTES_PER_GIB;
+            }
+            devices.push_back(std::move(gpu));
+        }
+    } catch (const fs::filesystem_error&) {
+        // A card disappearing during enumeration is handled by the tracker.
+    }
+    return devices;
+}
+
+} // namespace
 
 double aggregate_linux_gpu_memory_usage_gb(
     const std::vector<LinuxGpuMemoryUsageSample>& samples,
@@ -109,44 +225,36 @@ public:
         return std::round(used_gb * 10.0) / 10.0;
     }
 
-    double get_gpu_usage() override {
-        try {
-            std::string drm_path = "/sys/class/drm";
-
-            if (!fs::exists(drm_path)) {
-                return -1.0;
+    double get_memory_total_gb() override {
+        std::ifstream meminfo("/proc/meminfo");
+        std::string line;
+        long long total_kb = 0;
+        while (std::getline(meminfo, line)) {
+            if (line.find("MemTotal:") == 0) {
+                sscanf(line.c_str(), "MemTotal: %lld kB", &total_kb);
+                break;
             }
-
-            double highest_usage = -1.0;
-
-            for (const auto& entry : fs::directory_iterator(drm_path)) {
-                std::string card_name = entry.path().filename().string();
-                if (card_name.find("card") != 0 || card_name.find("-") != std::string::npos) {
-                    continue;
-                }
-
-                std::string busy_path = entry.path().string() + "/device/gpu_busy_percent";
-                std::ifstream busy_file(busy_path);
-                if (busy_file.is_open()) {
-                    double usage;
-                    busy_file >> usage;
-                    busy_file.close();
-                    if (usage > highest_usage) {
-                        highest_usage = usage;
-                    }
-                }
-            }
-
-            return highest_usage;
-        } catch (...) {
-            return -1.0;
         }
+        return total_kb / (1024.0 * 1024.0);
+    }
+
+    double get_gpu_usage() override {
+        return get_system_gpu_metrics().gpu_percent;
     }
 
     double get_vram_usage_gb() override {
-        return get_vram_usage_gb(false);
+        return get_system_gpu_metrics().vram_used_gb;
     }
 
+    SystemGpuMetrics get_system_gpu_metrics() override {
+        auto devices = query_amd_gpu_metrics();
+        auto nvidia = query_nvidia_gpu_metrics();
+        devices.insert(devices.end(), nvidia.begin(), nvidia.end());
+        return gpu_tracker_.update(devices);
+    }
+
+    // Memory in use on every AMD GPU together, for the GPU memory budget. The
+    // no-argument form reports the primary GPU alone.
     double get_vram_usage_gb(bool enable_discrete_gpu_gtt) override {
         try {
             std::string drm_path = "/sys/class/drm";
@@ -266,6 +374,8 @@ public:
             return -1.0;
         }
     }
+private:
+    GpuMetricsTracker gpu_tracker_;
 };
 
 std::unique_ptr<SystemMetricsPlatform> create_metrics_platform() {

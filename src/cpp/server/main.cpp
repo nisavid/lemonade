@@ -11,11 +11,14 @@
 #include <lemon/utils/path_utils.h>
 #include <lemon/version.h>
 #include "telemetry.h"
+#include "usage_log.h"
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <string>
 #include <thread>
 
 #if defined(__GLIBC__)
@@ -26,6 +29,22 @@
 
 #ifndef _WIN32
 #include <unistd.h>
+void start_parent_watchdog(int fd) {
+    if (fd >= 0) {
+        // Blocks until the parent dies and the OS closes the pipe write end.
+        std::thread([fd]() {
+            char buf;
+            ssize_t res;
+            do {
+                res = read(fd, &buf, 1);
+            } while (res < 0 && errno == EINTR);
+            if (res <= 0) {
+                std::cerr << "[Watchdog] Parent process died or closed pipe. Shutting down." << std::endl;
+                std::raise(SIGTERM);
+            }
+        }).detach();
+    }
+}
 #endif
 
 using namespace lemon;
@@ -142,6 +161,10 @@ int main(int argc, char** argv) {
 
         auto cli_config = parser.get_config();
 
+#ifndef _WIN32
+        start_parent_watchdog(cli_config.watchdog_fd);
+#endif
+
         // Initialize logging early with INFO so config loading messages are captured
         {
             auto early_filter = AixLog::Filter(AixLog::Severity::info);
@@ -185,6 +208,7 @@ int main(int argc, char** argv) {
         configure_application_logging(config->log_level(), LoggingMode::direct_server, rot_cfg);
 
         utils::set_models_dir(config->models_dir());
+        usage::start();
 
         backends::llamacpp::install_executable_bindings(cli_config.config_dir);
 
