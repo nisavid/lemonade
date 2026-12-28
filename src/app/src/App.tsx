@@ -1036,6 +1036,18 @@ const App: React.FC = () => {
             aria-label={status === 'connected' ? t('Connected') : status === 'connecting' ? t('Connecting…') : t('Offline')}
             title={status === 'connected' ? t('Connected') : status === 'connecting' ? t('Connecting…') : t('Offline')}
           />
+          {status === 'disconnected' && serverModelState.error && (
+            <button
+              type="button"
+              className="titlebar__offline"
+              data-tauri-drag-region="false"
+              onClick={() => navigateToRoute({ view: 'connect', section: 'server' })}
+              aria-label={`${t('Offline')}: ${t('Open connection settings')}`}
+              title={t('Open connection settings')}
+            >
+              {t('Offline')}
+            </button>
+          )}
         </div>
 
         <nav className="titlebar__nav" data-tauri-drag-region="false" aria-label={t('Primary')}>
@@ -1331,6 +1343,7 @@ const App: React.FC = () => {
                 <ConnectView
                   status={status}
                   isActive={view === 'connect'}
+                  isDesktop={isDesktop}
                   activeSection={
                     route.view === 'connect'
                       ? route.section

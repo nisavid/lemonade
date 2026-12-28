@@ -20,7 +20,7 @@ When building from source, configure and build the repository first. Start the b
 - **macOS source build:** start the built `lemond`, then launch the built `lemonade-app.app`. An installed build can instead be opened from Applications.
 - **Linux source build or browser:** start the built `lemond`, then open `http://127.0.0.1:13305`. The GUI is served at `/app`; `/web-app` remains available as a backward-compatible URL.
 
-The desktop app uses a saved endpoint when one exists and can discover a local server through Lemonade's UDP beacon. For a browser build served by `lemond`, use the server origin.
+The desktop app uses a saved endpoint, or `http://127.0.0.1:13305` when none is saved. For another port, enter the server URL in **Settings > Server**, and enter it again if the port changes. The browser build served by `lemond` uses the page's address, so it works on any port.
 
 The status dot beside the Lemonade name is green when the configured server is reachable. If it is gray, open **Settings > Server** and check the endpoint and API key.
 

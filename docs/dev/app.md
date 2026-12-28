@@ -7,10 +7,10 @@ Tauri uses WebView2 on Windows, WKWebView on macOS, and webkit2gtk on Linux. It 
 ## State and responsibilities
 
 - **Server (`lemond`):** downloaded and loaded models, backends, custom model definitions, persistent model load settings, and server configuration.
-- **Desktop host:** native window features, deep links (`lemonade://`), local server discovery via UDP beacon, and host settings such as the saved server endpoint and an API key when the user elects to remember it. The Rust host handles `app_settings.json` through `src-tauri/src/settings.rs`.
+- **Desktop host:** native window features, deep links (`lemonade://`), and host settings such as the saved server endpoint and an API key when the user elects to remember it. The Rust host handles `app_settings.json` through `src-tauri/src/settings.rs`. It still listens for UDP announcements, but the app does not use them.
 - **React renderer:** client-local UI preferences, selected tools, Favorites, and browser chat history (enabled by default). Persistent history strips attached and generated media. These values are not server-side user accounts.
 
-The app connects to the saved endpoint or discovers a local server where possible; remote servers can be specified under **Settings > Server**. Server health and other API requests use the regular HTTP client, not a separate Rust-side proxy.
+The desktop app connects to the saved endpoint or `http://127.0.0.1:13305` (`LEMONADE_BASE_URL` if set at build time). Set other ports or remote servers under **Settings > Server**. Server health and other API requests use the regular HTTP client, not a separate Rust-side proxy.
 
 The desktop Content Security Policy is configured in `src/app/src-tauri/tauri.conf.json`. HTTP(S) and WebSocket connections remain available for user-configured servers and MCP endpoints; remote images and blob/data media support model output. Inline styles and blob workers are needed by the renderer and 3D viewer. Tauri's automatic CSP modification is disabled only for `style-src`: a nonce there would override `'unsafe-inline'` and block dynamically injected styles. Tauri still supplies hashes and nonces for bundled scripts. The explicit script hash permits the stylesheet preload handler in `src/index.html` and must be updated if that handler changes. Verify policy changes in the native webviews on all three platforms; the browser build has a separate hosting configuration.
 
