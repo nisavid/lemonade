@@ -3,7 +3,7 @@ import { test, expect, type Page } from '@playwright/test';
 const HINT = 'The desktop app tries only that address. If the server runs on another port, enter its URL here.';
 const DEFAULT_URL = 'http://127.0.0.1:13305';
 
-type Answer = 'none' | 'unauthorized' | 'ok';
+type Answer = 'none' | 'unauthorized' | 'no-models' | 'ok';
 
 async function openApp(page: Page, { answer, desktop = true, savedUrl, saveError }: { answer: Answer; desktop?: boolean; savedUrl?: string; saveError?: string }) {
   const server = { answer };
@@ -14,6 +14,7 @@ async function openApp(page: Page, { answer, desktop = true, savedUrl, saveError
   await page.route(/\/api\/v1\//, async route => {
     if (server.answer === 'none') return route.abort('connectionrefused');
     if (server.answer === 'unauthorized') return route.fulfill({ status: 401, json: { error: 'Invalid or missing API key' } });
+    if (server.answer === 'no-models' && route.request().url().includes('/models')) return route.fulfill({ status: 500, json: { error: 'Model list failed' } });
     return route.fulfill({ json: route.request().url().includes('/health') ? { status: 'ok', all_models_loaded: [] } : { data: [] } });
   });
   await page.goto('/');
@@ -47,6 +48,18 @@ test('the address hint is absent in the browser build', async ({ page }) => {
   await offlineButton(page).click();
   await expect(warning(page)).toContainText('Could not reach');
   await expect(warning(page)).not.toContainText(HINT);
+});
+
+test('a failed model list is shown while the connection stays good', async ({ page }) => {
+  await openApp(page, { answer: 'no-models' });
+  await page.locator('.titlebar__nav').getByText('Settings').click();
+  await expect(warning(page)).toContainText(['Model list failed']);
+  await expect(warning(page)).not.toContainText(HINT);
+  await expect(page.locator('#host-input')).toHaveAttribute('aria-invalid', 'false');
+
+  await connectButton(page).click();
+  await expect(notice(page)).toContainText(`Connected to ${DEFAULT_URL}`);
+  await expect(warning(page)).toContainText(['Model list failed']);
 });
 
 test('clearing local data keeps the warning and its address hint', async ({ page }) => {

@@ -54,7 +54,8 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, isDesktop, 
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; connected?: boolean } | null>(null);
   const serverState = useServerModelState();
-  const connectionError = serverState.status === 'disconnected' ? serverState.error : null;
+  const serverError = serverState.status === 'connecting' ? null : serverState.error;
+  const connectionLost = serverState.status === 'disconnected' && Boolean(serverError);
   // A browser build uses the address that served the page, so only the desktop app needs the hint.
   const showsAddressHint = isDesktop && serverState.unreachable;
   const [providers, setProviders] = useState<CloudProviderRow[]>([]);
@@ -370,7 +371,7 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, isDesktop, 
                 value={host}
                 onChange={e => setHost(e.target.value)}
                 placeholder="http://localhost:13305"
-                aria-invalid={Boolean(error || connectionError)}
+                aria-invalid={Boolean(error || connectionLost)}
               />
               <span className="form-field__hint">{t('Use a full http:// or https:// URL. Connection errors show the exact endpoint.')}</span>
             </div>
@@ -398,8 +399,8 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, isDesktop, 
             </div>
 
             {error && <div className="connect__error">{t('Warning')}: {error}</div>}
-            {connectionError && <div className="connect__error">{t('Warning')}: {connectionError}{showsAddressHint && <> {t('The desktop app tries only that address. If the server runs on another port, enter its URL here.')}</>}</div>}
-            {notice && !(notice.connected && connectionError) && <div className="connect__notice">{notice.text}</div>}
+            {serverError && <div className="connect__error">{t('Warning')}: {serverError}{showsAddressHint && <> {t('The desktop app tries only that address. If the server runs on another port, enter its URL here.')}</>}</div>}
+            {notice && !(notice.connected && connectionLost) && <div className="connect__notice">{notice.text}</div>}
 
             <WorkspaceActionGroup className="connect__actions" label={t('Server connection actions')}>
               <WorkspaceActionButton type="submit" appearance="primary" icon="plug" disabled={connecting || !host.trim()}>
