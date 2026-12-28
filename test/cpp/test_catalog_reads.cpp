@@ -447,6 +447,7 @@ using lemon::models::make_configured_catalog;
 using lemon::models::parse_configured_catalogs;
 using lemon::models::prune_cached_bodies;
 using lemon::models::product_catalogs;
+using lemon::models::RegistryDocuments;
 using lemon::models::RegistryRowRules;
 using lemon::models::catalog_rank::configured;
 using lemon::models::catalog_rank::registrations;
@@ -757,6 +758,51 @@ static void product_wiring_tests(const fs::path& scratch) {
 }
 
 
+static void rejected_row_options_tests(const fs::path& scratch) {
+    const auto row = [](int ctx_size) {
+        return json{{"recipe", "llamacpp"}, {"recipe_options", {{"ctx_size", ctx_size}}}};
+    };
+    const auto catalog_file = [&scratch](const std::string& id, const json& rows) {
+        const fs::path document = scratch / (id + ".json");
+        std::ofstream(document, std::ios::binary) << rows.dump();
+        return parse_one(json{{"id", id}, {"path", document.string()}});
+    };
+
+    std::map<std::string, json> options;
+    CatalogSetDeps deps;
+    deps.registry_rows.recipe_options = [&options](const std::string& name, const json& authored) {
+        options[name] = authored;
+    };
+    deps.pin_registries = [&row] {
+        RegistryDocuments::Pin documents;
+        documents.builtin = std::make_shared<const json>(
+            json{{"Builtin", row(1)}, {"No-Options", {{"recipe", "llamacpp"}}}});
+        documents.user = std::make_shared<const json>(json{{"Mine", row(2)}});
+        return documents;
+    };
+    deps.configured_catalogs = {
+        catalog_file("first", {{"Builtin", row(9)}, {"No-Options", row(9)},
+                               {"user.Mine", row(9)}, {"Shared", row(3)}}),
+        catalog_file("second", {{"Shared", row(9)}, {"Only-Here", row(4)}})};
+    deps.catalog_cache_dir = (scratch / "cache").string();
+
+    CatalogAccumulator accumulator;
+    for (const auto& catalog : product_catalogs(deps)) {
+        catalog->enumerate(accumulator);
+    }
+
+    const auto ctx_size = [&options](const std::string& name) {
+        return options.count(name) ? options[name].value("ctx_size", 0) : 0;
+    };
+    check("a built-in keeps its own options when a catalog row has its name",
+          ctx_size("Builtin") == 1);
+    check("a built-in with no options gets none from that row", ctx_size("No-Options") == 0);
+    check("a registration keeps its own options", ctx_size("user.Mine") == 2);
+    check("a row keeps its own options when a later catalog has its name",
+          ctx_size("Shared") == 3);
+    check("a row that takes a free name brings its options", ctx_size("Only-Here") == 4);
+}
+
 static void touch(const fs::path& path) {
     std::ofstream out(path, std::ios::binary);
     out << "{}";
@@ -794,6 +840,7 @@ int run() {
     http_catalog_tests(scratch);
     precedence_tests(scratch);
     product_wiring_tests(scratch);
+    rejected_row_options_tests(scratch);
     prune_tests(scratch);
 
     if (g_failures == 0) {

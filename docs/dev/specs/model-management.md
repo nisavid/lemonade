@@ -564,7 +564,7 @@ The composer that a stale set triggers is installed by the owner, because compos
 
 `ModelComposition::run()` (`composition.cpp`) is the pipeline. It composes a `CompositionResult{models, reasons, catalogs, downloaded}` that `Build::commit` either installs or throws away; nothing holds a second copy of the set between builds. Its steps, in the order they must run:
 
-1. **Catalog ingest.** `product_catalogs()` builds the set for this pass; every catalog enumerates into one `CatalogAccumulator`, which resolves `user.` over `extra.` over `builtin.` by the descriptor's `rank` and `claim`. Each row's authored `recipe_options` comes back with it, so no document is read twice.
+1. **Catalog ingest.** `product_catalogs()` builds the set for this pass; every catalog enumerates into one `CatalogAccumulator`, which resolves `user.` over `extra.` over `builtin.` by the descriptor's `rank` and `claim`. Each accepted row's authored `recipe_options` comes back with it, so no document is read twice.
 2. **Deployment-label audit.** A row that reached here with no deployment label is logged naming its recipe; every ingest path stamps one, so this catches a row that did not come through them.
 3. **Options layering.** `build_recipe_options(info, authored, canonical_id, saved_options)` over one `saved_options()` snapshot for the whole pass, so a concurrent options write cannot split the build across two states.
 4. **Pre-filter alias snapshot.** `compute_model_alias_maps()` over the whole pre-filter set — taken only when a router collection exists, because only a router policy resolves a model name and the rebuild is O(n log n) over the registry.

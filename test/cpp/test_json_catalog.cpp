@@ -221,38 +221,44 @@ static void test_hooks_run_once_per_row_and_never_sink_it() {
           remote.components == std::vector<std::string>{"FromManifest"});
 }
 
+static void enumerate_row(const json& body, const RegistryRowRules& r) {
+    CatalogAccumulator acc;
+    JsonCatalog(CatalogDescriptor{"test"}, std::make_shared<const json>(json{{"M", body}}), r)
+        .enumerate(acc);
+}
+
 static void test_the_authored_options_layer_is_reported() {
     Recorder rec;
-    row(json{{"recipe_options", {{"ctx_size", 4096}}}}, rules(rec));
+    enumerate_row(json{{"recipe_options", {{"ctx_size", 4096}}}}, rules(rec));
     check("the row's own options reach the caller", rec.authored.count("M") == 1);
     check_eq("and they are the row's values", rec.authored["M"].dump(),
              json{{"ctx_size", 4096}}.dump());
 
     Recorder untouched;
     const RegistryRowRules r = rules(untouched);
-    row(json{{"recipe_options", "not an object"}}, r);
+    enumerate_row(json{{"recipe_options", "not an object"}}, r);
     check("a malformed options block is not reported", untouched.authored.empty());
-    row(json{{"recipe", "llamacpp"}}, r);
+    enumerate_row(json{{"recipe", "llamacpp"}}, r);
     check("a row with no options block reports nothing", untouched.authored.empty());
 
     Recorder legacy;
-    row(json{{"recipe", "sd-cpp"}, {"image_defaults", {{"steps", 4}, {"width", 512}}}},
-        rules(legacy));
+    enumerate_row(json{{"recipe", "sd-cpp"}, {"image_defaults", {{"steps", 4}, {"width", 512}}}},
+                  rules(legacy));
     check_eq("a retired image_defaults block registers as options",
              legacy.authored["M"].dump(), json{{"steps", 4}, {"width", 512}}.dump());
 
     Recorder both;
-    row(json{{"recipe", "sd-cpp"},
-             {"image_defaults", {{"steps", 4}, {"width", 512}}},
-             {"recipe_options", {{"steps", 9}}}},
-        rules(both));
+    enumerate_row(json{{"recipe", "sd-cpp"},
+                       {"image_defaults", {{"steps", 4}, {"width", 512}}},
+                       {"recipe_options", {{"steps", 9}}}},
+                  rules(both));
     check_eq("and recipe_options wins every key both blocks name",
              both.authored["M"].dump(), json{{"steps", 9}, {"width", 512}}.dump());
 
     Recorder audio;
-    row(json{{"recipe", "openmoss"},
-             {"audio_defaults", {{"pcm_sample_rate", 48000}, {"pcm_channels", 2}}}},
-        rules(audio));
+    enumerate_row(json{{"recipe", "openmoss"},
+                       {"audio_defaults", {{"pcm_sample_rate", 48000}, {"pcm_channels", 2}}}},
+                  rules(audio));
     check_eq("a retired audio_defaults block registers the same way",
              audio.authored["M"].dump(),
              json{{"pcm_sample_rate", 48000}, {"pcm_channels", 2}}.dump());
