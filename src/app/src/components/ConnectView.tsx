@@ -13,11 +13,13 @@ import {
   WorkspaceResourceList,
   WorkspaceResourceRow,
 } from './WorkspacePanels';
+import { useServerModelState } from '../features/models/modelState';
 import { useI18n } from '../i18n';
 
 interface ConnectViewProps {
   status: ConnectionStatus;
   isActive: boolean;
+  isDesktop: boolean;
   activeSection: ConnectSection;
   onSectionChange: (section: ConnectSection) => void;
   onLocalDataReset: () => void;
@@ -41,7 +43,7 @@ const CLOUD_QUICK_FILL = [
 
 const emptyDirectorySettings: DirectorySettings = { modelsDir: '', extraModelsDir: '', canPersist: false };
 
-const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSection, onSectionChange, onLocalDataReset, models, loadedModels }) => {
+const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, isDesktop, activeSection, onSectionChange, onLocalDataReset, models, loadedModels }) => {
   const { locale, setLocale, t } = useI18n();
   const [railCollapsed, setRailCollapsed] = useState(false);
   const [host, setHost] = useState(api.baseUrl);
@@ -49,8 +51,12 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
   const [canPersistApiKey, setCanPersistApiKey] = useState(api.canPersistApiKey);
   const [rememberApiKey, setRememberApiKey] = useState(api.canPersistApiKey && api.isApiKeyPersisted);
   const [connecting, setConnecting] = useState(false);
-  const [error, setError] = useState<string | null>(api.lastConnectionError);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; connected?: boolean } | null>(null);
+  const serverState = useServerModelState();
+  const connectionError = serverState.status === 'disconnected' ? serverState.error : null;
+  // A browser build uses the address that served the page, so only the desktop app needs the hint.
+  const showsAddressHint = isDesktop && serverState.unreachable;
   const [providers, setProviders] = useState<CloudProviderRow[]>([]);
   const [providerName, setProviderName] = useState('');
   const [providerBaseUrl, setProviderBaseUrl] = useState('');
@@ -97,7 +103,6 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
         setApiKey(api.apiKey);
         setCanPersistApiKey(api.canPersistApiKey);
         setRememberApiKey(api.canPersistApiKey && api.isApiKeyPersisted);
-        setError(api.lastConnectionError);
       })
       .catch(err => {
         if (cancelled) return;
@@ -143,11 +148,7 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
       api.baseUrl = normalized;
       api.setSessionApiKey(apiKey);
 
-      const connected = await api.connect();
-      if (!connected) {
-        setError(api.lastConnectionError || `Could not connect to ${normalized}.`);
-        return;
-      }
+      if (!await api.connect()) return;
 
       const saveResult = await api.saveConnectionSettings(normalized, apiKey, canPersistApiKey && rememberApiKey);
       setHost(normalized);
@@ -155,9 +156,9 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
       setRememberApiKey(api.canPersistApiKey && saveResult.apiKeyPersisted);
 
       if (apiKey && saveResult.apiKeyPersisted) {
-        setNotice(`${t('Connected to {url}. API key saved on this device.', { url: normalized })}`);
+        setNotice({ text: t('Connected to {url}. API key saved on this device.', { url: normalized }), connected: true });
       } else {
-        setNotice(t('Connected to {url}.', { url: normalized }));
+        setNotice({ text: t('Connected to {url}.', { url: normalized }), connected: true });
       }
       await loadCloudProviders();
     } catch (err) {
@@ -192,7 +193,7 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
     setCanPersistApiKey(api.canPersistApiKey);
     setRememberApiKey(false);
     onLocalDataReset();
-    setNotice(t('Local Lemonade data and global connection settings were cleared.'));
+    setNotice({ text: t('Local Lemonade data and global connection settings were cleared.') });
     setError(clearSettingsError);
   };
 
@@ -369,7 +370,7 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
                 value={host}
                 onChange={e => setHost(e.target.value)}
                 placeholder="http://localhost:13305"
-                aria-invalid={Boolean(error)}
+                aria-invalid={Boolean(error || connectionError)}
               />
               <span className="form-field__hint">{t('Use a full http:// or https:// URL. Connection errors show the exact endpoint.')}</span>
             </div>
@@ -397,7 +398,8 @@ const ConnectView: React.FC<ConnectViewProps> = ({ status, isActive, activeSecti
             </div>
 
             {error && <div className="connect__error">{t('Warning')}: {error}</div>}
-            {notice && <div className="connect__notice">{notice}</div>}
+            {connectionError && <div className="connect__error">{t('Warning')}: {connectionError}{showsAddressHint && <> {t('The desktop app tries only that address. If the server runs on another port, enter its URL here.')}</>}</div>}
+            {notice && !(notice.connected && connectionError) && <div className="connect__notice">{notice.text}</div>}
 
             <WorkspaceActionGroup className="connect__actions" label={t('Server connection actions')}>
               <WorkspaceActionButton type="submit" appearance="primary" icon="plug" disabled={connecting || !host.trim()}>

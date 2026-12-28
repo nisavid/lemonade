@@ -7,6 +7,7 @@ const EMPTY_MODEL_STATE: ModelStateSnapshot = {
   models: null,
   refreshing: false,
   error: null,
+  unreachable: false,
 };
 
 type ModelStateApi = {

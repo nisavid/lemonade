@@ -38,6 +38,8 @@ export interface LemonadeRequestError extends Error {
   url?: string;
   endpoint?: string;
   userMessage?: string;
+  /** fetch() itself failed, so there is no HTTP response to report. */
+  unreachable?: boolean;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -310,6 +312,8 @@ export interface ModelStateSnapshot {
   models: ModelsData | null;
   refreshing: boolean;
   error: string | null;
+  /** The last connection attempt could not reach the server, as opposed to an error response from it. */
+  unreachable: boolean;
 }
 
 /** One physical file backing a model (from GET /api/v1/models/{id}/files). */
@@ -842,6 +846,7 @@ export interface ConnectionSettingsSaveResult {
 class LemonadeAPI {
   private _status: ConnectionStatus = 'disconnected';
   private _lastConnectionError: string | null = null;
+  private _lastConnectionUnreachable = false;
   private _listeners: StatusListener[] = [];
   private _modelStateListeners = new Set<ModelStateListener>();
   private _modelsChangedListeners: Array<() => void> = [];
@@ -864,6 +869,7 @@ class LemonadeAPI {
     models: null,
     refreshing: false,
     error: null,
+    unreachable: false,
   };
   private _modelsRequestInFlight = new Map<
     boolean,
@@ -1200,6 +1206,7 @@ class LemonadeAPI {
       models: this._modelsData,
       refreshing: this._modelStateSnapshot.refreshing,
       error: this._lastConnectionError,
+      unreachable: this._status === 'disconnected' && this._lastConnectionUnreachable,
     };
     const current = this._modelStateSnapshot;
     if (
@@ -1208,6 +1215,7 @@ class LemonadeAPI {
       && current.models === next.models
       && current.refreshing === next.refreshing
       && current.error === next.error
+      && current.unreachable === next.unreachable
     ) return;
     this._modelStateSnapshot = next;
     this._modelStateListeners.forEach(fn => { try { fn(); } catch {} });
@@ -1276,6 +1284,7 @@ class LemonadeAPI {
           const err = new Error(`${method} ${url} could not be reached. ${cause instanceof Error ? cause.message : String(cause)}`) as LemonadeRequestError;
           err.url = url;
           err.endpoint = endpoint;
+          err.unreachable = true;
           err.userMessage = `Could not reach ${url}. Check that lemond is running and the URL is correct.`;
           throw err;
         }
@@ -1283,6 +1292,7 @@ class LemonadeAPI {
         const err = new Error(`${method} ${url} could not be reached. ${cause instanceof Error ? cause.message : String(cause)}`) as LemonadeRequestError;
         err.url = url;
         err.endpoint = endpoint;
+        err.unreachable = true;
         err.userMessage = `Could not reach ${url}. Check that lemond is running and the URL is correct.`;
         throw err;
       }
@@ -3121,6 +3131,7 @@ class LemonadeAPI {
       return true;
     } catch (err) {
       this._lastConnectionError = friendlyErrorMessage(err);
+      this._lastConnectionUnreachable = (err as LemonadeRequestError).unreachable === true;
       this._healthData = null;
       this._healthDataSignature = '';
       this._setStatus('disconnected');
@@ -3180,6 +3191,7 @@ class LemonadeAPI {
         return { health, models };
       } catch (err) {
         this._lastConnectionError = friendlyErrorMessage(err);
+        this._lastConnectionUnreachable = (err as LemonadeRequestError).unreachable === true;
         this._healthData = null;
         this._healthDataSignature = '';
         this._setStatus('disconnected');

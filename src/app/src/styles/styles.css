@@ -6696,6 +6696,18 @@ optgroup {
   margin-left: var(--space-1);
 }
 
+.titlebar__offline {
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+.titlebar__offline:hover { background: var(--surface-2); color: var(--text-primary); }
+
 .titlebar__download-toggle {
   position: relative;
   display: flex;

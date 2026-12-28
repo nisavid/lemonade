@@ -89,6 +89,7 @@ const ZH_CN: Record<string, string> = {
   'Server online': '服务器在线',
   'Server offline': '服务器离线',
   'Warning': '警告',
+  'The desktop app tries only that address. If the server runs on another port, enter its URL here.': '桌面应用仅尝试连接该地址。如果服务器运行在其他端口，请在此输入其 URL。',
   'Server URL': '服务器 URL',
   'Use a full http:// or https:// URL. Connection errors show the exact endpoint.': '请输入完整的 http:// 或 https:// 地址。连接错误会显示具体端点。',
   'API Key (optional)': 'API 密钥（可选）',
