@@ -58,6 +58,25 @@ The `webpack.config.js` here differs from the Tauri app's in a few ways, all of 
 
 Since Tauri v2 uses a normal webview (not an Electron renderer), **both** the Tauri app and the web app now use `webpack target: 'web'`.
 
+## Page Responses
+
+`lemond` sends the page at `/`, `/web-app`, `/web-app/index.html`, and every client-side route that falls back to it. Each of these responses carries:
+
+- `Content-Security-Policy`. Scripts load only from the server's own origin, apart from inline scripts that carry the response's nonce and the stylesheet link's `onload` handler, which is allowed by its hash. Workers load only from the server's own origin. Images load only from the server's own origin, `https:` addresses, `data:`, and `blob:`, so images from other servers at plain `http://` addresses are blocked, unlike in the desktop app. Inline styles stay allowed because the build injects styles at run time. Connections to other HTTP(S) and WebSocket servers stay allowed because the user chooses the server address. No page can show it in a frame.
+- `X-Content-Type-Options: nosniff`.
+- `Cache-Control: no-store`. `lemond` makes a new nonce for each response and adds it to every inline `<script>` tag, so a stored copy of the page must not be reused.
+
+API responses and the page's scripts, styles, and images do not carry the policy.
+
+When you change the page or the renderer:
+
+- Write an inline script in `src/app/src/index.html` as a plain `<script>` tag, so that it gets the nonce.
+- `lemond` answers a request for any `.html` or `.htm` file in the web app folder with this page, so don't add a second HTML file there.
+- If you change the stylesheet link's `onload` attribute, update its hash in `src/cpp/server/core/web_ui.cpp` and in `src/app/src-tauri/tauri.conf.json`.
+- If the renderer needs a new kind of source, check both this policy, in `web_ui.cpp`, and [the desktop app's](app.md#state-and-responsibilities).
+
+`test/server_webapp.py` checks the headers. `src/app/tests/web-app-csp.spec.ts` checks the page in a browser; start `lemond`, then run `npm run test:server` in `src/app/`.
+
 ## Maintenance
 
 When adding new source files or changing the React app:
