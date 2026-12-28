@@ -131,7 +131,7 @@ test.describe('Web app Content Security Policy @real-server', () => {
 
   test('a generated 3D model is previewed and exported', async ({ page }) => {
     await generateModel3d(page);
-    await expect(reply(page).locator('.model3d-viewer')).toBeVisible();
+    await expect(reply(page).locator('model-viewer')).toHaveJSProperty('modelIsVisible', true);
     const download = page.waitForEvent('download');
     await reply(page).getByRole('button', { name: 'Export STL' }).click();
     expect((await download).suggestedFilename()).toMatch(/\.stl$/);
@@ -146,7 +146,10 @@ test.describe('Web app Content Security Policy @real-server', () => {
       } as typeof getContext;
     });
     await generateModel3d(page);
-    await expect(reply(page).locator('canvas.model3d-viewer')).toBeVisible();
+    // The canvas is there before its first frame, and an empty one is fully transparent.
+    const canvas = reply(page).locator('canvas.model3d-viewer');
+    await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) => element.getContext('2d')
+      ?.getImageData(0, 0, element.width, element.height).data.some((value, i) => i % 4 === 3 && value > 0))).toBe(true);
     expect(await violations(page)).toEqual([]);
   });
 });
