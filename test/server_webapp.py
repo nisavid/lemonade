@@ -254,7 +254,7 @@ class WebAppAssetTests(ServerTestBase):
                 self.assertIn("window.api = {", body)
                 inline = [
                     tag
-                    for tag in re.findall(r"<script\b[^>]*>", body)
+                    for tag in re.findall(r"<script\b[^>]*>", body, re.IGNORECASE)
                     if " src=" not in tag
                 ]
                 self.assertEqual(set(inline), {f'<script nonce="{page_nonces[0]}">'})
@@ -278,8 +278,8 @@ class WebAppAssetTests(ServerTestBase):
             self.skipTest("Web app not available on this server")
 
         body, policy = self._get_page("/")
-        tags = "".join(re.findall(r"<(?!script|style)[a-z][^>]*>", body))
-        handlers = re.findall(r"""\son[a-z]+=("[^"]*"|'[^']*')""", tags)
+        tags = "".join(re.findall(r"<(?!script|style)[a-z][^>]*>", body, re.IGNORECASE))
+        handlers = re.findall(r"""\son[a-z]+=("[^"]*"|'[^']*')""", tags, re.IGNORECASE)
         hashes = {
             "'sha256-"
             + base64.b64encode(
