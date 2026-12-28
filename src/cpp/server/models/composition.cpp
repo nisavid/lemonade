@@ -45,7 +45,7 @@ CompositionResult ModelComposition::run() {
     std::map<std::string, ModelInfo> composed;
     std::shared_ptr<const FilterReasons> composed_reasons;
 
-    // Collected as rows parse so the options layering never re-reads a document.
+    // Collected as rows are added so the options layering never re-reads a document.
     std::map<std::string, json> json_recipe_options;
 
     CatalogSet built;

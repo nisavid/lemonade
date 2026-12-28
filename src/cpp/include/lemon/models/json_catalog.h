@@ -78,7 +78,8 @@ struct RegistryRowRules {
     std::function<void(ModelInfo& info)> populate_components;
     std::function<void(ModelInfo& info)> resolve_paths;
 
-    // Reports each row's authored `recipe_options` block; the caller folds it.
+    // Reports the authored `recipe_options` block of each row a catalog adds; the
+    // caller folds it. parse_registry_row() does not call it.
     std::function<void(const std::string& name, const json& authored)> recipe_options;
 };
 
