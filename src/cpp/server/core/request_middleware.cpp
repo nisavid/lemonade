@@ -128,7 +128,9 @@ void RequestMiddleware::install(httplib::Server& server) {
                         {"path", req.path}
                     }}
                 };
-                res.set_content(error.dump(), "application/json");
+                // A decoded path can hold any bytes, but JSON text has to be valid UTF-8.
+                res.set_content(error.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
+                                "application/json");
             }
         } else if (res.status == 400) {
             LOG(ERROR, "Server") << "400 Bad Request details - Body length: " << req.body.length()
