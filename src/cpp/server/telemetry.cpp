@@ -240,7 +240,8 @@ static std::string serialize_json_batch(const std::vector<nlohmann::json>& spans
     for (const auto& span : spans) {
         spans_arr.push_back(span);
     }
-    return otlp_payload.dump();
+    // Session headers can hold any bytes, but JSON text has to be valid UTF-8.
+    return otlp_payload.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 static std::string serialize_protobuf_batch(const std::vector<nlohmann::json>& spans) {

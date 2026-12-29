@@ -1706,6 +1706,32 @@ class MultiSemanticTests(TelemetryTestBase):
         )
 
 
+class SessionHeaderTests(TelemetryTestBase):
+    """Session headers in the export. Needs no model, so CI runs it."""
+
+    def test_001_session_headers_that_are_not_utf8(self):
+        """Session headers that are not valid UTF-8 show U+FFFD in the JSON export."""
+        self._enable_telemetry(protocol="http/json")
+
+        res = self._auth_post(
+            f"http://localhost:{PORT}/api/v1/embeddings",
+            {"model": "non-existent-embedding-model", "input": "test"},
+            headers={
+                "X-Session-Id": b"session-\xff",
+                "X-Client-Session-Id": b"client-\xfe",
+            },
+        )
+        self.assertNotEqual(res.status_code, 200)
+
+        span_received = self._wait_for_span(span_name="embeddings")
+        self.assertIsNotNone(span_received, "The span was not received.")
+        _, attrs = self._extract_span(span_received)
+        self.assertEqual(attrs["session.id"]["stringValue"], "session-\ufffd")
+        self.assertEqual(
+            attrs["lemon.client_session_id"]["stringValue"], "client-\ufffd"
+        )
+
+
 class RoutingTelemetryTests(TelemetryTestBase):
     """llm.route.* attributes on spans of requests sent to a collection.router."""
 
@@ -1879,6 +1905,7 @@ if __name__ == "__main__":
             ModelTypeTests,
             ReliabilityTests,
             MultiSemanticTests,
+            SessionHeaderTests,
             RoutingTelemetryTests,
         ],
         description="TELEMETRY INTEGRATION TESTS",

@@ -29,6 +29,7 @@ import requests
 
 from utils.server_base import (
     ServerTestBase,
+    _auth_headers,
     run_server_tests,
     parse_args,
     PORT,
@@ -349,6 +350,21 @@ class WebAppAssetTests(ServerTestBase):
                 )
                 self.assertEqual(resp.status_code, 403)
         print("[OK] The page has its headers under every name")
+
+    def test_013_unknown_path_that_is_not_utf8_returns_404(self):
+        """An unknown path that is not valid UTF-8 gets a JSON 404 that shows U+FFFD."""
+        for path, shown in (
+            ("/a/%ff.js", "/a/\ufffd.js"),
+            ("/api/v1/%ff", "/api/v1/\ufffd"),
+        ):
+            with self.subTest(path=path):
+                resp = requests.get(
+                    f"http://localhost:{PORT}{path}",
+                    headers=_auth_headers(),
+                    timeout=TIMEOUT_DEFAULT,
+                )
+                self.assertEqual(resp.status_code, 404)
+                self.assertEqual(resp.json()["error"]["path"], shown)
 
 
 def main():

@@ -2670,7 +2670,7 @@ jobs:
         shell: bash
         run: |
           .venv/bin/python -m test.utils.reset_server_state --best-effort --label "ubuntu routing-telemetry"
-          .venv/bin/python -m unittest -v test.server_telemetry.RoutingTelemetryTests
+          .venv/bin/python -m unittest -v test.server_telemetry.RoutingTelemetryTests test.server_telemetry.SessionHeaderTests
 
       # The full smoke test can be added to a different GPU equipped pipeline
       # as well if needed, but it would significantly add to the pipeline runtime.
