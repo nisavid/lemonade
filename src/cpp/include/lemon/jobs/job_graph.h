@@ -49,6 +49,8 @@ inline std::string validate_steps(const std::vector<StepRecord>& steps,
         const StepRecord& s = steps[i];
         if (s.op.empty()) return "step '" + s.id + "' has no op";
         if (!known_ops.count(s.op)) return "step '" + s.id + "' uses unknown op '" + s.op + "'";
+        if (s.extract.contains("inputs"))
+            return "step '" + s.id + "' can't extract to 'inputs', which is reserved";
 
         std::string e = check_expr(s.when, "step '" + s.id + "' when");
         if (!e.empty()) return e;

@@ -148,6 +148,7 @@ struct Job {
     json context = json::object();
     // Media budget bookkeeping, not job data.
     std::map<std::string, size_t> media_extract_bytes;
+    size_t kept_bytes = 0;
     std::vector<StepRecord> steps;
     std::string cursor;
     std::string created_at;
@@ -185,7 +186,7 @@ struct Job {
                   {"status", to_string(status)},
                   {"inputs", inputs},
                   {"context", context},
-                  {"steps", st},
+                  {"steps", std::move(st)},
                   {"cursor", cursor},
                   {"created_at", created_at}};
         if (!media_extract_bytes.empty()) j["media_extract_bytes"] = media_extract_bytes;

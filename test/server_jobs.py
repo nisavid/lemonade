@@ -337,6 +337,138 @@ class JobEngineTests(unittest.TestCase):
         self.assertEqual(r2.status_code, 400, r2.text)
         self.assertIn("unknown op", r2.json()["error"])
 
+    def test_nesting_limits(self):
+        def condition(levels):
+            return "(" * levels + "true" + ")" * levels
+
+        too_deep = [
+            [{"id": "a", "op": "sleep", "when": condition(65)}],
+            [
+                {
+                    "id": "a",
+                    "op": "sleep",
+                    "branch": [{"when": condition(65), "goto": "b"}],
+                },
+                {"id": "b", "op": "sleep"},
+            ],
+        ]
+        for steps in too_deep:
+            r = requests.post(f"{BASE}/jobs", json={"steps": steps}, timeout=10)
+            self.assertEqual(r.status_code, 400, r.text)
+            self.assertIn("deeper than 64 levels", r.json()["error"])
+
+        def arrays(levels):
+            value = []
+            for _ in range(levels - 1):
+                value = [value]
+            return value
+
+        steps = [
+            {
+                "id": "a",
+                "op": "sleep",
+                "when": condition(64),
+                "params": {"x": {"y": {"z": "${inputs.value}"}}},
+            }
+        ]
+        job = self.create_job("too-deep", steps, inputs={"value": arrays(254)})
+        failed = self.poll_status(job["id"], "failed")
+        self.assertIn("deeper than 256 levels", failed["error"])
+        self.assertEqual(self.step_by_id(failed, "a")["status"], "failed")
+
+        job = self.create_job("deep", steps, inputs={"value": arrays(253)})
+        self.poll_status(job["id"], "completed")
+
+    def test_size_limits(self):
+        limit = "must not put in more than 64 MiB"
+        value_overhead = 64
+        inputs = {"value": "x" * (1024 * 1024 - value_overhead)}
+        ref = "${inputs.value}"
+
+        def steps(count):
+            condition = " || ".join([f"{ref} == 'x'"] * count + ["true"])
+            part = " || ".join([f"{ref} == 'x'"] * 20 + ["true"])
+            return {
+                "whole values": {"params": {"x": [ref] * count}},
+                "inside text": {"params": {"x": ref * count + "."}},
+                "when": {"when": condition},
+                "branch": {"branch": [{"when": condition, "goto": "b"}]},
+                "together": {
+                    "when": part,
+                    "params": {"x": [ref] * (count - 40)},
+                    "branch": [{"when": part, "goto": "b"}],
+                },
+            }
+
+        for count, status in ((64, "completed"), (65, "failed")):
+            for name, step in steps(count).items():
+                with self.subTest(name=name, count=count):
+                    job = self.create_job(
+                        name,
+                        [
+                            {"id": "a", "op": "sleep", **step},
+                            {"id": "b", "op": "sleep"},
+                        ],
+                        inputs=inputs,
+                    )
+                    done = self.poll_status(job["id"], status)
+                    if status == "failed":
+                        self.assertIn(limit, done["error"])
+
+    def test_long_error_texts(self):
+        inputs = {"value": "x" * 170_000}
+        just_under_64_mib = "${inputs.value}" * 390
+        steps = [
+            {
+                "id": f"s{i}",
+                "op": "models",
+                "params": {"id": just_under_64_mib},
+                "on_fail": "continue",
+            }
+            for i in range(5)
+        ]
+        steps.append({"id": "end", "op": "sleep", "params": {"ms": 3000}})
+        jid = self.create_job("long-errors", steps, inputs=inputs)["id"]
+        end = time.time() + 60
+        while time.time() < end:
+            if self.step_by_id(self.get_job(jid).json(), "end")["status"] == "running":
+                break
+            time.sleep(0.1)
+
+        self.stop_server(hard=True)
+        self.start_server()
+        self.assertEqual(self.get_job(jid).json()["status"], "interrupted")
+        r = requests.post(f"{BASE}/jobs/{jid}/resume", timeout=10)
+        self.assertEqual(r.status_code, 200, r.text)
+        done = self.poll_status(jid, "completed")
+        for step in done["steps"][:5]:
+            self.assertEqual(step["status"], "failed")
+            self.assertTrue(step["error"].startswith("unknown model 'xxx"))
+            self.assertTrue(step["error"].endswith("..."))
+            self.assertLessEqual(len(step["error"]), 4096)
+
+    def test_video_job_size_limit(self):
+        body = {"model": "m", "prompt": "a", "pad": [1] * (256 * 1024 * 1024 // 64)}
+        r = requests.post(f"{BASE}/videos", json=body, timeout=60)
+        self.assertEqual(r.status_code, 400, r.text)
+        self.assertIn("256 MiB", r.json()["error"]["message"])
+
+    def test_copied_steps_run_from_the_start(self):
+        steps = [{"id": "a", "op": "system_info"}, {"id": "b", "op": "sleep"}]
+        done = self.poll_status(self.create_job("one", steps)["id"], "completed")
+        for step in done["steps"]:
+            step["output"] = {"copied": True}
+        again = self.poll_status(
+            self.create_job("two", done["steps"])["id"], "completed"
+        )
+        for step in again["steps"]:
+            self.assertEqual(step["status"], "completed")
+            self.assertNotIn("copied", step.get("output", {}))
+
+    def test_extract_to_inputs_rejected(self):
+        steps = [{"id": "a", "op": "system_info", "extract": {"inputs": "x"}}]
+        self.assertIn("inputs", str(self.create_job("inputs", steps, expect=400)))
+
     def test_when_skip(self):
         steps = [
             {"id": "a", "op": "system_info"},
@@ -453,7 +585,9 @@ class JobEngineTests(unittest.TestCase):
         jobs_path = os.path.join(self.cache_dir, "jobs.json")
         self.assertTrue(os.path.isfile(jobs_path), "jobs.json was not written")
         with open(jobs_path, "r", encoding="utf-8") as f:
-            disk = json.load(f)
+            text = f.read()
+        self.assertNotIn("\n", text, "jobs.json is saved without indentation")
+        disk = json.loads(text)
         self.assertEqual(disk.get("version"), 1)
         on_disk = {j["id"]: j for j in disk.get("jobs", [])}
         for jid in ids:

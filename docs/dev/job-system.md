@@ -82,9 +82,9 @@ outputs plus the payload bytes of context copies extracted from a media
 result. The job tracks these copies per context key across steps and recounts
 the budget for each step, adjusting the size when a key is replaced and dropping
 an entry when a step's own output overwrites that context key. Extracts
-from non-media steps are unrestricted; overwriting a key removes its previous
-media-copy size from the budget. The per-result limit rejects the result
-with an error message before the engine stores it.
+from non-media steps don't count toward this budget; overwriting a key removes
+its previous media-copy size from the budget. The per-result limit rejects the
+result with an error message before the engine stores it.
 The constants and accounting helpers live in `lemon/jobs/job_media_limits.h`.
 
 A backend failure sent as an SSE error event fails the step with the backend's
@@ -98,6 +98,21 @@ exclusive slot.
 ACE-Step passes the request token into its submit, poll and result HTTP calls, so
 an interrupt aborts an in-flight backend call instead of waiting for its timeout.
 
+### Limits
+
+A job may keep up to 256 MiB of inputs, steps, outputs, and extracts. Every value and
+key counts its text and 64 bytes. Inputs and outputs count twice because the context
+holds a copy. The job's name counts, and a step counts its fields as the request gives
+them, plus 4 KiB for an error text, which is cut to that length. A replaced value no
+longer counts. A new job above this gets a `400`. A step that would exceed it fails,
+subject to its `on_fail` policy.
+
+All jobs together may keep 1 GiB. Above it, finished jobs are evicted: the oldest ones
+that keep more than a fiftieth of it go first, and any others only when there are none
+of those. A new job that would take the unfinished jobs above 1 GiB gets a `429`. A
+running job may still grow: its step fails only if the unfinished jobs would keep more
+than 1.25 GiB.
+
 ## Recipe: steps
 
 ```jsonc
@@ -106,7 +121,7 @@ an interrupt aborts an in-flight backend call instead of waiting for its timeout
   "op": "chat",
   "params": { "...": "${refs allowed}" },
   "when": "boolean expression",  // optional; skip the step if false
-  "extract": { "a_tps": "timings.predicted_per_second" },  // output path -> context key
+  "extract": { "a_tps": "timings.predicted_per_second" },  // output path -> context key, not `inputs`
   "branch": [ { "when": "expr", "goto": "later_step_id" } ],
   "on_done": "later_step_id",    // where to go on success (default: next in list)
   "on_fail": "abort"             // abort (default) | continue | <later step id>
@@ -131,7 +146,8 @@ validated at creation, so execution is acyclic and always terminates.
 If an operation throws, the engine records the exception message in the step's
 `error` field and applies `on_fail`. It does not expose `JobError::status` or a
 step error code. Only the job-create path interprets that status, choosing
-between HTTP 400 for an invalid graph and HTTP 429 for a full job store.
+between HTTP 400 for an invalid graph or a job above its limit and HTTP 429 for a
+full job store.
 
 ## Lifecycle
 
@@ -235,12 +251,12 @@ status queries (model list, health, telemetry) are not gated.
 ## Persistence
 
 Jobs persist to `<config_dir>/jobs.json` (atomic write, cap 50, oldest terminal
-evicted first). The cap is enforced at creation: when all 50 retained jobs are
-still active or resumable (nothing `completed`/`failed` to evict), `POST jobs`
-is rejected with `429` until a job is deleted or finishes. On startup a job left
-`running`/`queued` by a crash is marked `interrupted` ("server restarted while
-the job was active") but keeps its cursor, so it can be resumed from where it
-stopped; tombstoned (deleted-while-active) jobs are dropped.
+evicted first; see also [Limits](#limits)). The cap is enforced at creation: when
+all 50 retained jobs are still active or resumable (nothing `completed`/`failed`
+to evict), `POST jobs` is rejected with `429` until a job is deleted or finishes.
+On startup a job left `running`/`queued` by a crash is marked `interrupted`
+("server restarted while the job was active") but keeps its cursor, so it can be
+resumed from where it stopped; tombstoned (deleted-while-active) jobs are dropped.
 
 A job summary's `progress.completed` counts steps that no longer need work:
 `completed`, `skipped`, and failed steps whose failure was *handled* by
@@ -253,7 +269,7 @@ Registered under all four prefixes (`/api/v0`, `/api/v1`, `/v0`, `/v1`).
 
 | method | path | purpose |
 |--------|------|---------|
-| POST   | `jobs` | create `{name, definition:{steps} \| steps, inputs}` → `202 {id}`; `400` on an invalid graph; `429` when the job store is full of non-evictable jobs |
+| POST   | `jobs` | create `{name, definition:{steps} \| steps, inputs}` → `202 {id}`; `400` on an invalid graph or a job above 256 MiB; `429` when the job store is full of non-evictable jobs, or they would keep more than 1 GiB together |
 | GET    | `jobs` | `{jobs:[summaries]}` |
 | GET    | `jobs/{id}` | full record, or `404` |
 | POST   | `jobs/{id}/pause` | `200` / `404` |
