@@ -137,7 +137,13 @@ int WebSocketServer::ws_callback(struct lws* wsi,
                 }
             }
 
-            server->handle_connection(pss->connection_id, wsi, token, pss->authenticated);
+            try {
+                server->handle_connection(pss->connection_id, wsi, token, pss->authenticated);
+            } catch (const std::exception& e) {
+                LOG(ERROR, "WebSocket") << "Failed to set up a connection: " << e.what() << std::endl;
+                // Closes the connection; LWS_CALLBACK_CLOSED then removes its state
+                return -1;
+            }
             break;
         }
 
@@ -181,7 +187,21 @@ int WebSocketServer::ws_callback(struct lws* wsi,
                     complete_msg = std::move(server->receive_buffers_[conn_id]);
                     server->receive_buffers_[conn_id].clear();
                 }
-                server->handle_message(conn_id, complete_msg);
+                try {
+                    server->handle_message(conn_id, complete_msg);
+                } catch (const json::exception& e) {
+                    // For example, a field that has the wrong type
+                    server->send_json(conn_id, {
+                        {"type", "error"},
+                        {"error", {{"message", "Invalid message: " + std::string(e.what())}, {"type", "invalid_request_error"}}},
+                    });
+                } catch (const std::exception& e) {
+                    LOG(ERROR, "WebSocket") << "Failed to handle a message: " << e.what() << std::endl;
+                    server->send_json(conn_id, {
+                        {"type", "error"},
+                        {"error", {{"message", "Internal server error"}, {"type", "server_error"}}},
+                    });
+                }
             }
             break;
         }
@@ -558,12 +578,12 @@ void WebSocketServer::handle_message(const std::string& connection_id, const std
                     std::lock_guard<std::mutex> lock(connections_mutex_);
                     auto state_it = connection_states_.find(connection_id);
                     if (state_it != connection_states_.end()) {
-                        state_it->second.authenticated_token = token;
-                        state_it->second.authenticated_token_hash = telemetry::hash_token(token);
-                        state_it->second.authenticated = true;
                         if (request.contains("client_session_id")) {
                             state_it->second.client_session_id = request.value("client_session_id", "");
                         }
+                        state_it->second.authenticated_token = token;
+                        state_it->second.authenticated_token_hash = telemetry::hash_token(token);
+                        state_it->second.authenticated = true;
                     }
                 }
                 send_json(connection_id, {{"type", "auth.ok"}});
@@ -602,12 +622,12 @@ void WebSocketServer::handle_message(const std::string& connection_id, const std
                 std::lock_guard<std::mutex> lock(connections_mutex_);
                 auto state_it = connection_states_.find(connection_id);
                 if (state_it != connection_states_.end()) {
-                    state_it->second.authenticated_token = token;
-                    state_it->second.authenticated_token_hash = telemetry::hash_token(token);
-                    state_it->second.authenticated = true;
                     if (request.contains("client_session_id")) {
                         state_it->second.client_session_id = request.value("client_session_id", "");
                     }
+                    state_it->second.authenticated_token = token;
+                    state_it->second.authenticated_token_hash = telemetry::hash_token(token);
+                    state_it->second.authenticated = true;
                 }
             }
             send_json(connection_id, {{"type", "auth.ok"}});
