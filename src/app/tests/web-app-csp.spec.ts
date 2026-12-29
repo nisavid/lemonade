@@ -116,7 +116,7 @@ test.describe('Web app Content Security Policy @real-server', () => {
     await openWithModel(page, 'chat', 'llm', 'llamacpp');
     await send(page, 'hello');
     await expect(reply(page).locator('.katex')).toBeVisible();
-    await expect(reply(page).locator('.hljs-keyword')).toBeVisible();
+    await expect(reply(page).locator('.code-block code')).toHaveText('const a = 1;');
     await expect(reply(page).getByRole('img', { name: 'pixel' })).toHaveJSProperty('naturalWidth', 1);
     expect(await violations(page)).toEqual([]);
   });
