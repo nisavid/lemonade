@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 declare global {
   interface Window {
@@ -12,6 +12,17 @@ const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQD
 
 const violations = (page: Page) => page.evaluate(() => window.__cspViolations);
 const reply = (page: Page) => page.locator('.message--assistant').last();
+
+// A canvas is there before its first frame, and an empty one is fully transparent.
+const isPainted = (canvas: Locator) => canvas.evaluate((element: HTMLCanvasElement) => {
+  if (!element.width || !element.height) return false;
+  const copy = document.createElement('canvas');
+  copy.width = element.width;
+  copy.height = element.height;
+  const context = copy.getContext('2d')!;
+  context.drawImage(element, 0, 0);
+  return context.getImageData(0, 0, copy.width, copy.height).data.some((value, i) => i % 4 === 3 && value > 0);
+});
 
 function triangleGlb(): Buffer {
   const positions = Buffer.from(new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]).buffer);
@@ -131,7 +142,8 @@ test.describe('Web app Content Security Policy @real-server', () => {
 
   test('a generated 3D model is previewed and exported', async ({ page }) => {
     await generateModel3d(page);
-    await expect(reply(page).locator('model-viewer')).toHaveJSProperty('modelIsVisible', true);
+    const canvas = reply(page).locator('model-viewer #webgl-canvas');
+    await expect.poll(() => isPainted(canvas), { timeout: 30_000 }).toBe(true);
     const download = page.waitForEvent('download');
     await reply(page).getByRole('button', { name: 'Export STL' }).click();
     expect((await download).suggestedFilename()).toMatch(/\.stl$/);
@@ -146,10 +158,8 @@ test.describe('Web app Content Security Policy @real-server', () => {
       } as typeof getContext;
     });
     await generateModel3d(page);
-    // The canvas is there before its first frame, and an empty one is fully transparent.
     const canvas = reply(page).locator('canvas.model3d-viewer');
-    await expect.poll(() => canvas.evaluate((element: HTMLCanvasElement) => element.getContext('2d')
-      ?.getImageData(0, 0, element.width, element.height).data.some((value, i) => i % 4 === 3 && value > 0))).toBe(true);
+    await expect.poll(() => isPainted(canvas), { timeout: 30_000 }).toBe(true);
     expect(await violations(page)).toEqual([]);
   });
 });
