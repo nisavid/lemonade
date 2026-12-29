@@ -19,6 +19,7 @@
 #include "lemon/server/shared_args.h"
 #include "lemon/streaming_proxy.h"
 #include "lemon/utils/backend_args.h"
+#include "lemon/utils/json_utils.h"
 
 namespace lemon {
 
@@ -557,6 +558,9 @@ void ApiRoute::serve(const RouteSpec& spec, const httplib::Request& http,
                 return;
             }
             req.body = json::object();
+        } else if (utils::JsonUtils::exceeds_max_nesting(http.body)) {
+            write_error(res, spec.error_format, kBodyNotJson, utils::JsonUtils::kNestingError);
+            return;
         } else {
             try {
                 req.body = json::parse(http.body);

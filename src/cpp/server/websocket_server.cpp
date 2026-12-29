@@ -545,6 +545,14 @@ void WebSocketServer::handle_message(const std::string& connection_id, const std
         is_authenticated = it->second.authenticated;
     }
 
+    if (utils::JsonUtils::exceeds_max_nesting(msg)) {
+        send_json(connection_id, {
+            {"type", "error"},
+            {"error", {{"message", "Invalid message: " + std::string(utils::JsonUtils::kNestingError)}, {"type", "invalid_request_error"}}},
+        });
+        return;
+    }
+
     json request;
     try {
         request = json::parse(msg);

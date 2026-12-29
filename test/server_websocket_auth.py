@@ -33,6 +33,13 @@ API_KEY = "secret_key"
 APP_PROTOCOL = "lemonade-realtime"
 START_ATTEMPTS = 300
 
+# What each path answers to a message of an unknown type
+UNKNOWN_TYPE_ANSWERS = {
+    "/realtime": "Unknown message type",
+    "/logs/stream": "Expected logs.subscribe message",
+    "/spans/stream": "Unknown message type",
+}
+
 
 def find_free_port():
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -670,6 +677,31 @@ class WebSocketAuthTests(unittest.TestCase):
 
         asyncio.run(run())
 
+    async def _check_nesting_limit(
+        self, port, subprotocols, answers=UNKNOWN_TYPE_ANSWERS
+    ):
+        """257 levels get an error that names the limit; 256 levels are read."""
+
+        async def answer(ws, levels):
+            arrays = levels - 1
+            await ws.send('{"type": "x", "a": ' + "[" * arrays + "]" * arrays + "}")
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            self.assertEqual(msg.get("type"), "error")
+            self.assertEqual(msg["error"]["type"], "invalid_request_error")
+            return msg["error"]["message"]
+
+        for path, answer_when_read in answers.items():
+            with self.subTest(path=path):
+                async with websockets.connect(
+                    f"ws://localhost:{port}{path}", subprotocols=subprotocols
+                ) as ws:
+                    if path == "/realtime":
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                        self.assertEqual(msg.get("type"), "session.created")
+                    limit = "JSON must not nest deeper than 256 levels"
+                    self.assertIn(limit, await answer(ws, 257))
+                    self.assertIn(answer_when_read, await answer(ws, 256))
+
     def test_016_wrong_shape_gets_error_without_key(self):
         """Without a key: an error answer on every path."""
         temp_dir = tempfile.mkdtemp(prefix="lemond_no_key_")
@@ -702,6 +734,7 @@ class WebSocketAuthTests(unittest.TestCase):
                     self._check_rejected_auth_when_signed_in(port, token, other_token)
                 )
             asyncio.run(self._check_rejected_session_update(port, [APP_PROTOCOL]))
+            asyncio.run(self._check_nesting_limit(port, [APP_PROTOCOL]))
             asyncio.run(self._check_broken_catalog(port, temp_dir))
         finally:
             proc.terminate()
@@ -712,6 +745,14 @@ class WebSocketAuthTests(unittest.TestCase):
                 proc.wait()
 
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def test_017_nesting_limit_with_key(self):
+        """With a key: the same limit on every path, and before signing in."""
+        asyncio.run(self._check_nesting_limit(self.port, auth_subprotocols(API_KEY)))
+        before_sign_in = {"/spans/stream": "Unauthorized"}
+        asyncio.run(
+            self._check_nesting_limit(self.port, [APP_PROTOCOL], before_sign_in)
+        )
 
 
 if __name__ == "__main__":

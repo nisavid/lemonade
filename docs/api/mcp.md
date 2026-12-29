@@ -45,7 +45,7 @@ The body is one JSON-RPC message or a batch array of them. A JSON-RPC error is a
 
 | Code | Meaning |
 |------|---------|
-| `-32700` | Body was not valid JSON. |
+| `-32700` | Body was not valid JSON, or its arrays and objects nest deeper than 256 levels. |
 | `-32600` | Request was not a JSON-RPC object (or batch was empty / missing `method`). |
 | `-32601` | Unknown JSON-RPC method (e.g. `resources/list`). |
 | `-32602` | Invalid `params` for a known method. |

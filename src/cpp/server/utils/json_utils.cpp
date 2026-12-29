@@ -44,6 +44,30 @@ json JsonUtils::parse(const std::string& json_str) {
     }
 }
 
+bool JsonUtils::exceeds_max_nesting(const std::string& json_str) {
+    int depth = 0;
+    bool in_string = false;
+    for (size_t i = 0; i < json_str.size(); ++i) {
+        const char c = json_str[i];
+        if (in_string) {
+            if (c == '\\') {
+                ++i;  // the escaped character
+            } else if (c == '"') {
+                in_string = false;
+            }
+        } else if (c == '"') {
+            in_string = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > kMaxNesting) {
+                return true;
+            }
+        } else if ((c == ']' || c == '}') && depth > 0) {
+            --depth;
+        }
+    }
+    return false;
+}
+
 std::string JsonUtils::to_string(const json& j, int indent) {
     return j.dump(indent);
 }

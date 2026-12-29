@@ -921,6 +921,25 @@ class EndpointTests(ServerTestBase):
         self.assertEqual(bad_format.status_code, 400)
         self.assertIn("format", bad_format.text)
 
+    def test_004b_json_nesting_limit(self):
+        """A body with 257 levels gets 400 invalid_json; one with 256 is read."""
+        for levels in (256, 257):
+            nested = "[" * (levels - 1) + "]" * (levels - 1)
+            response = requests.post(
+                f"{self.base_url}/chat/completions",
+                data='{"messages": %s}' % nested,
+                headers={"Content-Type": "application/json", **_auth_headers()},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(response.status_code, 400)
+            error = response.json()["error"]
+            if levels == 256:
+                self.assertIn("model", error["message"])
+                self.assertNotEqual(error.get("code"), "invalid_json")
+            else:
+                self.assertEqual(error["code"], "invalid_json")
+                self.assertIn("256 levels", error["message"])
+
     def test_005_models_retrieve(self):
         """Test retrieving a specific model by ID with extended fields."""
         client = self.get_openai_client()

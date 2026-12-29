@@ -19,6 +19,14 @@ public:
     // Parse JSON from string
     static json parse(const std::string& json_str);
 
+    // How deep arrays and objects may nest in the JSON that a client sends. Deeper JSON gets
+    // an error answer.
+    static constexpr int kMaxNesting = 256;
+    static constexpr const char* kNestingError = "JSON must not nest deeper than 256 levels";
+
+    // Check the text before parsing: whether its arrays and objects nest deeper than kMaxNesting
+    static bool exceeds_max_nesting(const std::string& json_str);
+
     // Convert JSON to pretty string
     static std::string to_string(const json& j, int indent = 2);
 

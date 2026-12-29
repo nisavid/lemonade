@@ -237,6 +237,11 @@ json McpServer::internal_error_response(const std::string& message) {
 }
 
 std::string McpServer::handle_request_body(const std::string& body) {
+    if (utils::JsonUtils::exceeds_max_nesting(body)) {
+        return make_error_response(nullptr, kJsonRpcParseError, utils::JsonUtils::kNestingError)
+            .dump();
+    }
+
     json parsed;
     try {
         parsed = json::parse(body);
