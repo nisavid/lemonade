@@ -131,7 +131,10 @@ assert.equal(rule(styles, '.code-block', 'styles.css').background, 'var(--surfac
 const interceptor = shim.match(/const CLICK_INTERCEPTOR_JS: &str = r#"([\s\S]*?)"#;/)?.[1];
 assert.ok(interceptor, 'the desktop link script was found');
 assert.doesNotThrow(() => new Function(interceptor), 'the desktop link script parses');
-assert.doesNotMatch(shim, /decide_policy|is_external_url/, 'navigation is decided in one place');
+assert.doesNotMatch(shim, /is_external_url/);
+const policyHandlers = shim.split('decide_policy').slice(1);
+assert.equal(policyHandlers.length, 1);
+assert.match(policyHandlers[0].split('\n    });')[0], /window_guard::is_app_page\(/, 'navigation is decided in one place');
 assert.doesNotMatch(cargo, /decide-policy/);
 
 console.log('chat reply content contracts passed');

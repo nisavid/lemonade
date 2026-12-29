@@ -2,7 +2,7 @@
 //! from Chromium that don't have a tauri.conf.json equivalent:
 //!
 //! 1. **External-link interception** — anchor clicks targeting `http(s)://`
-//!    URLs (including inside cross-origin iframes like the marketplace) should
+//!    URLs (including inside cross-origin iframes) should
 //!    open in the system browser instead of navigating the webview. The
 //!    Electron version did this via `setWindowOpenHandler` + per-frame
 //!    `executeJavaScript`. The Tauri equivalent: register a *user script*
@@ -11,19 +11,30 @@
 //!    directly, child frames postMessage their hrefs up to the top frame,
 //!    which routes them through `openExternal`.
 //!
-//! 2. **Microphone permission auto-grant** — the original transcription
-//!    panel relied on Electron's `setPermissionRequestHandler` granting
-//!    `media` without prompting. Per platform:
+//! 2. **Microphone and camera for the app's own page** — the original
+//!    transcription panel relied on Electron's `setPermissionRequestHandler`
+//!    granting `media` without prompting. Per platform:
 //!      - Linux (webkit2gtk): not auto-granted by wry; we connect the
-//!        `permission-request` signal and allow `UserMediaPermissionRequest`,
+//!        `permission-request` signal and answer `UserMediaPermissionRequest`,
 //!        plus enable `media-stream` / `webrtc` / `mediasource` settings.
 //!      - macOS (WKWebView): wry's default `WryWebViewUIDelegate` already
-//!        auto-grants every media-capture request — nothing to do here.
-//!      - Windows (WebView2): not auto-granted by wry (only clipboard is);
-//!        we subscribe to `PermissionRequested` and allow Microphone and
+//!        auto-grants every media-capture request. `window_guard.rs` keeps
+//!        other pages out of the window.
+//!      - Windows (WebView2): not auto-granted by wry;
+//!        we subscribe to `PermissionRequested` and answer for Microphone and
 //!        Camera.
+//!
+//! 3. **Links that a person opens past the click script** (Linux and Windows)
+//!    — from the context menu, for example. `window_guard.rs` keeps the page
+//!    out of the app, and the handlers here open it in the system browser.
+//!
+//! 4. **The app's own pages only** (Linux and Windows) — a handler here checks
+//!    the page's address with `window_guard.rs`.
 
-use tauri::WebviewWindow;
+use tauri::{Manager, WebviewWindow};
+use url::Url;
+
+use crate::window_guard;
 
 const CLICK_INTERCEPTOR_JS: &str = r#"
 (() => {
@@ -117,7 +128,8 @@ const CLICK_INTERCEPTOR_JS: &str = r#"
 /// Install every platform-specific shim. Called once from `setup()` after the
 /// main window has been created.
 pub(crate) fn apply(window: &WebviewWindow) {
-    if let Err(err) = window.with_webview(install_platform_shim) {
+    let app = window_guard::app_url(window.config());
+    if let Err(err) = window.with_webview(move |webview| install_platform_shim(webview, app)) {
         log::warn!("Failed to install platform webview shim: {err}");
     }
 }
@@ -125,10 +137,13 @@ pub(crate) fn apply(window: &WebviewWindow) {
 // ---------- Linux (webkit2gtk) ----------
 
 #[cfg(target_os = "linux")]
-fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
-    use glib::object::ObjectExt;
+fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
+    use glib::object::{Cast, ObjectExt};
+    use std::{cell::Cell, rc::Rc};
     use webkit2gtk::{
-        PermissionRequestExt, SettingsExt, UserContentInjectedFrames, UserContentManagerExt,
+        AuthenticationRequestExt, ContextMenuAction, ContextMenuExt, ContextMenuItemExt, LoadEvent,
+        PermissionRequestExt, PolicyDecisionExt, ResponsePolicyDecision, ResponsePolicyDecisionExt,
+        SettingsExt, URIRequestExt, UserContentInjectedFrames, UserContentManagerExt,
         UserMediaPermissionRequest, UserScript, UserScriptInjectionTime, WebViewExt,
     };
 
@@ -139,16 +154,94 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
         settings.set_enable_media_stream(true);
         settings.set_enable_mediasource(true);
         settings.set_enable_webrtc(true);
+        settings.set_javascript_can_open_windows_automatically(false);
     }
 
-    // Auto-grant microphone/camera permission requests.
-    wv.connect_permission_request(|_wv, request| {
+    // Grant microphone/camera requests of the app's own page. The request
+    // itself doesn't name an origin.
+    let own = app.clone();
+    wv.connect_permission_request(move |wv, request| {
         if request.is::<UserMediaPermissionRequest>() {
-            request.allow();
+            let page = wv.uri().unwrap_or_default();
+            if window_guard::is_app_page(&page, &own) {
+                request.allow();
+            } else {
+                request.deny();
+            }
             true
         } else {
             false
         }
+    });
+
+    // Only the app's own pages go on. WebKit asks this when it has a response
+    // and hasn't shown anything of it yet. Kept beside the navigation hook on
+    // purpose; both must agree.
+    let own = app.clone();
+    wv.connect_decide_policy(move |_wv, decision, _type| {
+        let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
+            return false;
+        };
+        let page = response.request().and_then(|request| request.uri());
+        if !response.is_main_frame_main_resource()
+            || window_guard::is_app_page(&page.unwrap_or_default(), &own)
+        {
+            return false;
+        }
+        decision.ignore();
+        true
+    });
+
+    // While the window loads, only a proxy can ask a person to sign in. Don't
+    // narrow this by `wv.uri()`: it isn't settled at that moment.
+    wv.connect_authenticate(|wv, request| {
+        if request.is_for_proxy() || !wv.is_loading() {
+            return false;
+        }
+        request.cancel();
+        true
+    });
+
+    // When a load that isn't the app's own page fails, the app stays in the
+    // window or is loaded again. The app's own page is never redirected, and a
+    // `blob:` address isn't the page.
+    let redirected = Rc::new(Cell::new(false));
+    let seen = redirected.clone();
+    wv.connect_load_changed(move |_wv, event| match event {
+        LoadEvent::Started | LoadEvent::Finished => seen.set(false),
+        LoadEvent::Redirected => seen.set(true),
+        _ => {}
+    });
+    let own = app.clone();
+    wv.connect_load_failed(move |wv, event, address, _err| {
+        let page = !address.starts_with("blob:") && window_guard::is_app_page(address, &own);
+        if page && !redirected.get() {
+            return false;
+        }
+        if event == LoadEvent::Committed {
+            wv.load_uri(own.as_str());
+        }
+        true
+    });
+
+    // A new window never opens in the app. WebKit reports only the ones that a
+    // person asked for, given the setting above.
+    wv.connect_create(move |_wv, action| {
+        if let Some(uri) = action.request().and_then(|request| request.uri()) {
+            window_guard::open_asked(&uri, &app);
+        }
+        None
+    });
+
+    // "Open Link" targets this window, and WebKit doesn't report it as a
+    // person's request. "Open Link in New Window" covers web links.
+    wv.connect_context_menu(|_wv, menu, _event, _hit| {
+        for item in menu.items() {
+            if item.stock_action() == ContextMenuAction::OpenLink {
+                menu.remove(&item);
+            }
+        }
+        false
     });
 
     // Inject the click interceptor into every frame on every page load.
@@ -167,7 +260,7 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
 // ---------- macOS (WKWebView) ----------
 
 #[cfg(target_os = "macos")]
-fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
+fn install_platform_shim(webview: tauri::webview::PlatformWebview, _app: Url) {
     // `WKUserScript::alloc(mtm: MainThreadMarker)` is provided by objc2's
     // `MainThreadOnly` trait. rustc 1.94+ enforces both:
     //   1. The trait must be in scope at the call site (E0599 if missing).
@@ -216,13 +309,17 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
 // ---------- Windows (WebView2) ----------
 
 #[cfg(target_os = "windows")]
-fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
+fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_CAMERA,
         COREWEBVIEW2_PERMISSION_KIND_MICROPHONE, COREWEBVIEW2_PERMISSION_STATE_ALLOW,
+        COREWEBVIEW2_PERMISSION_STATE_DENY,
     };
-    use webview2_com::PermissionRequestedEventHandler;
-    use windows::core::HSTRING;
+    use webview2_com::{
+        take_pwstr, NavigationStartingEventHandler, NewWindowRequestedEventHandler,
+        PermissionRequestedEventHandler,
+    };
+    use windows::core::{BOOL, HSTRING, PWSTR};
 
     let controller = webview.controller();
     let core = match unsafe { controller.CoreWebView2() } {
@@ -233,21 +330,69 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
         }
     };
 
-    // Auto-grant microphone + camera. Clipboard is already auto-granted by wry.
+    // Grant microphone + camera to the app's own origin only.
     let mut token = 0i64;
-    let handler = PermissionRequestedEventHandler::create(Box::new(|_, args| {
+    let own = app.clone();
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
         let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
         unsafe { args.PermissionKind(&mut kind)? };
         if kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE
             || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA
         {
-            unsafe { args.SetState(COREWEBVIEW2_PERMISSION_STATE_ALLOW)? };
+            let mut uri = PWSTR::null();
+            unsafe { args.Uri(&mut uri)? };
+            let state = if window_guard::is_app_page(&take_pwstr(uri), &own) {
+                COREWEBVIEW2_PERMISSION_STATE_ALLOW
+            } else {
+                COREWEBVIEW2_PERMISSION_STATE_DENY
+            };
+            unsafe { args.SetState(state)? };
         }
         Ok(())
     }));
     if let Err(err) = unsafe { core.add_PermissionRequested(&handler, &mut token) } {
         log::warn!("WebView2: add_PermissionRequested failed: {err}");
+    }
+
+    // Only the app's own pages go on. An http or https address opens in the
+    // system browser when a person asked for it. wry's own handler denies
+    // every new window.
+    let own = app.clone();
+    let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let (mut asked, mut uri) = (BOOL::default(), PWSTR::null());
+        unsafe {
+            args.IsUserInitiated(&mut asked)?;
+            args.Uri(&mut uri)?;
+        }
+        let uri = take_pwstr(uri);
+        if !window_guard::is_app_page(&uri, &own) {
+            unsafe { args.SetCancel(true)? };
+        }
+        if asked.as_bool() {
+            window_guard::open_asked(&uri, &own);
+        }
+        Ok(())
+    }));
+    if let Err(err) = unsafe { core.add_NavigationStarting(&handler, &mut token) } {
+        log::warn!("WebView2: add_NavigationStarting failed: {err}");
+    }
+    let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+        let Some(args) = args else { return Ok(()) };
+        let (mut asked, mut uri) = (BOOL::default(), PWSTR::null());
+        unsafe {
+            args.IsUserInitiated(&mut asked)?;
+            args.Uri(&mut uri)?;
+        }
+        let uri = take_pwstr(uri);
+        if asked.as_bool() {
+            window_guard::open_asked(&uri, &app);
+        }
+        Ok(())
+    }));
+    if let Err(err) = unsafe { core.add_NewWindowRequested(&handler, &mut token) } {
+        log::warn!("WebView2: add_NewWindowRequested failed: {err}");
     }
 
     // Inject the click interceptor into every frame on every navigation.

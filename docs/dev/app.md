@@ -7,7 +7,7 @@ Tauri uses WebView2 on Windows, WKWebView on macOS, and webkit2gtk on Linux. It 
 ## State and responsibilities
 
 - **Server (`lemond`):** downloaded and loaded models, backends, custom model definitions, persistent model load settings, and server configuration.
-- **Desktop host:** native window features, deep links (`lemonade://`), and host settings such as the saved server endpoint and an API key when the user elects to remember it. The Rust host handles `app_settings.json` through `src-tauri/src/settings.rs`. It still listens for UDP announcements, but the app does not use them.
+- **Desktop host:** native window features, deep links (`lemonade://`), and host settings such as the saved server endpoint and an API key when the user elects to remember it. The Rust host handles `app_settings.json` through `src-tauri/src/settings.rs`. It still listens for UDP announcements, but the app does not use them. The desktop host keeps its window on the app's own pages (`src-tauri/src/window_guard.rs`). Web links that a person opens go to the system browser; on macOS, only clicked links do.
 - **React renderer:** client-local UI preferences, selected tools, Favorites, and browser chat history (enabled by default). Persistent history strips attached and generated media. These values are not server-side user accounts.
 
 The desktop app connects to the saved endpoint or `http://127.0.0.1:13305` (`LEMONADE_BASE_URL` if set at build time). Set other ports or remote servers under **Settings > Server**. Server health and other API requests use the regular HTTP client, not a separate Rust-side proxy.

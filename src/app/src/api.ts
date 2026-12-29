@@ -212,8 +212,8 @@ function modelInfoKey(model: ModelInfo | null | undefined): string {
 
 
 export function blobFromDataUrl(dataUrl: string): Blob {
-  const match = /^data:([^;,]+)?(;base64)?,(.*)$/s.exec(dataUrl);
-  if (!match) throw new Error('Expected an image data URL for editing.');
+  const match = /^data:([^,]*?)(;base64)?,(.*)$/is.exec(dataUrl);
+  if (!match) throw new Error('Expected a data URL.');
   const mime = match[1] || 'image/png';
   const isBase64 = Boolean(match[2]);
   const payload = match[3] || '';

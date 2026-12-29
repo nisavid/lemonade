@@ -148,6 +148,29 @@ function extractImageEdit() {
   return module.exports.TestClient;
 }
 
+async function testBlobFromDataUrl() {
+  const source = fs.readFileSync(path.join(root, 'src/api.ts'), 'utf8');
+  const from = source.indexOf('export function blobFromDataUrl(');
+  const to = source.indexOf('export type ConnectionStatus', from);
+  assert.ok(from >= 0 && to > from);
+  const module = { exports: {} };
+  new Function('module', 'exports', transpile(source.slice(from, to)))(module, module.exports);
+  for (const [url, type, text] of [
+    ['data:image/png;base64,b2s=', 'image/png', 'ok'],
+    ['data:audio/ogg;codecs=opus;base64,b2s=', 'audio/ogg;codecs=opus', 'ok'],
+    ['data:text/plain;charset=utf-8,a%2Cb,c', 'text/plain;charset=utf-8', 'a,b,c'],
+    ['data:;base64,b2s=', 'image/png', 'ok'],
+    ['DATA:image/png;BASE64,b2s=', 'image/png', 'ok'],
+  ]) {
+    const blob = module.exports.blobFromDataUrl(url);
+    assert.equal(blob.type, type);
+    assert.equal(await blob.text(), text);
+  }
+  for (const url of ['blob:x', 'data:image/png;base64', 'data:image/png;base64,?']) {
+    assert.throws(() => module.exports.blobFromDataUrl(url));
+  }
+}
+
 async function testImageEditTransport() {
   const TestClient = extractImageEdit();
   const client = new TestClient();
@@ -226,6 +249,7 @@ function testIntegrationGuards() {
 
 (async () => {
   await testRegistry();
+  await testBlobFromDataUrl();
   await testImageEditTransport();
   testIntegrationGuards();
   console.log('Conversation image references: registry, transport, and integration guards passed');
