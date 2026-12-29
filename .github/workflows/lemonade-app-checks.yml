@@ -18,6 +18,8 @@ on:
       - 'src/cpp/server/runtime_config.cpp'
       - 'src/cpp/server/model_manager.cpp'
       - 'src/cpp/server/models/scan_catalog.cpp'
+      # Serves the page that the real-server tests load.
+      - 'src/cpp/server/core/web_ui.cpp'
   merge_group:
 
 permissions:

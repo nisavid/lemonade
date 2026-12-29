@@ -1,11 +1,13 @@
 """
-Regression tests for the /web-app/ static asset route.
+Regression tests for the web app page and the /web-app/ static asset route.
 
 Tests the path-traversal security fix:
 - Normal assets return 200
 - Encoded traversal attempts are rejected with 403
 - Nonexistent assets return 404
 - Windows validation note (string-prefix check was broken on Windows)
+
+Tests the web app page's security headers and per-response nonce.
 
 Requires a running server (started by the installer or manually).
 No inference backends are needed.
@@ -14,9 +16,15 @@ Usage:
     python server_webapp.py
 """
 
+import base64
+import hashlib
+import html
 import os
+import re
 import sys
 import unittest
+from urllib.parse import quote
+
 import requests
 
 from utils.server_base import (
@@ -96,6 +104,20 @@ class WebAppAssetTests(ServerTestBase):
             f"Encoded traversal to existing file should return 403, got {resp.status_code}",
         )
         print("[OK] URL-encoded traversal to backend_versions.json returned 403")
+
+        # The answer for a file outside web-app does not depend on whether it exists.
+        rooted = os.path.splitdrive(os.path.abspath(__file__))[1]
+        for path in (
+            "..%2f..%2fresources%2fnonexistent-file-xyz123.json",
+            quote(rooted, safe=""),
+            quote(rooted + ".nonexistent", safe=""),
+        ):
+            with self.subTest(path=path):
+                resp = requests.get(
+                    f"http://localhost:{PORT}/web-app/{path}", timeout=TIMEOUT_DEFAULT
+                )
+                self.assertEqual(resp.status_code, 403)
+        print("[OK] Names outside web-app returned 403")
 
     def test_004_double_encoded_traversal_rejected(self):
         """Double-encoded traversal should be rejected with 403."""
@@ -186,6 +208,147 @@ class WebAppAssetTests(ServerTestBase):
         5. Verify: curl http://localhost:13305/nonexistent.js -> 404
         """
         self.skipTest("Windows validation must be done manually on a Windows build")
+
+    def _get_page(self, path):
+        """Fetch a page of the web app and return its body and parsed policy."""
+        resp = requests.get(f"http://localhost:{PORT}{path}", timeout=TIMEOUT_DEFAULT)
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/html", resp.headers.get("Content-Type", ""))
+        self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertIn("no-store", resp.headers.get("Cache-Control", ""))
+        directives = [
+            directive.split()
+            for directive in resp.headers["Content-Security-Policy"].split(";")
+        ]
+        return resp.text, {name: sources for name, *sources in directives}
+
+    def test_009_every_page_route_sends_policy_with_fresh_nonce(self):
+        """Each HTML route sends the policy, and its nonce is on every inline script."""
+        if not self._is_webapp_available():
+            self.skipTest("Web app not available on this server")
+
+        nonces = set()
+        paths = [
+            "/",
+            "/",
+            "/web-app",
+            "/web-app/",
+            "/web-app/index.html",
+            "/index.html",
+            "/app",
+            "/client/route?q=%3Cscript%3E",
+        ]
+        for path in paths:
+            with self.subTest(path=path):
+                body, policy = self._get_page(path)
+                page_nonces = [
+                    source[len("'nonce-") : -1]
+                    for source in policy["script-src"]
+                    if source.startswith("'nonce-")
+                ]
+                self.assertEqual(len(page_nonces), 1)
+                self.assertGreaterEqual(len(base64.b64decode(page_nonces[0])), 16)
+                self.assertNotIn(page_nonces[0], nonces)
+                nonces.add(page_nonces[0])
+
+                self.assertIn("window.api = {", body)
+                inline = [
+                    tag
+                    for tag in re.findall(r"<script\b[^>]*>", body, re.IGNORECASE)
+                    if " src=" not in tag
+                ]
+                self.assertEqual(set(inline), {f'<script nonce="{page_nonces[0]}">'})
+
+                self.assertNotIn("'unsafe-inline'", policy["script-src"])
+                self.assertNotIn("'unsafe-eval'", policy["script-src"])
+                self.assertEqual(policy["worker-src"], ["'self'"])
+                for name in (
+                    "object-src",
+                    "base-uri",
+                    "form-action",
+                    "frame-src",
+                    "frame-ancestors",
+                ):
+                    self.assertEqual(policy[name], ["'none'"], name)
+        print("[OK] Every page route sends the policy with its own nonce")
+
+    def test_010_policy_hash_matches_inline_event_handlers(self):
+        """The policy allows exactly the inline event handlers that the page has."""
+        if not self._is_webapp_available():
+            self.skipTest("Web app not available on this server")
+
+        body, policy = self._get_page("/")
+        tags = "".join(re.findall(r"<(?!script|style)[a-z][^>]*>", body, re.IGNORECASE))
+        handlers = re.findall(r"""\son[a-z]+=("[^"]*"|'[^']*')""", tags, re.IGNORECASE)
+        hashes = {
+            "'sha256-"
+            + base64.b64encode(
+                hashlib.sha256(html.unescape(handler[1:-1]).encode()).digest()
+            ).decode()
+            + "'"
+            for handler in handlers
+        }
+        self.assertTrue(hashes)
+        self.assertEqual(
+            {s for s in policy["script-src"] if s.startswith("'sha256-")}, hashes
+        )
+        print("[OK] Policy hashes match the page's inline event handlers")
+
+    def test_011_policy_is_not_sent_with_other_responses(self):
+        """API responses, errors, and plain assets do not carry the page's policy."""
+        if not self._is_webapp_available():
+            self.skipTest("Web app not available on this server")
+
+        self._get_page("/")
+        for path in (
+            "/api/v1/health",
+            "/v1/models",
+            "/v1/docs",
+            "/live",
+            "/api/v1/nonexistent",
+            "/nonexistent-file-xyz123.js",
+            "/web-app/nonexistent.html",
+            "/renderer.bundle.js",
+        ):
+            with self.subTest(path=path):
+                resp = requests.get(
+                    f"http://localhost:{PORT}{path}", timeout=TIMEOUT_DEFAULT
+                )
+                self.assertNotIn("Content-Security-Policy", resp.headers)
+        print("[OK] Other responses do not carry the page's policy")
+
+    def test_012_page_headers_do_not_depend_on_the_file_name(self):
+        """Every name that returns the page's file returns it with its headers."""
+        if not self._is_webapp_available():
+            self.skipTest("Web app not available on this server")
+
+        for path in (
+            "/web-app/index.HTML",
+            "/web-app/index.html.",
+            "/web-app/index.html%20",
+            "/web-app/.%2f",
+        ):
+            with self.subTest(path=path):
+                resp = requests.get(
+                    f"http://localhost:{PORT}{path}", timeout=TIMEOUT_DEFAULT
+                )
+                if resp.status_code == 200:
+                    self._get_page(path)
+                else:
+                    self.assertEqual(resp.status_code, 404)
+
+        for path in (
+            "/index.html%00.js",
+            "/web-app/index.html%00.js",
+            "/web-app/index.html::$DATA",
+            "/web-app/missing/..%2findex.html",
+        ):
+            with self.subTest(path=path):
+                resp = requests.get(
+                    f"http://localhost:{PORT}{path}", timeout=TIMEOUT_DEFAULT
+                )
+                self.assertEqual(resp.status_code, 403)
+        print("[OK] The page has its headers under every name")
 
 
 def main():

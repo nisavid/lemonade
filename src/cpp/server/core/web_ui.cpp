@@ -1,15 +1,19 @@
 #include "lemon/server/web_ui.h"
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <string>
 
 #include <lemon/utils/aixlog.hpp>
 #include <nlohmann/json.hpp>
+#include <openssl/rand.h>
 
 #include "lemon/model_manager.h"
 #include "lemon/server/http_listener.h"
 #include "lemon/server/model_json.h"
+#include "lemon/utils/json_utils.h"
 #include "lemon/utils/path_utils.h"
 
 namespace fs = std::filesystem;
@@ -22,6 +26,38 @@ void set_no_cache_headers(httplib::Response& res) {
     res.set_header("Cache-Control", "no-cache, no-store, must-revalidate");
     res.set_header("Pragma", "no-cache");
     res.set_header("Expires", "0");
+}
+
+bool generate_nonce(std::string& nonce) {
+    std::string bytes(16, '\0');
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(bytes.data()),
+                   static_cast<int>(bytes.size())) != 1) {
+        return false;
+    }
+    nonce = utils::JsonUtils::base64_encode(bytes);
+    return true;
+}
+
+// style-src has no nonce: one would make browsers ignore 'unsafe-inline', which the
+// app's injected styles need. The hash is that of the stylesheet link's onload
+// attribute in src/app/src/index.html and must change with it.
+void set_web_app_security_headers(httplib::Response& res, const std::string& nonce) {
+    res.set_header("Content-Security-Policy",
+        "default-src 'self'; "
+        "script-src 'self' 'nonce-" + nonce + "' 'wasm-unsafe-eval' 'unsafe-hashes' "
+            "'sha256-1jAmyYXcRq6zFldLe/GCgIDJBiOONdXjTLgEFMDnDSM='; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob: https:; "
+        "media-src 'self' data: blob: http: https:; "
+        "font-src 'self' data:; "
+        "connect-src 'self' data: blob: http: https: ws: wss:; "
+        "worker-src 'self'; "
+        "frame-src 'none'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'none'; "
+        "frame-ancestors 'none'");
+    res.set_header("X-Content-Type-Options", "nosniff");
 }
 
 bool read_file(const std::string& path, std::string& content) {
@@ -41,7 +77,20 @@ void replace_all(std::string& text, const std::string& from, const std::string& 
 }
 
 void serve_web_app_asset(const std::string& web_app_dir, const std::string& file_path,
-                         httplib::Response& res) {
+                         const httplib::Server::Handler& serve_page,
+                         const httplib::Request& req, httplib::Response& res) {
+    // No file of the web app has a root, a ".." part, a control character, or a
+    // colon in its name.
+    const fs::path name(file_path);
+    if (name.has_root_path() ||
+        std::find(name.begin(), name.end(), fs::path("..")) != name.end() ||
+        std::any_of(file_path.begin(), file_path.end(),
+                    [](unsigned char c) { return std::iscntrl(c) || c == ':'; })) {
+        res.status = 403;
+        res.set_content("Forbidden", "text/plain");
+        return;
+    }
+
     std::error_code ec;
 
     auto base = fs::weakly_canonical(fs::path(web_app_dir), ec);
@@ -51,7 +100,7 @@ void serve_web_app_asset(const std::string& web_app_dir, const std::string& file
         return;
     }
 
-    auto candidate = fs::weakly_canonical(base / file_path, ec);
+    auto candidate = fs::canonical(base / name, ec);
     if (ec) {
         res.status = 404;
         res.set_content("File not found", "text/plain");
@@ -63,22 +112,35 @@ void serve_web_app_asset(const std::string& web_app_dir, const std::string& file
     // correctly on Windows where path separators differ.
     auto relative = fs::relative(candidate, base, ec);
     if (ec || relative.empty() || relative.is_absolute()) {
-        // empty = candidate == base (directory, not a file)
+        // empty = another root, such as another drive on Windows
         // is_absolute = somehow escaped (shouldn't happen after canonicalization)
         res.status = 403;
         res.set_content("Forbidden", "text/plain");
         return;
     }
-    // Belt-and-suspenders: reject if any path component is ".."
-    // (weakly_canonical should have resolved it, but this catches
-    // edge cases on exotic filesystems). Check components, not
-    // substrings, so legitimate filenames like "my..file.js" are allowed.
+    // A link in the folder can lead out of it; the relative path then has a ".."
+    // part. Compare whole parts, so that names like "my..file.js" are allowed.
     for (const auto& part : relative) {
         if (part == "..") {
             res.status = 403;
             res.set_content("Forbidden", "text/plain");
             return;
         }
+    }
+
+    if (!fs::is_regular_file(candidate, ec)) {
+        res.status = 404;
+        res.set_content("File not found", "text/plain");
+        return;
+    }
+
+    std::string ext = candidate.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    // The page needs its nonce and headers, so it is never sent as a plain asset.
+    if (ext == ".html" || ext == ".htm") {
+        serve_page(req, res);
+        return;
     }
 
     std::string content;
@@ -89,12 +151,9 @@ void serve_web_app_asset(const std::string& web_app_dir, const std::string& file
     }
 
     std::string content_type = "application/octet-stream";
-    size_t dot_pos = file_path.rfind('.');
-    if (dot_pos != std::string::npos) {
-        std::string ext = file_path.substr(dot_pos);
+    if (!ext.empty()) {
         if (ext == ".js") content_type = "text/javascript";
         else if (ext == ".css") content_type = "text/css";
-        else if (ext == ".html") content_type = "text/html";
         else if (ext == ".woff") content_type = "font/woff";
         else if (ext == ".woff2") content_type = "font/woff2";
         else if (ext == ".ttf") content_type = "font/ttf";
@@ -247,6 +306,19 @@ window.api = {
                 html.insert(head_end_pos, mock_api);
             }
 
+            std::string nonce;
+            if (!generate_nonce(nonce)) {
+                LOG(ERROR, "Server") << "Could not generate a nonce for the web app page" << std::endl;
+                res.status = 500;
+                res.set_content("{\"error\": \"Internal server error\"}", "application/json");
+                return;
+            }
+
+            // Only the static template and the constant above are in the page here,
+            // so every inline script that gets the nonce is the app's own.
+            replace_all(html, "<script>", "<script nonce=\"" + nonce + "\">");
+
+            set_web_app_security_headers(res, nonce);
             set_no_cache_headers(res);
             res.set_content(html, "text/html");
         };
@@ -256,18 +328,19 @@ window.api = {
         // Also serve at /web-app for backwards compatibility
         server.Get("/web-app/?", serve_web_app_html);
 
-        server.Get("/favicon.ico", [web_app_dir](const httplib::Request&, httplib::Response& res) {
-            serve_web_app_asset(web_app_dir, "favicon.ico", res);
+        server.Get("/favicon.ico", [web_app_dir, serve_web_app_html](const httplib::Request& req, httplib::Response& res) {
+            serve_web_app_asset(web_app_dir, "favicon.ico", serve_web_app_html, req, res);
         });
 
         server.Get(R"(/([^/]+\.(js|css|woff|woff2|ttf|svg|png|jpg|jpeg|json|ico)))",
-                   [web_app_dir](const httplib::Request& req, httplib::Response& res) {
-            serve_web_app_asset(web_app_dir, req.matches[1].str(), res);
+                   [web_app_dir, serve_web_app_html](const httplib::Request& req, httplib::Response& res) {
+            serve_web_app_asset(web_app_dir, req.matches[1].str(), serve_web_app_html, req, res);
         });
 
         // Keep /web-app/ prefix routes for backwards compatibility
-        server.Get(R"(/web-app/(.+))", [web_app_dir](const httplib::Request& req, httplib::Response& res) {
-            serve_web_app_asset(web_app_dir, req.matches[1].str(), res);
+        server.Get(R"(/web-app/(.+))",
+                   [web_app_dir, serve_web_app_html](const httplib::Request& req, httplib::Response& res) {
+            serve_web_app_asset(web_app_dir, req.matches[1].str(), serve_web_app_html, req, res);
         });
 
         // SPA fallback: serve index.html for any unmatched GET route outside the API,
