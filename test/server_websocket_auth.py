@@ -45,10 +45,10 @@ def find_free_port():
 
 def find_lemond_binary():
     lemond = os.environ.get("LEMOND_BINARY")
-    if not lemond:
-        build = get_default_lemond_binary()
-        lemond = build if os.path.exists(build) else "lemond"
-    lemond = shutil.which(lemond)
+    if lemond:
+        lemond = shutil.which(lemond)
+    else:
+        lemond = shutil.which(get_default_lemond_binary()) or shutil.which("lemond")
     if not lemond:
         raise RuntimeError("lemond binary not found; build it or set LEMOND_BINARY")
     return lemond
