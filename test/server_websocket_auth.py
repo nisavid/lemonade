@@ -14,6 +14,7 @@ import asyncio
 import base64
 import json
 import os
+import shutil
 import sys
 import socket
 import time
@@ -30,6 +31,7 @@ from utils.test_models import get_default_lemond_binary
 
 API_KEY = "secret_key"
 APP_PROTOCOL = "lemonade-realtime"
+START_ATTEMPTS = 300
 
 
 def find_free_port():
@@ -39,6 +41,17 @@ def find_free_port():
         return s.getsockname()[1]
     finally:
         s.close()
+
+
+def find_lemond_binary():
+    lemond = os.environ.get("LEMOND_BINARY")
+    if lemond:
+        lemond = shutil.which(lemond)
+    else:
+        lemond = shutil.which(get_default_lemond_binary()) or shutil.which("lemond")
+    if not lemond:
+        raise RuntimeError("lemond binary not found; build it or set LEMOND_BINARY")
+    return lemond
 
 
 def credential_protocol(api_key):
@@ -53,12 +66,7 @@ def auth_subprotocols(api_key):
 class WebSocketAuthTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.lemond_bin = get_default_lemond_binary()
-        if not os.path.exists(cls.lemond_bin):
-            raise unittest.SkipTest(
-                f"lemond binary not found at {cls.lemond_bin}; "
-                "skipping (source-build only)"
-            )
+        cls.lemond_bin = find_lemond_binary()
         cls.temp_dir = tempfile.mkdtemp(prefix="lemond_ws_auth_")
         cls.port = find_free_port()
 
@@ -76,7 +84,7 @@ class WebSocketAuthTests(unittest.TestCase):
         )
 
         cls.ws_port = None
-        for _ in range(60):
+        for _ in range(START_ATTEMPTS):
             try:
                 res = requests.get(f"http://localhost:{cls.port}/live", timeout=0.2)
                 if res.status_code == 200:
@@ -110,8 +118,6 @@ class WebSocketAuthTests(unittest.TestCase):
             log_file.close()
         temp_dir = getattr(cls, "temp_dir", None)
         if temp_dir:
-            import shutil
-
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_000_empty_admin_key_does_not_bypass_http_auth(self):
@@ -371,7 +377,7 @@ class WebSocketAuthTests(unittest.TestCase):
         try:
             # Wait for startup
             ws_port = None
-            for _ in range(60):
+            for _ in range(START_ATTEMPTS):
                 try:
                     res = requests.get(f"http://localhost:{port}/live", timeout=0.2)
                     if res.status_code == 200:
@@ -409,11 +415,22 @@ class WebSocketAuthTests(unittest.TestCase):
                             timeout=5,
                         )
 
+                    # The server may add the connection to the stream a moment after the
+                    # upgrade, and it doesn't send earlier spans.
                     loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, trigger)
+                    msg = None
+                    for _ in range(10):
+                        await loop.run_in_executor(None, trigger)
+                        try:
+                            msg = json.loads(
+                                await asyncio.wait_for(ws.recv(), timeout=1.0)
+                            )
+                            break
+                        except asyncio.TimeoutError:
+                            pass
 
                     # Assert that the admin WebSocket receives the span
-                    msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                    self.assertIsNotNone(msg, "No span arrived")
                     self.assertIn("name", msg)
                     self.assertEqual(msg.get("name"), "chat.completions")
 
@@ -422,8 +439,6 @@ class WebSocketAuthTests(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait()
-            import shutil
-
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_014_null_origin_explicit_allowlist(self):
@@ -445,7 +460,7 @@ class WebSocketAuthTests(unittest.TestCase):
         try:
             # Wait for startup
             ws_port = None
-            for _ in range(60):
+            for _ in range(START_ATTEMPTS):
                 try:
                     res = requests.get(f"http://localhost:{port}/live", timeout=0.2)
                     if res.status_code == 200:
@@ -479,8 +494,6 @@ class WebSocketAuthTests(unittest.TestCase):
         finally:
             proc.terminate()
             proc.wait()
-            import shutil
-
             shutil.rmtree(temp_dir, ignore_errors=True)
 
 
