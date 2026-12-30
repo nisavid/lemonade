@@ -20,7 +20,8 @@ const COPY_FAILED_LABEL = 'Copy failed';
 
 /* ── Controls rendered by this component ──────────────────── */
 
-// Marks the controls this component rendered.
+// A message is untrusted text, so the click handlers act only on controls that
+// carry this page load's token.
 const OWN_CONTROL_ATTR = 'data-own-control';
 const OWN_CONTROL_TOKEN = Array.from(
   crypto.getRandomValues(new Uint8Array(16)),
