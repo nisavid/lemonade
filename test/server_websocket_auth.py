@@ -31,7 +31,6 @@ from utils.test_models import get_default_lemond_binary
 
 API_KEY = "secret_key"
 APP_PROTOCOL = "lemonade-realtime"
-# 0.05 s apart, so at least 15 s
 START_ATTEMPTS = 300
 
 
