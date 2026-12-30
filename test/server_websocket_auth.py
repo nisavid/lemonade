@@ -415,11 +415,22 @@ class WebSocketAuthTests(unittest.TestCase):
                             timeout=5,
                         )
 
+                    # The server may add the connection to the stream a moment after the
+                    # upgrade, and it doesn't send earlier spans.
                     loop = asyncio.get_running_loop()
-                    await loop.run_in_executor(None, trigger)
+                    msg = None
+                    for _ in range(10):
+                        await loop.run_in_executor(None, trigger)
+                        try:
+                            msg = json.loads(
+                                await asyncio.wait_for(ws.recv(), timeout=1.0)
+                            )
+                            break
+                        except asyncio.TimeoutError:
+                            pass
 
                     # Assert that the admin WebSocket receives the span
-                    msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                    self.assertIsNotNone(msg, "No span arrived")
                     self.assertIn("name", msg)
                     self.assertEqual(msg.get("name"), "chat.completions")
 
