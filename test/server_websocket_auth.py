@@ -47,8 +47,9 @@ def find_lemond_binary():
     lemond = os.environ.get("LEMOND_BINARY")
     if not lemond:
         build = get_default_lemond_binary()
-        lemond = build if os.path.exists(build) else shutil.which("lemond")
-    if not lemond or not os.path.exists(lemond):
+        lemond = build if os.path.exists(build) else "lemond"
+    lemond = shutil.which(lemond)
+    if not lemond:
         raise RuntimeError("lemond binary not found; build it or set LEMOND_BINARY")
     return lemond
 
