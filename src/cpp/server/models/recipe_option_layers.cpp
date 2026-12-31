@@ -5,14 +5,13 @@
 
 namespace lemon::models {
 
-RecipeOptions build_recipe_options(const ModelInfo& info, const nlohmann::json& authored,
-                                   const std::string& saved_key,
+RecipeOptions build_recipe_options(const ModelInfo& info, const std::string& saved_key,
                                    const nlohmann::json& saved_options) {
     nlohmann::json user_saved = utils::JsonUtils::has_key(saved_options, saved_key)
                                     ? saved_options[saved_key]
                                     : nlohmann::json(nullptr);
 
-    nlohmann::json model_layer = authored;
+    nlohmann::json model_layer = info.authored_options;
     if (is_zerank_2_model_info(info)) {
         merge_zeroentropy_logit_score_recipe_options(model_layer);
     }

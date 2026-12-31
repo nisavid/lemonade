@@ -918,6 +918,40 @@ static void test_options_land_on_the_live_row() {
           draft.count("Gone") == 0 && draft.size() == 1);
 }
 
+static void test_a_download_leaves_the_live_rows_options() {
+    lemon::models::AliasManager aliases{""};
+    ModelStore store{aliases};
+    const lemon::json current = {{"ctx_size", 8192}};
+    int replaced = 0;
+    const ModelArtifactStore artifacts{ModelArtifactStore::Hooks{
+        [&] {
+            if (replaced++ == 0) {
+                ModelStore::Write write(store);
+                ModelInfo& live = write.draft()["Alpha"];
+                live.authored_options = current;
+                live.recipe_options = RecipeOptions("llamacpp", current);
+            }
+            return (std::filesystem::temp_directory_path() / "store_patch_cache").string();
+        },
+        [](const ModelInfo&, const std::string&) -> std::unique_ptr<ArtifactSource> {
+            return nullptr;
+        },
+        [] { return std::string(); },
+    }};
+    ModelInfo alpha = row("Alpha");
+    alpha.checkpoints["main"] = "org/alpha:main.gguf";
+    alpha.authored_options = {{"ctx_size", 1024}};
+    publish(store, {{"Alpha", alpha}});
+
+    store.patch_download(artifacts, "Alpha", true);
+    const auto published = store.read();
+    check("the row was replaced while the download read the disk", replaced > 0);
+    check("the download still marks the row present", published->find("Alpha")->downloaded);
+    check("and leaves the options of the row it found",
+          published->find("Alpha")->authored_options == current &&
+              published->find("Alpha")->recipe_options.to_json() == current);
+}
+
 }  // namespace store_patch
 
 
@@ -945,6 +979,7 @@ int run() {
     store_patch::test_two_components_landing_together();
     store_patch::test_what_a_delete_takes_and_leaves();
     store_patch::test_options_land_on_the_live_row();
+    store_patch::test_a_download_leaves_the_live_rows_options();
     store_patch::test_a_cloud_row_is_never_corrected_to_not_downloaded();
     store_patch::test_a_collection_is_never_corrected_to_not_downloaded();
     store_patch::test_deleting_a_component_takes_its_collections_down();

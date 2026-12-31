@@ -446,9 +446,10 @@ void ModelStore::patch_download(const ModelArtifactStore& artifacts,
         if (check_source && it->second.registry_source != downloaded_info->registry_source) {
             return;
         }
-        // Options are patched into the live row without invalidating, so a save that
-        // landed while this read the disk keeps its answer.
+        // The live row's options are the current ones: while this read the disk, a save
+        // can have patched them without invalidating, or a registration been rebuilt.
         patched.recipe_options = it->second.recipe_options;
+        patched.authored_options = it->second.authored_options;
         it->second = std::move(patched);
         component_in_set = true;
     }

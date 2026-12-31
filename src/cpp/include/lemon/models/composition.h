@@ -42,11 +42,7 @@ void populate_model_metadata(ModelInfo& info, const ModelArtifactStore& artifact
 class ModelComposition {
 public:
     struct Deps {
-        // Fills `built` with the catalogs to read, product's own first. The
-        // `recipe_options` each row authored come back through `authored`, so no
-        // document is read twice.
-        std::function<void(std::map<std::string, nlohmann::json>& authored, CatalogSet& built)>
-            load_catalogs;
+        std::function<void(CatalogSet& built)> load_catalogs;
         // What the user saved, one snapshot for the whole pass: a concurrent options
         // write cannot then split the build across two states.
         std::function<nlohmann::json()> saved_options;

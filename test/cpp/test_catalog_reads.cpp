@@ -768,11 +768,7 @@ static void rejected_row_options_tests(const fs::path& scratch) {
         return parse_one(json{{"id", id}, {"path", document.string()}});
     };
 
-    std::map<std::string, json> options;
     CatalogSetDeps deps;
-    deps.registry_rows.recipe_options = [&options](const std::string& name, const json& authored) {
-        options[name] = authored;
-    };
     deps.pin_registries = [&row] {
         RegistryDocuments::Pin documents;
         documents.builtin = std::make_shared<const json>(
@@ -791,8 +787,9 @@ static void rejected_row_options_tests(const fs::path& scratch) {
         catalog->enumerate(accumulator);
     }
 
-    const auto ctx_size = [&options](const std::string& name) {
-        return options.count(name) ? options[name].value("ctx_size", 0) : 0;
+    const auto ctx_size = [&accumulator](const std::string& name) {
+        const json options = accumulator.models().at(name).authored_options;
+        return options.is_null() ? 0 : options.value("ctx_size", 0);
     };
     check("a built-in keeps its own options when a catalog row has its name",
           ctx_size("Builtin") == 1);

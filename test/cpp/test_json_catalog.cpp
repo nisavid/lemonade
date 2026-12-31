@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -41,7 +40,6 @@ struct Recorder {
     int paths = 0;
     int components = 0;
     int devices = 0;
-    std::map<std::string, json> authored;
 };
 
 RegistryRowRules rules(Recorder& rec, const std::string& prefix = {}, bool suggested = false) {
@@ -60,9 +58,6 @@ RegistryRowRules rules(Recorder& rec, const std::string& prefix = {}, bool sugge
     r.resolve_paths = [&rec](ModelInfo& info) {
         ++rec.paths;
         info.resolved_paths["main"] = "/tmp/" + info.model_name;
-    };
-    r.recipe_options = [&rec](const std::string& name, const json& authored) {
-        rec.authored[name] = authored;
     };
     return r;
 }
@@ -221,52 +216,37 @@ static void test_hooks_run_once_per_row_and_never_sink_it() {
           remote.components == std::vector<std::string>{"FromManifest"});
 }
 
-static void enumerate_row(const json& body, const RegistryRowRules& r) {
-    CatalogAccumulator acc;
-    JsonCatalog(CatalogDescriptor{"test"}, std::make_shared<const json>(json{{"M", body}}), r)
-        .enumerate(acc);
-}
-
-static void test_the_authored_options_layer_is_reported() {
+static void test_a_row_keeps_its_authored_options() {
     Recorder rec;
-    enumerate_row(json{{"recipe_options", {{"ctx_size", 4096}}}}, rules(rec));
-    check("the row's own options reach the caller", rec.authored.count("M") == 1);
-    check_eq("and they are the row's values", rec.authored["M"].dump(),
+    const RegistryRowRules r = rules(rec);
+    const auto authored = [&r](const json& body) { return row(body, r)->authored_options; };
+
+    check_eq("the entry has the row's own options",
+             authored(json{{"recipe_options", {{"ctx_size", 4096}}}}).dump(),
              json{{"ctx_size", 4096}}.dump());
-
-    Recorder untouched;
-    const RegistryRowRules r = rules(untouched);
-    enumerate_row(json{{"recipe_options", "not an object"}}, r);
-    check("a malformed options block is not reported", untouched.authored.empty());
-    enumerate_row(json{{"recipe", "llamacpp"}}, r);
-    check("a row with no options block reports nothing", untouched.authored.empty());
-
-    Recorder legacy;
-    enumerate_row(json{{"recipe", "sd-cpp"}, {"image_defaults", {{"steps", 4}, {"width", 512}}}},
-                  rules(legacy));
+    check("a malformed options block is ignored",
+          authored(json{{"recipe_options", "not an object"}}).is_null());
+    check("a row with no options block leaves none",
+          authored(json{{"recipe", "llamacpp"}}).is_null());
     check_eq("a retired image_defaults block registers as options",
-             legacy.authored["M"].dump(), json{{"steps", 4}, {"width", 512}}.dump());
-
-    Recorder both;
-    enumerate_row(json{{"recipe", "sd-cpp"},
-                       {"image_defaults", {{"steps", 4}, {"width", 512}}},
-                       {"recipe_options", {{"steps", 9}}}},
-                  rules(both));
+             authored(json{{"recipe", "sd-cpp"},
+                           {"image_defaults", {{"steps", 4}, {"width", 512}}}}).dump(),
+             json{{"steps", 4}, {"width", 512}}.dump());
     check_eq("and recipe_options wins every key both blocks name",
-             both.authored["M"].dump(), json{{"steps", 9}, {"width", 512}}.dump());
-
-    Recorder audio;
-    enumerate_row(json{{"recipe", "openmoss"},
-                       {"audio_defaults", {{"pcm_sample_rate", 48000}, {"pcm_channels", 2}}}},
-                  rules(audio));
+             authored(json{{"recipe", "sd-cpp"},
+                           {"image_defaults", {{"steps", 4}, {"width", 512}}},
+                           {"recipe_options", {{"steps", 9}}}}).dump(),
+             json{{"steps", 9}, {"width", 512}}.dump());
     check_eq("a retired audio_defaults block registers the same way",
-             audio.authored["M"].dump(),
+             authored(json{{"recipe", "openmoss"},
+                           {"audio_defaults", {{"pcm_sample_rate", 48000},
+                                               {"pcm_channels", 2}}}}).dump(),
              json{{"pcm_sample_rate", 48000}, {"pcm_channels", 2}}.dump());
 
     const ModelInfo not_extra =
         *row(json{{"checkpoint", "org/repo"}, {"labels", {"image"}},
                   {"image_defaults", {{"steps", 4}}},
-                  {"audio_defaults", {{"pcm_sample_rate", 24000}}}}, rules(legacy));
+                  {"audio_defaults", {{"pcm_sample_rate", 24000}}}}, r);
     check("a retired block is consumed, not handed to the backend as an extra",
           not_extra.extras.count("image_defaults") == 0 &&
               not_extra.extras.count("audio_defaults") == 0);
@@ -326,7 +306,7 @@ int main() {
     test_a_bad_row_costs_one_model();
     test_the_labels_hook_decides();
     test_hooks_run_once_per_row_and_never_sink_it();
-    test_the_authored_options_layer_is_reported();
+    test_a_row_keeps_its_authored_options();
     test_unconsumed_keys_survive_as_extras();
     test_a_requested_name_finds_its_row();
 

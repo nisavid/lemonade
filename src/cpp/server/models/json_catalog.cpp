@@ -194,6 +194,7 @@ std::optional<ModelInfo> parse_registry_row(const std::string& key, const json& 
     }
 
     parse_extras(info, row);
+    info.authored_options = row_recipe_options(row);
 
     info.type = get_model_type_from_labels(info.labels);
     if (rules.device_for_recipe) {
@@ -305,16 +306,7 @@ void JsonCatalog::enumerate(CatalogAccumulator& accumulator) const {
         if (!info) {
             continue;
         }
-        const std::string name = info->model_name;
-        const CatalogAccumulator::Outcome outcome =
-            accumulator.add(CatalogEntry{descriptor_.id, std::move(*info)}, descriptor_.claim);
-        if (outcome != CatalogAccumulator::Outcome::Added || !rules_.recipe_options) {
-            continue;
-        }
-        const json authored = row_recipe_options(row);
-        if (!authored.is_null()) {
-            rules_.recipe_options(name, authored);
-        }
+        accumulator.add(CatalogEntry{descriptor_.id, std::move(*info)}, descriptor_.claim);
     }
 }
 
