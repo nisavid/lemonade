@@ -1,26 +1,88 @@
 #pragma once
 
 #include "lemon/jobs/job_types.h"
+#include "lemon/utils/json_utils.h"
 
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lemon {
 namespace jobs {
 
+inline constexpr int kMaxExpressionNesting = 64;
+
+inline constexpr size_t kMaxReferencedBytes = 64u * 1024u * 1024u;
+
+class SizeBudget {
+public:
+    // A short value takes far more memory than its text.
+    static constexpr size_t kValueBytes = 64;
+
+    explicit SizeBudget(size_t bytes) : left_(bytes) {}
+
+    bool take(const json& value, bool escaped = false) {
+        if (!take_one(value, escaped)) return false;
+        // Recursion could exhaust the stack on a deep value.
+        std::vector<const json*> pending;
+        if (value.is_structured()) pending.push_back(&value);
+        while (!pending.empty()) {
+            const json& parent = *pending.back();
+            pending.pop_back();
+            for (auto it = parent.begin(); it != parent.end(); ++it) {
+                if (parent.is_object() && !take_text(it.key(), escaped)) return false;
+                if (!take_one(*it, escaped)) return false;
+                if (it->is_structured()) pending.push_back(&*it);
+            }
+        }
+        return true;
+    }
+
+    size_t left() const { return left_; }
+
+private:
+    bool take_one(const json& value, bool escaped) {
+        if (value.is_string()) return take_text(value.get_ref<const std::string&>(), escaped);
+        return take_bytes(kValueBytes);
+    }
+    bool take_text(const std::string& text, bool escaped) {
+        if (!take_bytes(kValueBytes) || !take_bytes(text.size())) return false;
+        for (size_t i = 0; escaped && i < text.size(); ++i) {
+            const char c = text[i];
+            if (c == '"' || c == '\\' || (c >= '\b' && c <= '\r' && c != '\v')) {
+                if (!take_bytes(1)) return false;
+            } else if ((unsigned char)c < 0x20 && !take_bytes(5)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    bool take_bytes(size_t bytes) {
+        if (bytes > left_) {
+            left_ = 0;
+            return false;
+        }
+        left_ -= bytes;
+        return true;
+    }
+
+    size_t left_;
+};
+
 namespace expr_detail {
 
-inline json resolve_ref_path(const std::string& path, const json& ctx) {
+inline const json& resolve_ref_path(const std::string& path, const json& ctx) {
     const json* cur = &ctx;
     size_t start = 0;
     while (start <= path.size()) {
         size_t dot = path.find('.', start);
         std::string seg = path.substr(start, dot == std::string::npos ? std::string::npos : dot - start);
-        if (cur->is_object() && cur->contains(seg)) {
-            cur = &(*cur)[seg];
+        const auto found = cur->is_object() ? cur->find(seg) : cur->end();
+        if (found != cur->end()) {
+            cur = &*found;
         } else if (cur->is_array()) {
             char* end = nullptr;
             long idx = std::strtol(seg.c_str(), &end, 10);
@@ -45,6 +107,29 @@ inline std::string stringify(const json& v) {
     return v.dump();
 }
 
+inline bool nests_deeper(const json& value, int levels) {
+    if (!value.is_structured()) return false;
+    if (levels == 0) return true;
+    for (const auto& e : value)
+        if (nests_deeper(e, levels - 1)) return true;
+    return false;
+}
+
+inline const json& resolve_ref(const std::string& path, const json& ctx, SizeBudget& budget,
+                               bool in_text = false) {
+    const json& value = resolve_ref_path(path, ctx);
+    const bool fits = in_text && value.is_number()
+                          ? budget.take(stringify(value))
+                          : budget.take(value, in_text && value.is_structured());
+    if (!fits)
+        throw JobError(400, "the references of a step must not put in more than "
+                                + std::to_string(kMaxReferencedBytes / (1024 * 1024)) + " MiB");
+    if (nests_deeper(value, utils::JsonUtils::kMaxNesting))
+        throw JobError(400, "a referenced value must not nest deeper than "
+                                + std::to_string(utils::JsonUtils::kMaxNesting) + " levels");
+    return value;
+}
+
 inline bool truthy(const json& v) {
     if (v.is_boolean()) return v.get<bool>();
     if (v.is_number()) return v.get<double>() != 0.0;
@@ -61,71 +146,63 @@ struct Token {
     double num = 0;
 };
 
-inline std::vector<Token> tokenize(const std::string& s) {
-    std::vector<Token> out;
-    size_t i = 0;
+inline Token next_token(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace((unsigned char)s[i])) i++;
+    if (i >= s.size()) return {Tok::End, "", 0};
     auto starts = [&](const char* op) {
         return s.compare(i, std::char_traits<char>::length(op), op) == 0;
     };
-    while (i < s.size()) {
-        char c = s[i];
-        if (std::isspace((unsigned char)c)) { i++; continue; }
-        if (starts("${")) {
-            size_t close = s.find('}', i + 2);
-            if (close == std::string::npos) throw JobError(400, "unterminated ${ in expression");
-            out.push_back({Tok::Ref, s.substr(i + 2, close - (i + 2)), 0});
-            i = close + 1;
-            continue;
-        }
-        if (c == '"' || c == '\'') {
-            char q = c;
-            size_t j = i + 1;
-            std::string lit;
-            while (j < s.size() && s[j] != q) {
-                if (s[j] == '\\' && j + 1 < s.size()) { lit.push_back(s[j + 1]); j += 2; }
-                else lit.push_back(s[j++]);
-            }
-            if (j >= s.size()) throw JobError(400, "unterminated string in expression");
-            out.push_back({Tok::Str, lit, 0});
-            i = j + 1;
-            continue;
-        }
-        if (std::isdigit((unsigned char)c) || (c == '.' && i + 1 < s.size() && std::isdigit((unsigned char)s[i + 1]))) {
-            char* end = nullptr;
-            double v = std::strtod(s.c_str() + i, &end);
-            out.push_back({Tok::Num, "", v});
-            i = end - s.c_str();
-            continue;
-        }
-        if (std::isalpha((unsigned char)c)) {
-            size_t j = i;
-            while (j < s.size() && (std::isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
-            std::string word = s.substr(i, j - i);
-            if (word == "true") out.push_back({Tok::True, word, 0});
-            else if (word == "false") out.push_back({Tok::False, word, 0});
-            else if (word == "null") out.push_back({Tok::Null, word, 0});
-            else throw JobError(400, "unexpected identifier '" + word + "' in expression");
-            i = j;
-            continue;
-        }
-        for (const char* op : {"&&", "||", "==", "!=", "<=", ">="}) {
-            if (starts(op)) { out.push_back({Tok::Op, op, 0}); i += 2; goto next; }
-        }
-        if (std::string("!<>+-*/()").find(c) != std::string::npos) {
-            out.push_back({Tok::Op, std::string(1, c), 0});
-            i++;
-            continue;
-        }
-        throw JobError(400, std::string("unexpected character '") + c + "' in expression");
-    next:;
+    const char c = s[i];
+    if (starts("${")) {
+        const size_t open = i + 2;
+        const size_t close = s.find('}', open);
+        if (close == std::string::npos) throw JobError(400, "unterminated ${ in expression");
+        i = close + 1;
+        return {Tok::Ref, s.substr(open, close - open), 0};
     }
-    out.push_back({Tok::End, "", 0});
-    return out;
+    if (c == '"' || c == '\'') {
+        size_t j = i + 1;
+        std::string lit;
+        while (j < s.size() && s[j] != c) {
+            if (s[j] == '\\' && j + 1 < s.size()) { lit.push_back(s[j + 1]); j += 2; }
+            else lit.push_back(s[j++]);
+        }
+        if (j >= s.size()) throw JobError(400, "unterminated string in expression");
+        i = j + 1;
+        return {Tok::Str, std::move(lit), 0};
+    }
+    if (std::isdigit((unsigned char)c) || (c == '.' && i + 1 < s.size() && std::isdigit((unsigned char)s[i + 1]))) {
+        char* end = nullptr;
+        const double v = std::strtod(s.c_str() + i, &end);
+        i = end - s.c_str();
+        return {Tok::Num, "", v};
+    }
+    if (std::isalpha((unsigned char)c)) {
+        size_t j = i;
+        while (j < s.size() && (std::isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+        std::string word = s.substr(i, j - i);
+        i = j;
+        if (word == "true") return {Tok::True, word, 0};
+        if (word == "false") return {Tok::False, word, 0};
+        if (word == "null") return {Tok::Null, word, 0};
+        throw JobError(400, "unexpected identifier '" + word + "' in expression");
+    }
+    for (const char* op : {"&&", "||", "==", "!=", "<=", ">="}) {
+        if (starts(op)) { i += 2; return {Tok::Op, op, 0}; }
+    }
+    if (std::string("!<>+-*/()").find(c) != std::string::npos) {
+        i++;
+        return {Tok::Op, std::string(1, c), 0};
+    }
+    if ((unsigned char)c >= 0x80)
+        throw JobError(400, "unexpected character outside ASCII in expression");
+    throw JobError(400, std::string("unexpected character '") + c + "' in expression");
 }
 
 class Parser {
 public:
-    Parser(std::vector<Token> toks, const json& ctx) : toks_(std::move(toks)), ctx_(ctx) {}
+    Parser(const std::string& expr, const json& ctx, SizeBudget& budget)
+        : expr_(expr), ctx_(ctx), budget_(budget), token_(next_token(expr_, pos_)) {}
 
     json parse() {
         json v = parse_or();
@@ -136,10 +213,26 @@ public:
     void set_syntax_only() { syntax_only_ = true; }
 
 private:
-    const Token& peek() const { return toks_[pos_]; }
-    const Token& advance() { return toks_[pos_++]; }
+    class Level {
+    public:
+        explicit Level(int& depth) : depth_(depth) {
+            if (depth_ >= kMaxExpressionNesting)
+                throw JobError(400, "expression must not nest deeper than "
+                                        + std::to_string(kMaxExpressionNesting) + " levels");
+            ++depth_;
+        }
+        ~Level() { --depth_; }
+        Level(const Level&) = delete;
+        Level& operator=(const Level&) = delete;
+
+    private:
+        int& depth_;
+    };
+
+    const Token& peek() const { return token_; }
+    Token advance() { return std::exchange(token_, next_token(expr_, pos_)); }
     bool accept_op(const char* op) {
-        if (peek().kind == Tok::Op && peek().text == op) { pos_++; return true; }
+        if (peek().kind == Tok::Op && peek().text == op) { advance(); return true; }
         return false;
     }
 
@@ -162,7 +255,10 @@ private:
         return l;
     }
     json parse_not() {
-        if (accept_op("!")) return !truthy(parse_not());
+        if (accept_op("!")) {
+            Level level(depth_);
+            return !truthy(parse_not());
+        }
         return parse_cmp();
     }
     json parse_cmp() {
@@ -203,24 +299,27 @@ private:
         return l;
     }
     json parse_unary() {
-        if (accept_op("-")) return -num(parse_unary(), "unary -");
+        if (accept_op("-")) {
+            Level level(depth_);
+            return -num(parse_unary(), "unary -");
+        }
         return parse_primary();
     }
     json parse_primary() {
-        const Token& t = peek();
-        switch (t.kind) {
-            case Tok::Num: advance(); return t.num;
-            case Tok::Str: advance(); return t.text;
+        switch (peek().kind) {
+            case Tok::Num: return advance().num;
+            case Tok::Str: return advance().text;
             case Tok::True: advance(); return true;
             case Tok::False: advance(); return false;
             case Tok::Null: advance(); return json(nullptr);
-            case Tok::Ref:
-                advance();
+            case Tok::Ref: {
+                const std::string path = advance().text;
                 if (syntax_only_) return json(nullptr);
-                return resolve_ref_path(t.text, ctx_);
+                return resolve_ref(path, ctx_, budget_);
+            }
             case Tok::Op:
-                if (t.text == "(") {
-                    advance();
+                if (accept_op("(")) {
+                    Level level(depth_);
                     json v = parse_or();
                     if (!accept_op(")")) throw JobError(400, "missing ) in expression");
                     return v;
@@ -253,36 +352,51 @@ private:
         throw JobError(400, "cannot order-compare these operand types");
     }
 
-    std::vector<Token> toks_;
+    const std::string& expr_;
     const json& ctx_;
+    SizeBudget& budget_;
     size_t pos_ = 0;
+    Token token_;
+    int depth_ = 0;
     bool syntax_only_ = false;
 };
 
+inline void check_nesting(const json& value, int levels) {
+    if (nests_deeper(value, levels))
+        throw JobError(400, "params must not nest deeper than "
+                                + std::to_string(utils::JsonUtils::kMaxNesting)
+                                + " levels, including the values of their references");
 }
 
-inline json resolve_refs(const json& value, const json& ctx) {
+}
+
+inline json resolve_refs(const json& value, const json& ctx, SizeBudget& budget,
+                         int levels = utils::JsonUtils::kMaxNesting) {
+    if (levels == 0) expr_detail::check_nesting(value, levels);
     if (value.is_object()) {
         json out = json::object();
         for (auto it = value.begin(); it != value.end(); ++it)
-            out[it.key()] = resolve_refs(it.value(), ctx);
+            out[it.key()] = resolve_refs(it.value(), ctx, budget, levels - 1);
         return out;
     }
     if (value.is_array()) {
         json out = json::array();
-        for (const auto& e : value) out.push_back(resolve_refs(e, ctx));
+        for (const auto& e : value) out.push_back(resolve_refs(e, ctx, budget, levels - 1));
         return out;
     }
     if (!value.is_string()) return value;
 
-    const std::string s = value.get<std::string>();
+    const std::string& s = value.get_ref<const std::string&>();
     const size_t open = s.find("${");
     if (open == std::string::npos) return value;
     const size_t close = s.find('}', open + 2);
     if (close == std::string::npos) return value;
 
-    if (open == 0 && close == s.size() - 1 && s.find("${", 2) == std::string::npos)
-        return expr_detail::resolve_ref_path(s.substr(2, close - 2), ctx);
+    if (open == 0 && close == s.size() - 1 && s.find("${", 2) == std::string::npos) {
+        const json& referenced = expr_detail::resolve_ref(s.substr(2, close - 2), ctx, budget);
+        expr_detail::check_nesting(referenced, levels);
+        return referenced;
+    }
 
     std::string out;
     size_t i = 0;
@@ -292,22 +406,35 @@ inline json resolve_refs(const json& value, const json& ctx) {
         out += s.substr(i, o - i);
         size_t c = s.find('}', o + 2);
         if (c == std::string::npos) { out += s.substr(o); break; }
-        out += expr_detail::stringify(expr_detail::resolve_ref_path(s.substr(o + 2, c - (o + 2)), ctx));
+        out += expr_detail::stringify(
+            expr_detail::resolve_ref(s.substr(o + 2, c - (o + 2)), ctx, budget, true));
         i = c + 1;
     }
     return out;
 }
 
-inline bool eval_condition(const std::string& expr, const json& ctx) {
+inline json resolve_refs(const json& value, const json& ctx) {
+    SizeBudget budget(kMaxReferencedBytes);
+    return resolve_refs(value, ctx, budget);
+}
+
+inline bool eval_condition(const std::string& expr, const json& ctx, SizeBudget& budget) {
     if (expr.empty()) return true;
-    return expr_detail::truthy(expr_detail::Parser(expr_detail::tokenize(expr), ctx).parse());
+    return expr_detail::truthy(
+        expr_detail::Parser(expr, ctx, budget).parse());
+}
+
+inline bool eval_condition(const std::string& expr, const json& ctx) {
+    SizeBudget budget(kMaxReferencedBytes);
+    return eval_condition(expr, ctx, budget);
 }
 
 inline std::string check_expression_syntax(const std::string& expr) {
     if (expr.empty()) return "";
     static const json placeholder = json(nullptr);
     try {
-        expr_detail::Parser parser(expr_detail::tokenize(expr), placeholder);
+        SizeBudget budget(kMaxReferencedBytes);
+        expr_detail::Parser parser(expr, placeholder, budget);
         parser.set_syntax_only();
         parser.parse();
     } catch (const JobError& e) {

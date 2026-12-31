@@ -19,7 +19,10 @@ namespace jobs {
 
 class JobManager {
 public:
-    JobManager(std::string cache_dir, std::string config_dir, OpRegistry registry);
+    static constexpr size_t kMaxKeptBytes = 1024u * 1024u * 1024u;
+
+    JobManager(std::string cache_dir, std::string config_dir, OpRegistry registry,
+               size_t max_kept_bytes = kMaxKeptBytes);
     ~JobManager();
 
     // Interrupts the active job and stops the worker. Call it before unloading models:
@@ -47,10 +50,14 @@ private:
     void persist_locked();
     void load_from_disk();
     void enqueue_locked(const std::string& id);
+    bool evict_oldest_finished_locked(size_t bytes);
+    void evict_above_limit_locked();
+    size_t unfinished_kept_locked(const std::string& id) const;
     std::shared_ptr<Control> control_for_locked(const std::string& id);
 
     std::string storage_path_;
     OpRegistry registry_;
+    size_t max_kept_bytes_;
 
     mutable std::mutex mutex_;
     // Held for the whole of shutdown(): two callers must not both join worker_.

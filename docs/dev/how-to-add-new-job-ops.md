@@ -57,7 +57,8 @@ providers.my_new_op = [router](const lemon::jobs::json& params,
   failures. `JobError(int status, std::string message)` is available, but step
   execution catches `std::exception` and records only its message in the step's
   `error` field. Only the job-create path interprets `JobError::status`, choosing
-  between HTTP 400 for an invalid graph and HTTP 429 for a full job store.
+  between HTTP 400 for an invalid graph or a job above its limit and HTTP 429 for a
+  full job store.
 - Respect the `cancel` flag. Check `cancel.load()` at sensible cancellation points
   and throw an exception with the message `"interrupted"` if you detect it.
   ACE-Step checks the request token during polling and between its `/lm` and

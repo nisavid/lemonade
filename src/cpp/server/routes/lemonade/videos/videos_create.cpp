@@ -19,7 +19,8 @@ using json = nlohmann::json;
 using ordered_json = nlohmann::ordered_json;
 
 const RouteError kShuttingDown{503, "", "The server is shutting down"};
-const RouteError kJobLimit{429, "", "All 50 jobs in the store are still active or resumable"};
+const RouteError kJobLimit{429, "", "All 50 jobs in the store are still active or resumable, or the "
+                                   "unfinished jobs together would keep more than 1 GiB"};
 
 const RouteArg kPrompt{"prompt", ArgIn::JsonBody, {{"type", "string"}}, false, Support::Available,
                        "Text describing the video. Required without an image; image-only requests "
@@ -199,6 +200,10 @@ public:
             }
             if (job_error && job_error->status == kJobLimit.status) {
                 write_openai_error(res, kJobLimit, e.what(), "rate_limit_error");
+                return;
+            }
+            if (job_error && job_error->status == kArgInvalid.status) {
+                write_openai_error(res, kArgInvalid, e.what());
                 return;
             }
             LOG(ERROR, "Server") << "ERROR in videos_create: " << e.what() << std::endl;

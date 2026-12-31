@@ -12,8 +12,10 @@ using json = nlohmann::json;
 using ordered_json = nlohmann::ordered_json;
 
 const RouteError kInvalidSteps{
-    400, "", "The step graph is invalid, for example no steps, a duplicate step id or an unknown `op`"};
-const RouteError kJobLimit{429, "", "All 50 jobs in the store are still active or resumable"};
+    400, "", "The step graph is invalid, for example no steps, a duplicate step id or an unknown `op`, or the "
+             "job would keep more than 256 MiB"};
+const RouteError kJobLimit{429, "", "All 50 jobs in the store are still active or resumable, or the "
+                                   "unfinished jobs together would keep more than 1 GiB"};
 const RouteError kShuttingDown{503, "", "The server is shutting down"};
 
 // StepRecord::from_json also reads the fields a stored job carries, such as `status`.
@@ -60,6 +62,10 @@ public:
             "requires [admin authorization](../guide/configuration/README.md#admin-api-key), including empty, `null` or referenced values.";
         s.notes = {
             "The job store holds 50 jobs: a new job evicts the oldest finished one.",
+            "A job may keep up to 256 MiB of inputs, steps, outputs, and extracts, and all jobs together 1 GiB. "
+            "[Limits](../dev/job-system.md#limits) says what counts and which finished jobs are evicted.",
+            "Every step starts as `pending`: `status`, `output`, `error`, `duration_ms`, and `failure_handled` "
+            "are ignored.",
             "A job with any `load`, `unload` or `chat` step holds the Router's exclusive slot "
             "for as long as it runs, so normal traffic queues behind it.",
             "[`docs/dev/job-system.md`](../dev/job-system.md) specifies the step schema, op set and "
@@ -138,7 +144,7 @@ public:
             }
             lemon::jobs::json inputs =
                 body.contains(kInputs.name) ? body[kInputs.name] : lemon::jobs::json::object();
-            const std::string id = ctx_.job_manager->create(name, std::move(steps), inputs);
+            const std::string id = ctx_.job_manager->create(name, std::move(steps), std::move(inputs));
             res.status = 202;
             res.set_content(lemon::jobs::json{{"id", id}}.dump(), "application/json");
         } catch (const lemon::jobs::JobError& e) {

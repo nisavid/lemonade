@@ -16,7 +16,9 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <set>
 
 namespace fs = std::filesystem;
 
@@ -26,6 +28,8 @@ namespace jobs {
 namespace {
 
 constexpr size_t kMaxJobs = 50;
+constexpr size_t kMaxJobKeptBytes = 256u * 1024u * 1024u;
+constexpr size_t kMaxErrorBytes = 4096;
 // Keeps an interrupted job's record apart from one a client interrupted.
 constexpr const char* kStoppedError = "server stopped while the job was active";
 
@@ -59,9 +63,45 @@ int step_index(const Job& job, const std::string& id) {
     return -1;
 }
 
-std::string next_after_success(const Job& job, const StepRecord& from) {
+size_t counted(const json& value) {
+    SizeBudget all(std::numeric_limits<size_t>::max());
+    all.take(value);
+    return std::numeric_limits<size_t>::max() - all.left();
+}
+
+size_t count_kept(const Job& job) {
+    size_t bytes = counted(job.name) + counted(job.inputs);
+    for (const auto& s : job.steps) {
+        // Any step may get an error text later.
+        bytes += kMaxErrorBytes + counted(s.id) + counted(s.op) + counted(s.params) + counted(s.extract)
+                 + counted(s.when) + counted(s.on_done) + counted(s.on_fail);
+        for (const auto& c : s.branch) bytes += counted(c.to_json());
+        if (!s.output.empty()) bytes += counted(s.output);
+    }
+    for (auto it = job.context.begin(); it != job.context.end(); ++it)
+        bytes += counted(it.key()) + counted(it.value());
+    return bytes;
+}
+
+std::string kept_limit_error(const std::string& who, size_t limit) {
+    return who + " must not keep more than " + std::to_string(limit / (1024 * 1024))
+           + " MiB of inputs, steps, outputs, and extracts";
+}
+
+std::string kept_error(std::string text) {
+    const bool cut = text.size() > kMaxErrorBytes;
+    if (cut) text.resize(kMaxErrorBytes);
+    text = json::parse(json(text).dump(-1, ' ', false, json::error_handler_t::replace)).get<std::string>();
+    if (!cut && text.size() <= kMaxErrorBytes) return text;
+    size_t end = std::min(text.size(), kMaxErrorBytes - 3);
+    while (end > 0 && ((unsigned char)text[end] & 0xC0) == 0x80) --end;
+    text.resize(end);
+    return text + "...";
+}
+
+std::string next_after_success(const Job& job, const StepRecord& from, SizeBudget& references) {
     for (const Case& c : from.branch)
-        if (eval_condition(c.when, job.context)) return c.goto_id;
+        if (eval_condition(c.when, job.context, references)) return c.goto_id;
     if (!from.on_done.empty()) return from.on_done;
     const int idx = step_index(job, from.id);
     if (idx >= 0 && idx + 1 < (int)job.steps.size()) return job.steps[idx + 1].id;
@@ -82,12 +122,49 @@ bool job_needs_exclusive(const Job& job, const OpRegistry& registry) {
     return false;
 }
 
+// Newest first, because an old step may no longer describe a model once a newer one can't be
+// resolved.
+json models_to_restore(const Job& job) {
+    json models = json::object();
+    std::set<std::string> decided;
+    SizeBudget references(kMaxReferencedBytes);
+    for (auto s = job.steps.rbegin(); s != job.steps.rend(); ++s) {
+        const bool load = s->op == "load";
+        if (s->status != StepStatus::Completed || (!load && s->op != "unload")) continue;
+        bool named = false;
+        try {
+            const SizeBudget before = references;
+            json model;
+            if (s->params.contains("model"))
+                model = resolve_refs(s->params["model"], job.context, references);
+            const std::string name = model.is_string() ? model.get<std::string>() : std::string();
+            if (name.empty()) {
+                if (load) continue;
+                break;
+            }
+            const bool newest = decided.insert(name).second;
+            named = true;
+            if (!newest || !load) continue;
+            references = before; // The params hold the name again, and it counts once.
+            json params = resolve_refs(s->params, job.context, references);
+            models[name] = std::move(params);
+        } catch (const std::exception& e) {
+            LOG(WARNING, "Jobs") << "job " << job.id << " restores no model from step '" << s->id
+                                 << (named ? "': " : "' or before: ") << e.what() << std::endl;
+            if (!named) break;
+        }
+    }
+    return models;
 }
 
-JobManager::JobManager(std::string cache_dir, std::string config_dir, OpRegistry registry)
+}
+
+JobManager::JobManager(std::string cache_dir, std::string config_dir, OpRegistry registry,
+                       size_t max_kept_bytes)
     : storage_path_((fs::path(config_dir) /
                      "jobs.json").string()),
-      registry_(std::move(registry)) {
+      registry_(std::move(registry)),
+      max_kept_bytes_(max_kept_bytes) {
     load_from_disk();
     worker_ = std::thread(&JobManager::worker_main, this);
 }
@@ -146,6 +223,9 @@ void JobManager::load_from_disk() {
                                      << " as interrupted (resumable at step '" << job.cursor
                                      << "')" << std::endl;
             }
+            job.error = kept_error(std::move(job.error));
+            for (auto& s : job.steps) s.error = kept_error(std::move(s.error));
+            job.kept_bytes = count_kept(job);
             const std::string id = job.id;
             const size_t dash = id.rfind('-');
             if (dash != std::string::npos && dash + 1 < id.size()) {
@@ -161,10 +241,9 @@ void JobManager::load_from_disk() {
         if (loaded)
             LOG(INFO, "Jobs") << "loaded " << loaded << " job(s) from " << storage_path_ << " ("
                               << recovered << " recovered as interrupted)" << std::endl;
-        if (dropped) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            persist_locked();
-        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        evict_above_limit_locked();
+        if (dropped || (int)jobs_.size() < loaded) persist_locked();
     } catch (const std::exception& e) {
         LOG(WARNING, "Jobs") << "Could not restore jobs from " << storage_path_ << ": "
                              << e.what() << std::endl;
@@ -172,17 +251,19 @@ void JobManager::load_from_disk() {
 }
 
 void JobManager::persist_locked() {
-    json arr = json::array();
-    for (const auto& id : order_) {
-        auto it = jobs_.find(id);
-        if (it != jobs_.end()) arr.push_back(it->second.to_json());
-    }
-    json doc = {{"version", 1}, {"jobs", arr}};
     const std::string tmp = storage_path_ + ".tmp";
     bool write_ok = false;
     {
         std::ofstream out(lemon::utils::path_from_utf8(tmp), std::ios::trunc);
-        out << doc.dump(2);
+        out << R"({"version":1,"jobs":[)";
+        const char* separator = "";
+        for (const auto& id : order_) {
+            auto it = jobs_.find(id);
+            if (it == jobs_.end()) continue;
+            out << separator << it->second.to_json();
+            separator = ",";
+        }
+        out << "]}";
         out.flush();
         write_ok = out.good();
     }
@@ -215,6 +296,23 @@ std::string JobManager::create(const std::string& name, std::vector<StepRecord> 
                                json inputs) {
     const std::string err = validate_steps(steps, registry_.names());
     if (!err.empty()) throw JobError(400, err);
+    // A step copied from another job's record starts like any other.
+    for (auto& s : steps) {
+        s.status = StepStatus::Pending;
+        s.failure_handled = false;
+        s.duration_ms = 0;
+        s.error.clear();
+        s.output = json::object();
+    }
+
+    Job job;
+    job.name = name;
+    job.inputs = inputs.is_null() ? json::object() : std::move(inputs);
+    job.steps = std::move(steps);
+    job.kept_bytes = count_kept(job) + counted("inputs") + counted(job.inputs);
+    if (job.kept_bytes > kMaxJobKeptBytes)
+        throw JobError(400, kept_limit_error("the job", kMaxJobKeptBytes));
+    job.context = {{"inputs", job.inputs}};
 
     std::lock_guard<std::mutex> lock(mutex_);
     // The worker is gone or going, so a job created now would only run after a restart.
@@ -233,7 +331,9 @@ std::string JobManager::create(const std::string& name, std::vector<StepRecord> 
                             + ") reached and every existing job is still active or resumable; "
                               "delete a job first");
 
-    Job job;
+    if (unfinished_kept_locked("") + job.kept_bytes > max_kept_bytes_)
+        throw JobError(429, kept_limit_error("all unfinished jobs together", max_kept_bytes_));
+
     char stamp[24];
     const std::time_t t = std::time(nullptr);
     std::tm tm_utc{};
@@ -246,11 +346,7 @@ std::string JobManager::create(const std::string& name, std::vector<StepRecord> 
     char suffix[16];
     std::snprintf(suffix, sizeof(suffix), "%06llu", (unsigned long long)(++id_counter_));
     job.id = std::string("job-") + stamp + "-" + suffix;
-    job.name = name;
     job.status = JobStatus::Queued;
-    job.inputs = inputs.is_null() ? json::object() : inputs;
-    job.context = {{"inputs", job.inputs}};
-    job.steps = std::move(steps);
     job.cursor = job.steps.front().id;
     job.created_at = iso_now();
 
@@ -260,21 +356,8 @@ std::string JobManager::create(const std::string& name, std::vector<StepRecord> 
     controls_[id] = std::make_shared<Control>();
     jobs_.emplace(id, std::move(job));
 
-    while (order_.size() > kMaxJobs) {
-        bool evicted = false;
-        for (auto rit = order_.rbegin(); rit != order_.rend(); ++rit) {
-            auto jit = jobs_.find(*rit);
-            if (jit != jobs_.end() && is_terminal(jit->second.status)) {
-                const std::string victim = *rit;
-                jobs_.erase(victim);
-                controls_.erase(victim);
-                order_.erase(std::next(rit).base());
-                evicted = true;
-                break;
-            }
-        }
-        if (!evicted) break;
-    }
+    while (order_.size() > kMaxJobs && evict_oldest_finished_locked(0)) {}
+    evict_above_limit_locked();
 
     enqueue_locked(id);
     persist_locked();
@@ -282,6 +365,37 @@ std::string JobManager::create(const std::string& name, std::vector<StepRecord> 
     LOG(INFO, "Jobs") << "created job " << id << " '" << name << "' (" << n_steps << " steps)"
                       << std::endl;
     return id;
+}
+
+bool JobManager::evict_oldest_finished_locked(size_t bytes) {
+    for (auto rit = order_.rbegin(); rit != order_.rend(); ++rit) {
+        auto jit = jobs_.find(*rit);
+        if (jit != jobs_.end() && is_terminal(jit->second.status) && jit->second.kept_bytes > bytes) {
+            const std::string victim = *rit;
+            jobs_.erase(victim);
+            controls_.erase(victim);
+            order_.erase(std::next(rit).base());
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t JobManager::unfinished_kept_locked(const std::string& id) const {
+    size_t bytes = 0;
+    for (const auto& kv : jobs_)
+        if (kv.first != id && !is_terminal(kv.second.status)) bytes += kv.second.kept_bytes;
+    return bytes;
+}
+
+// Jobs that keep little make no room, so they go last.
+void JobManager::evict_above_limit_locked() {
+    size_t total;
+    do {
+        total = 0;
+        for (const auto& kv : jobs_) total += kv.second.kept_bytes;
+    } while (total > max_kept_bytes_
+             && (evict_oldest_finished_locked(max_kept_bytes_ / kMaxJobs) || evict_oldest_finished_locked(0)));
 }
 
 json JobManager::list() const {
@@ -381,7 +495,13 @@ bool JobManager::remove(const std::string& id, bool& active_out) {
         return true;
     }
     if (it->second.status == JobStatus::Paused || it->second.status == JobStatus::Interrupted) {
-        it->second.deleted = true;
+        Job& job = it->second;
+        job.deleted = true;
+        // The cleanup needs only the id.
+        job.name = job.cursor = "";
+        job.inputs = job.context = json::object();
+        job.steps.clear();
+        job.kept_bytes = 0;
         control_for_locked(id)->delete_requested.store(true);
         persist_locked();
         enqueue_locked(id);
@@ -466,29 +586,7 @@ void JobManager::worker_main() {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it = jobs_.find(id);
-                if (it != jobs_.end()) {
-                    const Job& job = it->second;
-                    for (const auto& s : job.steps) {
-                        if (s.status != StepStatus::Completed) continue;
-                        try {
-                            if (s.op == "load") {
-                                json params = resolve_refs(s.params, job.context);
-                                if (params.contains("model") && params["model"].is_string())
-                                    manifest[params["model"].get<std::string>()] = params;
-                            } else if (s.op == "unload") {
-                                json params = resolve_refs(s.params, job.context);
-                                if (params.contains("model") && params["model"].is_string())
-                                    manifest.erase(params["model"].get<std::string>());
-                                else
-                                    manifest = json::object();
-                            }
-                        } catch (const std::exception& e) {
-                            LOG(WARNING, "Jobs")
-                                << "job " << id << " restore manifest skipped step '" << s.id
-                                << "': " << e.what() << std::endl;
-                        }
-                    }
-                }
+                if (it != jobs_.end()) manifest = models_to_restore(it->second);
             }
             ready = registry_.restore_exclusive(id, manifest, &ctrl->cancel);
         }
@@ -507,13 +605,13 @@ void JobManager::worker_main() {
                               << " interrupted while waiting for the exclusive slot" << std::endl;
         }
         bool interrupted = false;
-        bool terminal = false;
+        bool over = true; // A finished job may already be evicted.
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = jobs_.find(id);
             if (it != jobs_.end()) {
                 interrupted = it->second.status == JobStatus::Interrupted;
-                terminal = is_terminal(it->second.status);
+                over = is_terminal(it->second.status);
             }
             active_id_.clear();
         }
@@ -523,7 +621,7 @@ void JobManager::worker_main() {
             LOG(INFO, "Jobs") << "job " << id << " interrupted — reconciled job-loaded model(s)"
                               << std::endl;
         }
-        if (terminal && registry_.discard_exclusive) registry_.discard_exclusive(id);
+        if (over && registry_.discard_exclusive) registry_.discard_exclusive(id);
 
         if (ctrl->delete_requested.load()) {
             if (registry_.discard_exclusive) registry_.discard_exclusive(id);
@@ -548,6 +646,7 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
         std::string op;
         const OpHandler* handler = nullptr;
         std::string step_id;
+        SizeBudget references(kMaxReferencedBytes);
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -586,7 +685,7 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
             StepRecord* s = find_step(job, job.cursor);
             if (!s) {
                 job.status = JobStatus::Failed;
-                job.error = "cursor points to unknown step '" + job.cursor + "'";
+                job.error = kept_error("cursor points to unknown step '" + job.cursor + "'");
                 job.finished_at = iso_now();
                 persist_locked();
                 return;
@@ -594,12 +693,12 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
 
             bool skip = false;
             try {
-                skip = !eval_condition(s->when, job.context);
+                skip = !eval_condition(s->when, job.context, references);
             } catch (const std::exception& e) {
                 s->status = StepStatus::Failed;
-                s->error = e.what();
+                s->error = kept_error(e.what());
                 job.status = JobStatus::Failed;
-                job.error = e.what();
+                job.error = s->error;
                 job.finished_at = iso_now();
                 persist_locked();
                 return;
@@ -616,7 +715,7 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
             handler = registry_.find(s->op);
             if (!handler) {
                 s->status = StepStatus::Failed;
-                s->error = "unknown op '" + s->op + "'";
+                s->error = kept_error("unknown op '" + s->op + "'");
                 job.status = JobStatus::Failed;
                 job.error = s->error;
                 job.finished_at = iso_now();
@@ -625,12 +724,12 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
             }
 
             try {
-                params = resolve_refs(s->params, job.context);
+                params = resolve_refs(s->params, job.context, references);
             } catch (const std::exception& e) {
                 s->status = StepStatus::Failed;
-                s->error = e.what();
+                s->error = kept_error(e.what());
                 job.status = JobStatus::Failed;
-                job.error = e.what();
+                job.error = s->error;
                 job.finished_at = iso_now();
                 persist_locked();
                 return;
@@ -656,38 +755,61 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
             output = handler->run(params, context_snapshot, ctrl->cancel);
         } catch (const std::exception& e) {
             ok = false;
-            run_error = e.what();
+            run_error = kept_error(e.what());
         }
         const auto ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(clock::now() - t0).count();
 
-        json resolved_extracts = json::object();
-        std::map<std::string, std::exception_ptr> extract_errors;
+        std::vector<std::pair<std::string, const json*>> found{{step_id, &output}};
+        std::vector<std::pair<std::string, json>> added;
+        std::exception_ptr extract_error;
         std::optional<MediaStoreBudget> budget;
+        size_t kept_bytes = 0;
         if (ok) {
+            try {
+                for (auto extract = extracts.begin(); extract != extracts.end(); ++extract) {
+                    const json& value = expr_detail::resolve_ref_path(
+                        extract.value().get<std::string>(), output);
+                    if (extract.key() == step_id) found[0].second = &value;
+                    else found.emplace_back(extract.key(), &value);
+                }
+            } catch (const std::exception&) {
+                extract_error = std::current_exception();
+            }
+            // New jobs leave this much free, so they can't make a running job fail.
+            const size_t all = max_kept_bytes_ + kMaxJobKeptBytes;
+            size_t limit = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 const auto it = jobs_.find(id);
                 if (it == jobs_.end()) return;
-                budget.emplace(it->second, output, step_id);
-            }
-            const bool media = media_result_bytes(output) != 0;
-            for (auto extract = extracts.begin(); extract != extracts.end(); ++extract) {
-                if (media && budget->bytes > kMaxJobMediaStoreBytes) break;
-                try {
-                    json value = expr_detail::resolve_ref_path(
-                        extract.value().get<std::string>(), output);
-                    budget->resolve_extract(extract.key(), value, media);
-                    if (budget->bytes > kMaxJobMediaStoreBytes) break;
-                    resolved_extracts[extract.key()] = std::move(value);
-                } catch (const std::exception&) {
-                    extract_errors[extract.key()] = std::current_exception();
+                const Job& job = it->second;
+                budget.emplace(job, output, step_id);
+                limit = std::min(kMaxJobKeptBytes, all - std::min(all, unfinished_kept_locked(id)));
+                kept_bytes = job.kept_bytes;
+                for (const auto& [key, value] : found) {
+                    const auto old = job.context.find(key);
+                    if (old != job.context.end()) kept_bytes -= counted(key) + counted(*old);
                 }
             }
+            SizeBudget kept(limit - std::min(limit, kept_bytes));
+            bool fits = output.empty() || kept.take(output);
+            const bool media = media_result_bytes(output) != 0;
+            for (const auto& [key, value] : found) {
+                if (value != &output) budget->resolve_extract(key, *value, media);
+                fits = fits && kept.take(key) && kept.take(*value);
+            }
+            kept_bytes = limit - kept.left();
             if (budget->bytes > kMaxJobMediaStoreBytes) {
                 ok = false;
                 run_error = op + " output would exceed the per-job media store limit of " +
                             std::to_string(kMaxJobMediaStoreBytes) + " bytes";
+            } else if (!fits) {
+                ok = false;
+                run_error = limit < kMaxJobKeptBytes ? kept_limit_error("all unfinished jobs together", all)
+                                                     : kept_limit_error("the job", kMaxJobKeptBytes);
+            } else {
+                for (const auto& [key, value] : found) added.emplace_back(key, *value);
             }
         }
 
@@ -713,16 +835,14 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
             }
 
             if (ok) {
-                s->output = output;
-                job.context[s->id] = output;
+                s->output = std::move(output);
+                for (auto& [key, value] : added) job.context[key] = std::move(value);
+                job.kept_bytes = kept_bytes;
+                evict_above_limit_locked();
                 try {
-                    for (auto it2 = s->extract.begin(); it2 != s->extract.end(); ++it2) {
-                        const auto error = extract_errors.find(it2.key());
-                        if (error != extract_errors.end()) std::rethrow_exception(error->second);
-                        job.context[it2.key()] = std::move(resolved_extracts.at(it2.key()));
-                    }
+                    if (extract_error) std::rethrow_exception(extract_error);
                     job.media_extract_bytes = std::move(budget->extracts);
-                    const std::string next = next_after_success(job, *s);
+                    const std::string next = next_after_success(job, *s, references);
                     s->status = StepStatus::Completed;
                     job.cursor = next;
                     LOG(DEBUG, "Jobs") << "job " << id << " step '" << step_id << "' completed in "
@@ -730,13 +850,13 @@ void JobManager::execute(const std::string& id, const std::shared_ptr<Control>& 
                                        << (next.empty() ? "end" : "'" + next + "'") << std::endl;
                 } catch (const std::exception& e) {
                     s->status = StepStatus::Failed;
-                    s->error = e.what();
+                    s->error = kept_error(e.what());
                     job.status = JobStatus::Failed;
-                    job.error = e.what();
+                    job.error = s->error;
                     job.finished_at = iso_now();
                     persist_locked();
                     LOG(ERROR, "Jobs") << "job " << id << " failed at step '" << step_id
-                                       << "' (extract/branch): " << e.what() << std::endl;
+                                       << "' (extract/branch): " << s->error << std::endl;
                     return;
                 }
             } else {

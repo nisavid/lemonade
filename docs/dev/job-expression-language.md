@@ -132,6 +132,14 @@ reference  = "${" path "}" ;
 path       = segment { "." segment } ;
 ```
 
+A condition may nest up to 64 levels, where each `(`, `!`, and unary `-` is one
+level, and a step's `params` may nest up to 256 levels of arrays and objects,
+including the values of their references. A value that a reference puts into a
+condition or into text may nest up to 256 levels, too. The references in a step's
+`when`, `params`, and `branch` may put in up to 64 MiB together, where every value
+and key counts its text and 64 bytes. An array or object inside text counts its
+strings as JSON text, with their escapes.
+
 ## Errors
 
 Evaluation raises a client-facing error (HTTP 400 at job creation for `when`
@@ -142,9 +150,10 @@ syntax; job failure at run time for bad references) on:
 - arithmetic on a non-number, or division by zero,
 - an unterminated `${…}` or string literal,
 - an unknown identifier (only `true`/`false`/`null` are keywords),
-- an unexpected character or trailing tokens.
+- an unexpected character or trailing tokens,
+- a condition, `params`, or references over the limits above.
 
-At **job creation**, `when`/`branch` expressions are syntax-checked (tokenized)
+At **job creation**, `when`/`branch` expressions are syntax-checked
 and rejected early; reference *paths* are only checked at run time, since the
 context they read is built as the job runs.
 

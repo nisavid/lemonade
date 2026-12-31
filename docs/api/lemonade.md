@@ -1777,7 +1777,7 @@ GPU only, in practice. With `Wan2.1-T2V-1.3B` on a Radeon AI PRO R9700, a 33-fra
 | `400` | `invalid_json` | The body is not a JSON object |
 | `400` | `missing_argument` | A required argument is missing |
 | `400` | `invalid_argument` | An argument or a value nested in it has the wrong JSON type, or a value its schema does not list |
-| `429` |  | All 50 jobs in the store are still active or resumable |
+| `429` |  | All 50 jobs in the store are still active or resumable, or the unfinished jobs together would keep more than 1 GiB |
 | `500` |  | The request fails unexpectedly |
 | `503` |  | The server is shutting down |
 <!-- END GENERATED: lemonade.videos_create -->
@@ -3388,6 +3388,10 @@ Requires `LEMONADE_API_KEY` when it is set.
 
 The job store holds 50 jobs: a new job evicts the oldest finished one.
 
+A job may keep up to 256 MiB of inputs, steps, outputs, and extracts, and all jobs together 1 GiB. [Limits](../dev/job-system.md#limits) says what counts and which finished jobs are evicted.
+
+Every step starts as `pending`: `status`, `output`, `error`, `duration_ms`, and `failure_handled` are ignored.
+
 A job with any `load`, `unload` or `chat` step holds the Router's exclusive slot for as long as it runs, so normal traffic queues behind it.
 
 [`docs/dev/job-system.md`](../dev/job-system.md) specifies the step schema, op set and lifecycle, and [`docs/dev/job-expression-language.md`](../dev/job-expression-language.md) the `when`/`branch` expression grammar.
@@ -3428,9 +3432,9 @@ A job with any `load`, `unload` or `chat` step holds the Router's exclusive slot
 |--------|------|------|
 | `400` | `invalid_json` | The body is not a JSON object |
 | `400` | `invalid_argument` | An argument or a value nested in it has the wrong JSON type, or a value its schema does not list |
-| `400` |  | The step graph is invalid, for example no steps, a duplicate step id or an unknown `op` |
+| `400` |  | The step graph is invalid, for example no steps, a duplicate step id or an unknown `op`, or the job would keep more than 256 MiB |
 | `403` | `admin_required` | The request changes backend arguments or a collection manifest source without admin authorization |
-| `429` |  | All 50 jobs in the store are still active or resumable |
+| `429` |  | All 50 jobs in the store are still active or resumable, or the unfinished jobs together would keep more than 1 GiB |
 | `503` |  | The server is shutting down |
 <!-- END GENERATED: lemonade.jobs_create -->
 
