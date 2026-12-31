@@ -352,7 +352,6 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
         log::warn!("WebView2: add_PermissionRequested failed: {err}");
     }
 
-    // wry's own handler denies every new window.
     let own = app.clone();
     let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
@@ -373,6 +372,7 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
     if let Err(err) = unsafe { core.add_NavigationStarting(&handler, &mut token) } {
         log::warn!("WebView2: add_NavigationStarting failed: {err}");
     }
+    // wry's own handler denies every new window.
     let handler = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };
         let (mut asked, mut uri) = (BOOL::default(), PWSTR::null());
