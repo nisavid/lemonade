@@ -496,6 +496,223 @@ class WebSocketAuthTests(unittest.TestCase):
             proc.wait()
             shutil.rmtree(temp_dir, ignore_errors=True)
 
+    # --- messages of the wrong shape ------------------------------------------
+
+    async def _assert_error_answers(self, ws, messages):
+        for message in messages:
+            with self.subTest(message=message):
+                await ws.send(message)
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                self.assertEqual(msg.get("type"), "error")
+                self.assertEqual(msg["error"]["type"], "invalid_request_error")
+
+    async def _check_wrong_shapes(self, port, subprotocols):
+        """Every such message gets an error answer on the connection it came from."""
+        not_an_object = ["5", '"text"', "[]", "null", "true", "1e999", "{", b'"\xff"']
+        wrong_field = [
+            {"type": 5},
+            {"type": "auth", "token": 5},
+            {"type": "auth", "api_key": []},
+            {"type": "auth", "token": API_KEY, "client_session_id": 5},
+        ]
+        too_large = ['{"type": "auth", "a": 1e9999}']
+        common = not_an_object + too_large + [json.dumps(m) for m in wrong_field]
+        by_path = {
+            "/logs/stream": [
+                {"type": "logs.subscribe", "after_seq": "1"},
+                {"type": "logs.subscribe", "after_seq": {}},
+            ],
+            "/spans/stream": [],
+            "/realtime": [
+                {"type": "session.update", "session": {"model": 5}},
+                {
+                    "type": "session.update",
+                    "session": {"turn_detection": {"threshold": "high"}},
+                },
+                {"type": "input_audio_buffer.append", "audio": 5},
+            ],
+        }
+        for path, messages in by_path.items():
+            with self.subTest(path=path):
+                async with websockets.connect(
+                    f"ws://localhost:{port}{path}", subprotocols=subprotocols
+                ) as ws:
+                    if path == "/realtime":
+                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                        self.assertEqual(msg.get("type"), "session.created")
+                    await self._assert_error_answers(
+                        ws, common + [json.dumps(m) for m in messages]
+                    )
+                    if path == "/logs/stream":
+                        await ws.send(json.dumps({"type": "logs.subscribe"}))
+                        # New log entries can arrive before the snapshot
+                        for _ in range(100):
+                            msg = json.loads(
+                                await asyncio.wait_for(ws.recv(), timeout=3.0)
+                            )
+                            if msg.get("type") != "logs.entry":
+                                break
+                        self.assertEqual(msg.get("type"), "logs.snapshot")
+
+        return common
+
+    async def _check_rejected_session_update(self, port, subprotocols):
+        """A session.update that gets an error leaves the session as it was."""
+
+        async def update(ws, session):
+            await ws.send(json.dumps({"type": "session.update", "session": session}))
+            return json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+
+        async with websockets.connect(
+            f"ws://localhost:{port}/realtime", subprotocols=subprotocols
+        ) as ws:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            self.assertEqual(msg.get("type"), "session.created")
+
+            before = await update(ws, {"model": "first"})
+            self.assertEqual(before.get("type"), "session.updated")
+            self.assertEqual(before["session"]["model"], "first")
+
+            rejected = {
+                "model": "second",
+                "turn_detection": {"threshold": 0.5, "silence_duration_ms": "long"},
+            }
+            msg = await update(ws, rejected)
+            self.assertEqual(msg.get("type"), "error")
+
+            self.assertEqual(await update(ws, {}), before)
+
+    async def _check_rejected_auth_when_signed_in(self, port, token, other_token):
+        """An auth message that gets an error leaves the sign-in and session id."""
+        async with websockets.connect(f"ws://localhost:{port}/spans/stream") as ws:
+            await ws.send(
+                json.dumps({"type": "auth", "token": token, "client_session_id": "one"})
+            )
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            self.assertEqual(msg.get("type"), "auth.ok")
+
+            wrong = {"type": "auth", "token": other_token, "client_session_id": 5}
+            await self._assert_error_answers(ws, [json.dumps(wrong)])
+
+            # A span of that sign-in and session still arrives
+            headers = {"X-Client-Session-Id": "one"}
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            await asyncio.to_thread(
+                requests.post,
+                f"http://localhost:{port}/api/v1/chat/completions",
+                json={"model": "nonexistent-model", "messages": []},
+                headers=headers,
+                timeout=5,
+            )
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            self.assertEqual(msg.get("name"), "chat.completions")
+
+    async def _check_broken_catalog(self, port, temp_dir):
+        """A failure in the server's own data gets a plain error or closes the connection."""
+        path = os.path.join(temp_dir, "broken_catalog.json")
+        with open(path, "w") as f:
+            f.write("{")
+        catalog = {"id": "broken", "path": path, "required": True}
+        # The setting is applied, although this answer reports the broken file
+        requests.post(
+            f"http://localhost:{port}/internal/set",
+            json={"model_catalogs": [catalog]},
+            timeout=10,
+        )
+
+        uri = f"ws://localhost:{port}/realtime"
+        # Setting up this connection needs the model name, so it is closed
+        async with websockets.connect(
+            f"{uri}?model=any", subprotocols=[APP_PROTOCOL]
+        ) as ws:
+            with self.assertRaises(websockets.ConnectionClosed):
+                await asyncio.wait_for(ws.recv(), timeout=3.0)
+
+        async with websockets.connect(uri, subprotocols=[APP_PROTOCOL]) as ws:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            self.assertEqual(msg.get("type"), "session.created")
+            update = {"type": "session.update", "session": {"model": "any"}}
+            await ws.send(json.dumps(update))
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+            self.assertEqual(msg.get("type"), "error")
+            self.assertEqual(
+                msg["error"],
+                {"message": "Internal server error", "type": "server_error"},
+            )
+
+    def test_015_wrong_shape_gets_error_with_key(self):
+        """With a key: an error answer, before and after authentication."""
+
+        async def run():
+            common = await self._check_wrong_shapes(
+                self.port, auth_subprotocols(API_KEY)
+            )
+
+            async with websockets.connect(
+                f"ws://localhost:{self.port}/spans/stream"
+            ) as ws:
+                await self._assert_error_answers(ws, common)
+
+                # None of them authenticated the connection
+                await ws.send(json.dumps({"type": "x"}))
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                self.assertIn("Unauthorized", msg["error"]["message"])
+
+                await ws.send(json.dumps({"type": "auth", "token": API_KEY}))
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                self.assertEqual(msg.get("type"), "auth.ok")
+
+            await self._check_rejected_auth_when_signed_in(self.port, API_KEY, API_KEY)
+            await self._check_rejected_session_update(
+                self.port, auth_subprotocols(API_KEY)
+            )
+
+        asyncio.run(run())
+
+    def test_016_wrong_shape_gets_error_without_key(self):
+        """Without a key: an error answer on every path."""
+        temp_dir = tempfile.mkdtemp(prefix="lemond_no_key_")
+        port = find_free_port()
+        env = os.environ.copy()
+        env.pop("LEMONADE_API_KEY", None)
+        env.pop("LEMONADE_ADMIN_API_KEY", None)
+
+        proc = subprocess.Popen(
+            [self.lemond_bin, temp_dir, "--port", str(port)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+
+        try:
+            for _ in range(START_ATTEMPTS):
+                try:
+                    if requests.get(f"http://localhost:{port}/live", timeout=0.2).ok:
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.05)
+            else:
+                self.fail("Failed to start server without a key")
+
+            asyncio.run(self._check_wrong_shapes(port, [APP_PROTOCOL]))
+            for token, other_token in (("", "two"), ("one", "two")):
+                asyncio.run(
+                    self._check_rejected_auth_when_signed_in(port, token, other_token)
+                )
+            asyncio.run(self._check_rejected_session_update(port, [APP_PROTOCOL]))
+            asyncio.run(self._check_broken_catalog(port, temp_dir))
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

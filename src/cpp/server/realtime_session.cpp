@@ -5,6 +5,7 @@
 #include <chrono>
 #include <iostream>
 #include <cmath>
+#include <stdexcept>
 #include <thread>
 #include <lemon/utils/aixlog.hpp>
 
@@ -151,16 +152,24 @@ void RealtimeSessionManager::update_session(const std::string& session_id, const
         return;
     }
 
+    // Every value is read before the session changes, so a wrong one leaves it as it was
+    std::string model = session->model;
     if (config.contains("model")) {
-        session->model = config["model"].get<std::string>();
+        model = config["model"].get<std::string>();
     }
 
     if (config.contains("turn_detection")) {
         apply_turn_detection_config(session, config["turn_detection"]);
     }
+    session->model = std::move(model);
 
     // Reconnect streaming backend if model changed
-    connect_streaming_backend(session);
+    try {
+        connect_streaming_backend(session);
+    } catch (const json::exception& e) {
+        // The message was read, so this JSON error is about the server's own data
+        throw std::runtime_error(e.what());
+    }
 
     // Send session updated message (OpenAI-compatible)
     if (session->send_message) {
