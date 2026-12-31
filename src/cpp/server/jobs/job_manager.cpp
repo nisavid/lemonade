@@ -133,6 +133,7 @@ json models_to_restore(const Job& job) {
         if (s->status != StepStatus::Completed || (!load && s->op != "unload")) continue;
         bool named = false;
         try {
+            const SizeBudget before = references;
             json model;
             if (s->params.contains("model"))
                 model = resolve_refs(s->params["model"], job.context, references);
@@ -144,6 +145,7 @@ json models_to_restore(const Job& job) {
             const bool newest = decided.insert(name).second;
             named = true;
             if (!newest || !load) continue;
+            references = before; // The params hold the name again, and it counts once.
             json params = resolve_refs(s->params, job.context, references);
             models[name] = std::move(params);
         } catch (const std::exception& e) {
@@ -241,7 +243,7 @@ void JobManager::load_from_disk() {
                               << recovered << " recovered as interrupted)" << std::endl;
         std::lock_guard<std::mutex> lock(mutex_);
         evict_above_limit_locked();
-        if (dropped) persist_locked();
+        if (dropped || (int)jobs_.size() < loaded) persist_locked();
     } catch (const std::exception& e) {
         LOG(WARNING, "Jobs") << "Could not restore jobs from " << storage_path_ << ": "
                              << e.what() << std::endl;
@@ -603,13 +605,13 @@ void JobManager::worker_main() {
                               << " interrupted while waiting for the exclusive slot" << std::endl;
         }
         bool interrupted = false;
-        bool terminal = false;
+        bool over = true; // A finished job may already be evicted.
         {
             std::lock_guard<std::mutex> lock(mutex_);
             auto it = jobs_.find(id);
             if (it != jobs_.end()) {
                 interrupted = it->second.status == JobStatus::Interrupted;
-                terminal = is_terminal(it->second.status);
+                over = is_terminal(it->second.status);
             }
             active_id_.clear();
         }
@@ -619,7 +621,7 @@ void JobManager::worker_main() {
             LOG(INFO, "Jobs") << "job " << id << " interrupted — reconciled job-loaded model(s)"
                               << std::endl;
         }
-        if (terminal && registry_.discard_exclusive) registry_.discard_exclusive(id);
+        if (over && registry_.discard_exclusive) registry_.discard_exclusive(id);
 
         if (ctrl->delete_requested.load()) {
             if (registry_.discard_exclusive) registry_.discard_exclusive(id);

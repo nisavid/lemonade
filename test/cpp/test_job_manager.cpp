@@ -45,6 +45,7 @@ static json chat_answer(int tokens, int top) {
 
 static std::atomic<int> g_waiting{0};
 static std::atomic<bool> g_go{false};
+static std::atomic<int> g_discarded{0};
 
 static OpRegistry registry(json* manifest = nullptr) {
     OpRegistry out;
@@ -80,6 +81,7 @@ static OpRegistry registry(json* manifest = nullptr) {
         if (manifest) *manifest = models;
         return true;
     };
+    out.discard_exclusive = [](const std::string&) { ++g_discarded; };
     return out;
 }
 
@@ -246,12 +248,30 @@ static void test_kept_by_all_jobs() {
     check("evict: a job that keeps little stays", kept(small) && !kept(fourth));
     jobs.load(1024 * 1024);
     check("evict: loaded jobs keep the limit", kept(small) && jobs.manager->list().size() == 1);
+    jobs.load(4 * 1024 * 1024);
+    check("evict: a job evicted at startup doesn't come back", jobs.manager->list().size() == 1);
+    jobs.load(1024 * 1024);
 
     const std::string waiting = jobs.start(json::array({{{"id", "a"}, {"op", "wait"}}}),
                                            {{"x", numbers((1024 - 20) * 1024 / 128)}});
     jobs.interrupt_waiting(waiting);
     const std::string newer = jobs.run(json::array({numbers_step("a", 100)}), JobStatus::Completed)["id"];
     check("evict: jobs that keep little go when no other is left", !kept(small) && kept(newer) && kept(waiting));
+}
+
+static void test_job_evicted_at_once() {
+    Jobs jobs(1024 * 1024);
+    g_discarded = 0;
+    // The worker takes a while to free its copy of the answer, so the next job evicts this one first.
+    const std::string id = jobs.run(
+        {{{"id", "a"}, {"op", "chat"}, {"params", {{"tokens", 6000}, {"top", 20}}}},
+         {{"id", "b"}, {"op", "fail"}, {"params", {{"text", "stop"}}}}}, JobStatus::Failed)["id"];
+    const std::string next = jobs.start(json::array({{{"id", "a"}, {"op", "wait"}}}));
+    const bool evicted = !jobs.manager->get(id);
+    jobs.wait_until_waiting();
+    check("evict: the state of a job evicted at once is discarded", evicted && g_discarded == 1);
+    jobs.manager->interrupt(next);
+    jobs.wait_for(next, JobStatus::Interrupted);
 }
 
 static void test_unfinished_jobs() {
@@ -473,6 +493,11 @@ static void test_restored_models() {
               == Sizes{{"m", 2}, {"o", 3}});
     check("resume: the steps to restore share one limit",
           restored({load("m", 1, 40), load("n", 2, 40)}) == Sizes{{"n", 2}});
+    json full = load("${inputs.name}", 1, 63);
+    const size_t mib = 1024 * 1024, name = 65;
+    for (size_t left = 64 * mib - 63 * (mib + 64) - name; left >= name; left -= name)
+        full["params"]["x"].push_back("${inputs.name}");
+    check("resume: a model whose settings just fit is restored", restored({full}) == Sizes{{"m", 1}});
     check("resume: a model gets its newest settings above the limit",
           restored({load("m", 1, 40), load("m", 2, 40)}) == Sizes{{"m", 2}});
     check("resume: a model whose newest settings exceed the limit isn't restored",
@@ -503,6 +528,7 @@ int main() {
     test_chat_answers_with_logprobs();
     test_failed_extracts();
     test_kept_by_all_jobs();
+    test_job_evicted_at_once();
     test_unfinished_jobs();
     test_new_jobs_leave_room();
     test_deleted_jobs();
