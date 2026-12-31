@@ -63,7 +63,7 @@
     "typescript": "^5.3.3",
     "webpack": "^5.102.1",
     "webpack-cli": "^6.0.1",
-    "webpack-dev-server": "^5.2.4"
+    "webpack-dev-server": "^5.2.6"
   },
   "dependencies": {
     "@tauri-apps/api": "2.11.0",
@@ -71,10 +71,10 @@
     "@tauri-apps/plugin-deep-link": "^2.0.0",
     "@tauri-apps/plugin-opener": "^2.0.0",
     "@types/dompurify": "^3.0.5",
-    "dompurify": "^3.4.7",
+    "dompurify": "^3.5.0",
     "highlight.js": "^11.11.1",
-    "katex": "^0.16.25",
-    "markdown-it": "^14.1.0",
+    "katex": "^0.18.2",
+    "markdown-it": "^14.5.0",
     "markdown-it-texmath": "^1.0.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
@@ -82,6 +82,7 @@
   "overrides": {
     "@tauri-apps/api": "2.11.0",
     "brace-expansion": "^5.0.6",
-    "uuid": "^11.1.1"
+    "uuid": "^11.1.1",
+    "websocket-driver": "^0.8.3"
   }
 }
