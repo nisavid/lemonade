@@ -36,6 +36,7 @@ private:
     httplib::DataSink& inner_;
     json route_decision_json_;
     bool attached_ = false;
+    bool over_limit_ = false;
     std::string buffer_;
 };
 

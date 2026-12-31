@@ -180,7 +180,7 @@ Each line carries the next message piece with `done: false`. When the message en
 
 ##### Error line
 
-Sent in place of the rest of the stream when the backend fails after the stream has started. No `done: true` line follows it, and the status stays `200`.
+Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `done: true` line follows it, and the status stays `200`.
 
 - `error` - What failed, such as the backend's message.
 
@@ -357,7 +357,7 @@ Each line carries the next piece of text with `done: false`. When the text ends,
 
 ##### Error line
 
-Sent in place of the rest of the stream when the backend fails after the stream has started. No `done: true` line follows it, and the status stays `200`.
+Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `done: true` line follows it, and the status stays `200`.
 
 - `error` - What failed, such as the backend's message.
 

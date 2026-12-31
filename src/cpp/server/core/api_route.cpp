@@ -708,7 +708,18 @@ void ApiRoute::stream_response(RouteRequest& req, httplib::Response& res, Stream
                 token.should_cancel = [is_closed]() { return is_closed(); };
             }
             WrappedServer::RequestCancelScope cancel_scope(token);
-            stream_with_route_decision(sink, route_decision_json,
+            // A client that left with input unread still looks connected, so a
+            // failed write has to be remembered.
+            bool client_left = false;
+            httplib::DataSink client;
+            client.write = [&](const char* data, size_t length) {
+                client_left = client_left || !sink.write(data, length);
+                return !client_left;
+            };
+            client.is_writable = [&]() { return !client_left && sink.is_writable(); };
+            client.done = sink.done;
+            client.done_with_trailer = sink.done_with_trailer;
+            stream_with_route_decision(client, route_decision_json,
                                        [&body, &fn](httplib::DataSink& route_sink) {
                                            fn(body, route_sink);
                                        });

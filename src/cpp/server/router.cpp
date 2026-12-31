@@ -15,6 +15,7 @@
 #include "lemon/backends/sdcpp/sdcpp_server.h"
 #include "lemon/backends/vllm/vllm_server.h"
 #include "lemon/server_capabilities.h"
+#include "lemon/stream_limits.h"
 #include "lemon/streaming_proxy.h"
 #include "lemon/chat_context.h"
 #include "lemon/parallel_requests.h"
@@ -4148,16 +4149,16 @@ void Router::chat_completion_stream(const std::string& request_body, httplib::Da
     auto accumulated_text = std::make_shared<std::string>();
     auto accumulated_reasoning = std::make_shared<std::string>();
     auto accumulated_tool_calls = std::make_shared<std::map<int, telemetry::ToolCall>>();
-    auto line_buffer = std::make_shared<std::string>();
+    auto line_buffer = std::make_shared<StreamLineBuffer>();
+    auto kept = std::make_shared<StreamBudget>();
 
     httplib::DataSink telemetry_sink;
-    telemetry_sink.write = [accumulated_text, accumulated_reasoning, accumulated_tool_calls, line_buffer, &sink, hide_outputs, hide_thinking, &live_request](const char* data, size_t len) -> bool {
+    telemetry_sink.write = [accumulated_text, accumulated_reasoning, accumulated_tool_calls, line_buffer, kept, &sink, hide_outputs, hide_thinking, &live_request](const char* data, size_t len) -> bool {
         bool success = false;
         if (sink.write) {
             success = sink.write(data, len);
         }
-        line_buffer->append(data, len);
-        StreamingProxy::process_sse_lines(*line_buffer, [accumulated_text, accumulated_reasoning, accumulated_tool_calls, hide_outputs, hide_thinking, &live_request](const std::string& line) {
+        line_buffer->feed(data, len, [accumulated_text, accumulated_reasoning, accumulated_tool_calls, kept, hide_outputs, hide_thinking, &live_request](const std::string& line) {
             if (line.rfind("data: ", 0) == 0) {
                 std::string json_str = line.substr(6);
                 if (json_str.find("[DONE]") == std::string::npos) {
@@ -4168,29 +4169,35 @@ void Router::chat_completion_stream(const std::string& request_body, httplib::Da
                             auto delta = parsed["choices"][0]["delta"];
                             if (!hide_thinking) {
                                 if (delta.contains("reasoning_content") && delta["reasoning_content"].is_string()) {
-                                    *accumulated_reasoning += delta["reasoning_content"].get<std::string>();
+                                    kept->append(*accumulated_reasoning, delta["reasoning_content"].get<std::string>());
                                 } else if (delta.contains("thinking") && delta["thinking"].is_string()) {
-                                    *accumulated_reasoning += delta["thinking"].get<std::string>();
+                                    kept->append(*accumulated_reasoning, delta["thinking"].get<std::string>());
                                 }
                             }
                             if (!hide_outputs) {
                                 if (delta.contains("content") && delta["content"].is_string()) {
-                                    *accumulated_text += delta["content"].get<std::string>();
+                                    kept->append(*accumulated_text, delta["content"].get<std::string>());
                                 }
                                 if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
                                     for (const auto& tc : delta["tool_calls"]) {
                                         int idx = tc.value("index", 0);
+                                        if (accumulated_tool_calls->count(idx) == 0 &&
+                                            !kept->take(sizeof(telemetry::ToolCall))) {
+                                            break;
+                                        }
                                         auto& entry = (*accumulated_tool_calls)[idx];
                                         if (tc.contains("id") && tc["id"].is_string()) {
-                                            entry.id = tc["id"].get<std::string>();
+                                            std::string id;
+                                            kept->append(id, tc["id"].get<std::string>());
+                                            if (!id.empty()) entry.id = std::move(id);
                                         }
                                         if (tc.contains("function") && tc["function"].is_object()) {
                                             auto fn = tc["function"];
                                             if (fn.contains("name") && fn["name"].is_string()) {
-                                                entry.function_name += fn["name"].get<std::string>();
+                                                kept->append(entry.function_name, fn["name"].get<std::string>());
                                             }
                                             if (fn.contains("arguments") && fn["arguments"].is_string()) {
-                                                entry.function_arguments += fn["arguments"].get<std::string>();
+                                                kept->append(entry.function_arguments, fn["arguments"].get<std::string>());
                                             }
                                         }
                                     }
@@ -4323,16 +4330,16 @@ void Router::completion_stream(const std::string& request_body, httplib::DataSin
     }
 
     auto accumulated_text = std::make_shared<std::string>();
-    auto line_buffer = std::make_shared<std::string>();
+    auto line_buffer = std::make_shared<StreamLineBuffer>();
+    auto kept = std::make_shared<StreamBudget>();
 
     httplib::DataSink telemetry_sink;
-    telemetry_sink.write = [accumulated_text, line_buffer, &sink, hide_outputs, &live_request](const char* data, size_t len) -> bool {
+    telemetry_sink.write = [accumulated_text, line_buffer, kept, &sink, hide_outputs, &live_request](const char* data, size_t len) -> bool {
         bool success = false;
         if (sink.write) {
             success = sink.write(data, len);
         }
-        line_buffer->append(data, len);
-        StreamingProxy::process_sse_lines(*line_buffer, [accumulated_text, hide_outputs, &live_request](const std::string& line) {
+        line_buffer->feed(data, len, [accumulated_text, kept, hide_outputs, &live_request](const std::string& line) {
             if (line.rfind("data: ", 0) == 0) {
                 std::string json_str = line.substr(6);
                 if (json_str.find("[DONE]") == std::string::npos) {
@@ -4343,7 +4350,7 @@ void Router::completion_stream(const std::string& request_body, httplib::DataSin
                             auto choice = parsed["choices"][0];
                             if (!hide_outputs) {
                                 if (choice.contains("text") && choice["text"].is_string()) {
-                                    *accumulated_text += choice["text"].get<std::string>();
+                                    kept->append(*accumulated_text, choice["text"].get<std::string>());
                                 }
                             }
                         }
@@ -4440,16 +4447,16 @@ void Router::responses_stream(const std::string& request_body, httplib::DataSink
     }
 
     auto accumulated_text = std::make_shared<std::string>();
-    auto line_buffer = std::make_shared<std::string>();
+    auto line_buffer = std::make_shared<StreamLineBuffer>();
+    auto kept = std::make_shared<StreamBudget>();
 
     httplib::DataSink telemetry_sink;
-    telemetry_sink.write = [accumulated_text, line_buffer, &sink, hide_outputs, &live_request](const char* data, size_t len) -> bool {
+    telemetry_sink.write = [accumulated_text, line_buffer, kept, &sink, hide_outputs, &live_request](const char* data, size_t len) -> bool {
         bool success = false;
         if (sink.write) {
             success = sink.write(data, len);
         }
-        line_buffer->append(data, len);
-        StreamingProxy::process_sse_lines(*line_buffer, [accumulated_text, hide_outputs, &live_request](const std::string& line) {
+        line_buffer->feed(data, len, [accumulated_text, kept, hide_outputs, &live_request](const std::string& line) {
             if (line.rfind("data: ", 0) == 0) {
                 std::string json_str = line.substr(6);
                 if (json_str.find("[DONE]") == std::string::npos) {
@@ -4457,7 +4464,9 @@ void Router::responses_stream(const std::string& request_body, httplib::DataSink
                         auto parsed = utils::JsonUtils::parse_remote(json_str);
                         observe_stream_content(live_request, parsed);
                         if (!hide_outputs) {
-                            StreamingProxy::accumulate_responses_delta(parsed, *accumulated_text);
+                            std::string delta;
+                            StreamingProxy::accumulate_responses_delta(parsed, delta);
+                            kept->append(*accumulated_text, delta);
                         }
                     } catch (...) {}
                 }

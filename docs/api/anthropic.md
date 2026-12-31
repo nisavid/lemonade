@@ -169,7 +169,7 @@ data: {"type": "message_stop"}
 - `delta` - In `content_block_delta`: `text_delta` text, `thinking_delta` reasoning, `signature_delta` signature or `input_json_delta` partial JSON. In `message_delta`: the `stop_reason` and `stop_sequence`.
 - `usage` - In `message_delta`: token counts. Both are `0` when the backend's stream carries no usage, as with llama.cpp.
 - `warnings` - In `message_delta`: what Lemonade ignored while converting; present only when there is something to report.
-- `error` - In `error`, sent when the backend or provider fails after the stream started: the error's `type` and `message`.
+- `error` - In `error`, sent when the backend or provider fails after the stream started, sends more than 16 MiB without completing a line or an event that Lemonade has to hold, sends so much content that has to wait for earlier content that holding it takes more than 16 MiB, or sends a tool call with an index of 1,024 or more: the error's `type` and `message`.
 
 ### Errors
 

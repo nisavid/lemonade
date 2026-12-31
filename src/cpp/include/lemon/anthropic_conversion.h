@@ -3,15 +3,18 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
 
 #include "lemon/anthropic_error.h"
+#include "lemon/stream_limits.h"
 #include "lemon/utils/json_utils.h"
 
 namespace lemon {
@@ -89,42 +92,36 @@ public:
         if (sent_error_ || write_failed_) {
             return false;
         }
-        sse_buffer_.append(data, len);
-
-        size_t pos;
-        while ((pos = sse_buffer_.find('\n')) != std::string::npos) {
-            std::string line = sse_buffer_.substr(0, pos);
-            sse_buffer_.erase(0, pos + 1);
-
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
+        bool stopped = false;
+        const bool within_limit = sse_buffer_.feed(data, len, [&](const std::string& line) {
+            if (stopped || line.empty()) {
+                return;
             }
-            if (!line.empty() && line.front() == ':') {
-                if (!send_event("ping", nlohmann::json{{"type", "ping"}})) {
-                    return false;
-                }
-                continue;
+            if (line.front() == ':') {
+                stopped = !send_event("ping", nlohmann::json{{"type", "ping"}});
+                return;
             }
-            if (line.empty() || line.find("data: ") != 0) {
-                continue;
+            if (line.find("data: ") != 0) {
+                return;
             }
 
             std::string json_str = line.substr(6);
             if (json_str == "[DONE]") {
-                continue;
+                return;
             }
 
             try {
                 auto chunk = utils::JsonUtils::parse_remote(json_str);
-                if (!process_chunk(chunk)) {
-                    return false;
-                }
+                stopped = !process_chunk(chunk);
             } catch (const std::exception& e) {
                 std::cerr << "[OllamaApi] Failed to parse Anthropic stream chunk: "
-                          << e.what() << std::endl;
+                          << std::string(e.what()).substr(0, kMaxLoggedStreamError) << std::endl;
             }
+        });
+        if (stopped) {
+            return false;
         }
-        return true;
+        return within_limit || fail_over_limit();
     }
 
     void finish(const std::function<void()>& on_done) {
@@ -226,12 +223,70 @@ private:
         return true;
     }
 
+    static constexpr int kMaxToolCalls = 1024;
+
+    // About what one held event takes in memory besides its text.
+    static constexpr std::size_t kHeldEventOverhead = 1024;
+
+    bool fail_over_limit(const std::string& message = kStreamLimitMessage) {
+        held_blocks_.clear();
+        const nlohmann::json error = {
+            {"message", message}, {"type", "backend_error"}, {"status_code", 502}};
+        sent_error_ = true;
+        send_event("error", build_anthropic_error(error, backend_error_http_status(error)));
+        return false;
+    }
+
+    // Deltas are held as joined text and lengths: as an event of its own, each
+    // token would take hundreds of times the memory that the limit counts.
+    struct HeldEvents {
+        nlohmann::json event;
+        std::string text;
+        std::vector<std::uint32_t> lengths;
+    };
+
+    static std::string* delta_text(nlohmann::json& event) {
+        if (event["type"] != "content_block_delta") return nullptr;
+        for (auto& item : event["delta"].items()) {
+            if (item.key() != "type") return item.value().get_ptr<std::string*>();
+        }
+        return nullptr;
+    }
+
+    bool hold(std::vector<HeldEvents>& block, nlohmann::json event) {
+        std::string* const delta = delta_text(event);
+        const std::string text = delta ? std::exchange(*delta, std::string()) : std::string();
+        const bool new_entry = !delta || block.empty() || block.back().event != event;
+        const std::size_t size = delta ? text.size() : event.dump().size();
+        if (!held_budget_.take(size + (new_entry ? kHeldEventOverhead : 0))) return false;
+        if (new_entry) {
+            block.push_back({std::move(event), {}, {}});
+        }
+        if (delta) {
+            block.back().text += text;
+            block.back().lengths.push_back(static_cast<std::uint32_t>(text.size()));
+        }
+        return true;
+    }
+
+    bool send_held(HeldEvents& held) {
+        const std::string type = held.event["type"].get<std::string>();
+        if (held.lengths.empty()) return send_event(type, held.event);
+        std::size_t at = 0;
+        for (const std::uint32_t length : held.lengths) {
+            *delta_text(held.event) = held.text.substr(at, length);
+            at += length;
+            if (!send_event(type, held.event)) return false;
+        }
+        return true;
+    }
+
     // OpenAI can interleave tool arguments. Anthropic SDK callbacks expect
     // each content block to finish before the next one starts.
     bool write_content_event(const nlohmann::json& data) {
         const int index = data["index"].get<int>();
         if (index > next_output_index_) {
-            deferred_content_events_[index].push_back(data);
+            if (!hold(held_blocks_[index], data)) return fail_over_limit(kWaitingContentLimitMessage);
             if (std::chrono::steady_clock::now() - last_event_at_ >= std::chrono::seconds(5)) {
                 return send_event("ping", nlohmann::json{{"type", "ping"}});
             }
@@ -248,17 +303,17 @@ private:
             return true;
         }
         for (++next_output_index_;; ++next_output_index_) {
-            auto pending = deferred_content_events_.find(next_output_index_);
-            if (pending == deferred_content_events_.end()) {
+            auto pending = held_blocks_.find(next_output_index_);
+            if (pending == held_blocks_.end()) {
                 return true;
             }
-            const bool stopped = pending->second.back()["type"] == "content_block_stop";
-            for (const auto& event : pending->second) {
-                if (!send_event(event["type"].get_ref<const std::string&>(), event)) {
+            const bool stopped = pending->second.back().event["type"] == "content_block_stop";
+            for (auto& held : pending->second) {
+                if (!send_held(held)) {
                     return false;
                 }
             }
-            deferred_content_events_.erase(pending);
+            held_blocks_.erase(pending);
             if (!stopped) {
                 return true;
             }
@@ -269,7 +324,7 @@ private:
         if (chunk.is_object() && chunk.contains("error") && !chunk["error"].is_null()) {
             const auto& error = chunk["error"];
             std::cerr << "[OllamaApi] Backend error in Anthropic stream: "
-                      << error.dump() << std::endl;
+                      << error.dump().substr(0, kMaxLoggedStreamError) << std::endl;
             sent_error_ = true;
             send_event("error", build_anthropic_error(error, backend_error_http_status(error)));
             return false;
@@ -352,6 +407,9 @@ private:
         // so we do not emit an empty thinking block when no reasoning follows.
         if (thinking_block_index_ < 0 || thinking_block_stopped_) {
             if (!has_non_whitespace(delta_reasoning)) {
+                if (delta_reasoning.size() > kMaxBufferedStreamBytes - pending_thinking_whitespace_.size()) {
+                    return fail_over_limit(kWaitingContentLimitMessage);
+                }
                 pending_thinking_whitespace_ += delta_reasoning;
                 return true;
             }
@@ -452,9 +510,13 @@ private:
                 continue;
             }
 
-            int openai_tool_index = tool_delta.value("index", 0);
+            const double openai_tool_index = tool_delta.value("index", 0.0);
             if (openai_tool_index < 0) {
                 continue;
+            }
+            if (openai_tool_index >= kMaxToolCalls) {
+                return fail_over_limit("The backend sent a tool call with an index of " +
+                                       std::to_string(kMaxToolCalls) + " or more");
             }
             pending_thinking_whitespace_.clear();
             if (!close_thinking_if_open() || !close_text_if_open()) {
@@ -466,26 +528,25 @@ private:
                 started_tool_blocks_.resize(idx + 1, false);
                 stopped_tool_blocks_.resize(idx + 1, false);
                 tool_block_indices_.resize(idx + 1, -1);
-                tool_ids_.resize(idx + 1);
-                tool_names_.resize(idx + 1);
-            }
-
-            if (tool_delta.contains("id") && tool_delta["id"].is_string()) {
-                tool_ids_[idx] = tool_delta["id"].get<std::string>();
-            }
-            if (tool_delta.contains("function") && tool_delta["function"].is_object()) {
-                const auto& fn = tool_delta["function"];
-                if (fn.contains("name") && fn["name"].is_string()) {
-                    tool_names_[idx] = fn["name"].get<std::string>();
-                }
             }
 
             if (!started_tool_blocks_[idx]) {
-                if (tool_ids_[idx].empty()) {
-                    tool_ids_[idx] = make_message_id();
+                std::string id;
+                std::string name;
+                if (tool_delta.contains("id") && tool_delta["id"].is_string()) {
+                    id = tool_delta["id"].get<std::string>();
                 }
-                if (tool_names_[idx].empty()) {
-                    tool_names_[idx] = "unknown_tool";
+                if (tool_delta.contains("function") && tool_delta["function"].is_object()) {
+                    const auto& fn = tool_delta["function"];
+                    if (fn.contains("name") && fn["name"].is_string()) {
+                        name = fn["name"].get<std::string>();
+                    }
+                }
+                if (id.empty()) {
+                    id = make_message_id();
+                }
+                if (name.empty()) {
+                    name = "unknown_tool";
                 }
                 tool_block_indices_[idx] = next_block_index_++;
                 nlohmann::json tool_block_start = {
@@ -493,8 +554,8 @@ private:
                     {"index", tool_block_indices_[idx]},
                     {"content_block", {
                         {"type", "tool_use"},
-                        {"id", tool_ids_[idx]},
-                        {"name", tool_names_[idx]},
+                        {"id", id},
+                        {"name", name},
                         {"input", nlohmann::json::object()},
                     }},
                 };
@@ -531,13 +592,14 @@ private:
     std::vector<std::string> warnings_;
     std::string message_id_;
     SseEventWriter write_event_;
-    std::string sse_buffer_;
+    StreamLineBuffer sse_buffer_;
     bool sent_message_start_ = false;
     bool sent_error_ = false;
     bool write_failed_ = false;
     int next_block_index_ = 0;
     int next_output_index_ = 0;
-    std::map<int, std::vector<nlohmann::json>> deferred_content_events_;
+    std::map<int, std::vector<HeldEvents>> held_blocks_;
+    StreamBudget held_budget_;
     std::chrono::steady_clock::time_point last_event_at_ = std::chrono::steady_clock::now();
     int thinking_block_index_ = -1;
     bool thinking_block_stopped_ = false;
@@ -547,8 +609,6 @@ private:
     std::vector<bool> started_tool_blocks_;
     std::vector<bool> stopped_tool_blocks_;
     std::vector<int> tool_block_indices_;
-    std::vector<std::string> tool_ids_;
-    std::vector<std::string> tool_names_;
     std::string stop_reason_ = "end_turn";
     int input_tokens_ = 0;
     int output_tokens_ = 0;

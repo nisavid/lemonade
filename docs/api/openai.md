@@ -68,7 +68,7 @@ When `model` names an Omni **collection** model (`recipe: "collection.omni"`, e.
 - **images** → markdown `![generated image](data:image/png;base64,…)`
 - **speech** → `<audio>data:audio/mpeg;base64,…</audio>`
 
-Both non-streaming and `stream: true` are supported. In streaming mode the media arrives in `content` deltas of at most 16,000 characters each, the moment its tool finishes, and an error arrives as `Error: <message>` text in `content` followed by `finish_reason: "stop"`.
+Both non-streaming and `stream: true` are supported. In streaming mode the media arrives in `content` deltas of at most 16,000 characters each, the moment its tool finishes, and an error arrives as `Error: <message>` text in `content` followed by `finish_reason: "stop"`. One text-to-speech call can return at most 128 MiB of audio; past that, the tool call fails.
 
 **Merge semantics.** The built-in omni system prompt goes before a client-provided one. Client-provided `tools` are merged with the built-in omni tools. The server resolves omni tool calls internally; calls to client-provided tools are returned in a `finish_reason: "tool_calls"` response for the client to execute and resume. Targeting a collection name invokes the server-side loop; targeting a component LLM name bypasses it and returns a plain completion. See [Lemonade Omni Models](../dev/lemonade-omni.md) for details.
 
@@ -434,12 +434,12 @@ A chunk of the assistant's message.
 
 ##### Error event
 
-Sent in place of the rest of the stream when the backend fails after the stream has started. No `[DONE]` follows it.
+Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `[DONE]` follows it.
 
 - `error` - The backend's error, as an object or, when the backend sent one, a string.
   - `message` - What failed.
   - `type` - The error's type, such as `backend_error`.
-  - `status_code` - The status the backend answered with, or `502` when it closed the stream without a response.
+  - `status_code` - The status the backend answered with, or `502` when it closed the stream without a response or passed the 16 MiB limit.
 
 ### Errors
 
@@ -649,12 +649,12 @@ A chunk of the completion text.
 
 ##### Error event
 
-Sent in place of the rest of the stream when the backend fails after the stream has started. No `[DONE]` follows it.
+Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `[DONE]` follows it.
 
 - `error` - The backend's error, as an object or, when the backend sent one, a string.
   - `message` - What failed.
   - `type` - The error's type, such as `backend_error`.
-  - `status_code` - The status the backend answered with, or `502` when it closed the stream without a response.
+  - `status_code` - The status the backend answered with, or `502` when it closed the stream without a response or passed the 16 MiB limit.
 
 ### Errors
 
@@ -942,12 +942,12 @@ An event of the response, passed through from the backend.
 
 ##### Error event
 
-Sent in place of the rest of the stream when the backend fails after the stream has started. No `[DONE]` follows it.
+Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `[DONE]` follows it.
 
 - `error` - The backend's error, as an object or, when the backend sent one, a string.
   - `message` - What failed.
   - `type` - The error's type, such as `backend_error`.
-  - `status_code` - The status the backend answered with, or `502` when it closed the stream without a response.
+  - `status_code` - The status the backend answered with, or `502` when it closed the stream without a response or passed the 16 MiB limit.
 
 ### Errors
 

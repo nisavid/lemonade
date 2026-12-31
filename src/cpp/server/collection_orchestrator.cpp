@@ -15,6 +15,7 @@
 #include "lemon/logging_config.h"
 #include "lemon/model_types.h"
 #include "lemon/router.h"
+#include "lemon/stream_limits.h"
 #include "lemon/utils/json_utils.h"
 #include "lemon/utils/path_utils.h"
 #include <lemon/utils/aixlog.hpp>
@@ -538,13 +539,20 @@ bool CollectionOrchestrator::execute_tool(const std::string& tool_name, const st
         // bad_function_call (whose error handler would then corrupt the buffer).
         std::string buffer;
         httplib::DataSink sink;
-        sink.write = [&buffer](const char* data, size_t len) {
+        StreamBudget budget(kMaxCollectionSpeechBytes);
+        bool over_limit = false;
+        sink.write = [&buffer, &budget, &over_limit](const char* data, size_t len) {
+            if (!budget.take(len)) {
+                over_limit = true;
+                return false;
+            }
             buffer.append(data, len);
             return true;
         };
         sink.is_writable = []() { return true; };
         sink.done = []() {};
         router_.audio_speech(req, sink);
+        if (over_limit) throw std::runtime_error(kCollectionSpeechLimitMessage);
         if (buffer.empty()) throw std::runtime_error("Text-to-speech produced no audio");
 
         artifacts.push_back(Artifact{"audio", utils::JsonUtils::base64_encode(buffer), "audio/mpeg"});

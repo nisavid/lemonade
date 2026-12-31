@@ -1,5 +1,6 @@
 #include "lemon/chat_context.h"
 
+#include "lemon/stream_limits.h"
 #include "lemon/utils/json_utils.h"
 
 #include <algorithm>
@@ -189,13 +190,15 @@ Stream::Stream(Response& response, Write write)
     : response_(response), write_(std::move(write)) {}
 
 void Stream::Event::replace_data(const json& payload) {
-    for (auto it = extra_data_lines.rbegin(); it != extra_data_lines.rend(); ++it) {
-        raw.erase(it->first, it->second);
+    data = payload.dump();
+    std::string rebuilt = raw.substr(0, data_begin) + "data: " + data;
+    std::size_t copied = std::exchange(data_end, rebuilt.size());
+    for (const auto& [begin, size] : std::exchange(extra_data_lines, {})) {
+        rebuilt.append(raw, copied, begin - copied);
+        copied = begin + size;
     }
-    extra_data_lines.clear();
-    const std::string replacement = "data: " + payload.dump();
-    raw.replace(data_begin, data_end - data_begin, replacement);
-    data_end = data_begin + replacement.size();
+    rebuilt.append(raw, copied);
+    raw = std::move(rebuilt);
 }
 
 bool Stream::emit(const std::string& raw) {
@@ -204,12 +207,23 @@ bool Stream::emit(const std::string& raw) {
     return !failed_;
 }
 
+bool Stream::fail_over_limit() {
+    event_ = {};
+    std::string().swap(buffer_);
+    if (flush_terminal(false)) emit(stream_limit_error_event());
+    failed_ = true;
+    return false;
+}
+
 bool Stream::flush_terminal(bool with_context) {
     if (terminal_.raw.empty()) return !failed_;
-    if (with_context && response_.attach(terminal_payload_)) terminal_.replace_data(terminal_payload_);
+    if (with_context) {
+        // The parsed event can take many times the memory of its text, so only the text is held.
+        json payload = utils::JsonUtils::parse_remote(terminal_.data, false);
+        if (response_.attach(payload)) terminal_.replace_data(payload);
+    }
     const bool ok = emit(terminal_.raw);
     terminal_ = {};
-    terminal_payload_ = nullptr;
     return ok;
 }
 
@@ -241,17 +255,13 @@ bool Stream::event(Event frame) {
     if (usage_only && response_.hides_usage()) return true;
     if (Response::is_terminal(payload) && response_.matches(payload)) {
         terminal_ = std::move(frame);
-        terminal_payload_ = std::move(payload);
         return true;
     }
     return emit(frame.raw);
 }
 
 bool Stream::line(const std::string& raw, std::size_t content_size) {
-    if (raw.size() > kMaxBufferedSseBytes - event_.raw.size()) {
-        failed_ = true;
-        return false;
-    }
+    if (raw.size() > kMaxBufferedStreamBytes - event_.raw.size()) return fail_over_limit();
     const std::string content = raw.substr(0, content_size);
     // A few legacy backends send line-delimited non-SSE chunks. Do not hold
     // their whole response waiting for a blank SSE event delimiter.
@@ -310,11 +320,8 @@ bool Stream::write(const char* data, std::size_t length) {
     // Drain in bounded pieces so a large transport write containing many
     // small, complete events remains valid without an oversized allocation.
     while (length > 0) {
-        const auto room = kMaxBufferedSseBytes - buffer_.size();
-        if (room == 0) {
-            failed_ = true;
-            return false;
-        }
+        const auto room = kMaxBufferedStreamBytes - buffer_.size();
+        if (room == 0) return fail_over_limit();
         const auto size = std::min(length, room);
         buffer_.append(data, size);
         if (!drain(false)) return false;
