@@ -252,6 +252,12 @@ public:
     // Get the public name exposed by Lemonade APIs for a canonical model name.
     std::string get_public_model_name(const std::string& model_name);
 
+    // Get the name to use where the model at this cache key is looked up again. A built-in's
+    // key is its bare name, which a user model can take; its prefixed name stays its own. A
+    // cloud model has a prefixed name only while a user model shadows it. Until then its key
+    // comes back as is, and a user model registered later can still take that.
+    std::string get_lasting_model_name(const std::string& cache_key);
+
     // Check if model exists (in filtered list based on system capabilities)
     bool model_exists(const std::string& model_name);
 

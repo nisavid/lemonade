@@ -252,6 +252,10 @@ void test_a_pull_lands_exactly_the_selected_files() {
     check(read_file(repo_cache(mm, "vendor/aux") / "refs" / "main") == "snap-aux-1",
           "the aux repository pins its own snapshot");
 
+    const auto registry = nlohmann::json::parse(read_file(
+        lemon::utils::path_from_utf8(lemon::utils::get_config_dir()) / "user_models.json"));
+    check(registry["Pull-Char"].contains("size"), "the user model's saved entry records its size");
+
     // The manifest served the resume and then left; provenance stayed.
     check(!fs::exists(main_snapshot / ".download_manifest.json"), "manifest is removed after");
     // Provenance v2: the main file tells the whole v1 sentence, and the
@@ -396,6 +400,9 @@ void test_a_shadowed_builtin_downloads_as_itself() {
     mm.register_user_model("user." + bare,
                            {{"recipe", "llamacpp"}, {"checkpoint", "vendor/absent:absent.gguf"}},
                            "", /*allow_backend_args=*/true);
+    const fs::path registry_file = lemon::utils::path_from_utf8(
+        lemon::utils::get_config_dir()) / "user_models.json";
+    const std::string registered = read_file(registry_file);
 
     std::string error;
     try {
@@ -406,6 +413,8 @@ void test_a_shadowed_builtin_downloads_as_itself() {
     check(error.empty(), "a shadowed built-in's download succeeds: " + error);
     check(mm.is_model_downloaded("builtin." + bare), "the built-in is downloaded");
     check(!mm.is_model_downloaded("user." + bare), "the user model that shares its name is not");
+    check(read_file(registry_file) == registered,
+          "the download leaves the user model's saved entry alone");
 }
 
 void test_a_second_pull_reselects_but_refetches_nothing() {

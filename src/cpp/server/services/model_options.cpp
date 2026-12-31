@@ -63,32 +63,29 @@ void respond_with_model_options(ServerContext& ctx, const std::string& id,
                                 httplib::Response& res, const ModelOptionsMutation& mutation) {
     ModelManager& model_manager = *ctx.model_manager;
     const std::string model_id = utils::normalize_model_name(id);
-    std::string model_key = model_id;
-
-    if (auto resolved = model_manager.resolve(model_id)) {
-        model_key = resolved->canonical_id;
-        // Executable bindings go by store key, so a directly named model keeps its key. An
-        // alias target is resolved again, because a save through an alias of a shadowed
-        // built-in changes the user model. A save under the built-in's own name changes it
-        // too, but is checked against the built-in.
-        if (resolved->via_alias) model_key = model_manager.resolve_model_name(model_key);
-    } else {
+    const auto resolved = model_manager.resolve(model_id);
+    if (!resolved) {
         ctx.model_loader->write_load_error(res, model_id, "Model not found");
         return;
     }
 
+    // Bindings go by the cache key. Everything else looks the model up by name, and a
+    // built-in's key is its bare name, which a user model can have too.
+    const std::string& cache_key = resolved->canonical_id;
+    const std::string model_name = model_manager.get_lasting_model_name(cache_key);
+
     try {
-        ModelInfo info = model_manager.get_model_info(model_key);
-        if (mutation && !mutation(model_key, info, res)) return;
+        ModelInfo info = model_manager.get_model_info(model_name);
+        if (mutation && !mutation(model_name, info, res)) return;
 
         const RecipeOptions no_request_options(info.recipe, json::object());
-        RecipeOptions effective = ctx.router->resolve_effective_options(info, no_request_options, model_key);
+        RecipeOptions effective = ctx.router->resolve_effective_options(info, no_request_options, cache_key);
 
-        const json opts = model_manager.options(model_key);
+        const json opts = model_manager.options(model_name);
         ModelInfo without_saved = info;
         without_saved.recipe_options = RecipeOptions(info.recipe, opts["defaults"]);
         RecipeOptions defaults = ctx.router->resolve_effective_options(
-            without_saved, no_request_options, model_key);
+            without_saved, no_request_options, cache_key);
 
         // `effective` and `defaults` double as replayable /v1/load bodies.
         json effective_json = resolve_all_recipe_options(effective);
@@ -105,7 +102,7 @@ void respond_with_model_options(ServerContext& ctx, const std::string& id,
             try {
                 AutoCtxSource source;
                 source.managed_build =
-                    !backends::llamacpp::executable_bindings()->bound(model_key);
+                    !backends::llamacpp::executable_bindings()->bound(cache_key);
                 auto_ctx = per_request_auto_ctx_size(effective, info,
                                                      /*allow_cuda_install=*/false, source);
             } catch (const std::invalid_argument&) {
@@ -141,9 +138,9 @@ void respond_with_model_options(ServerContext& ctx, const std::string& id,
     } catch (const std::exception& e) {
         LOG(ERROR, "Server") << "Failed to handle options for '" << model_id
                              << "': " << e.what() << std::endl;
-        if (!model_manager.model_exists(model_key)) {
+        if (!model_manager.model_exists(model_name)) {
             // The model went away between the existence check and the read.
-            ctx.model_loader->write_load_error(res, model_key, e.what());
+            ctx.model_loader->write_load_error(res, model_name, e.what());
             return;
         }
         // Anything else is server-side, most often an unwritable options file, so it

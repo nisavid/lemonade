@@ -129,7 +129,7 @@ public:
 
         ModelManager* model_manager = ctx_.model_manager;
         respond_with_model_options(ctx_, req.value(openai::models::kId, std::string()), res,
-            [model_manager, &req](const std::string& model_key, ModelInfo& info,
+            [model_manager, &req](const std::string& model_name, ModelInfo& info,
                                   httplib::Response& r) {
                 json body = req.body;
                 const bool dry_run = req.value(common::kDryRun, false);
@@ -181,7 +181,8 @@ public:
 
                 if (changes.contains("llamacpp_backend")) {
                     const std::string conflict = backends::llamacpp::backend_conflict_error(
-                        *backends::llamacpp::executable_bindings(), model_key,
+                        *backends::llamacpp::executable_bindings(),
+                        model_manager->resolve_model_name(model_name),
                         changes["llamacpp_backend"]);
                     if (!conflict.empty()) {
                         write_plain_error(r, kBackendConflict, conflict);
@@ -191,13 +192,13 @@ public:
 
                 if (dry_run) {
                     info.recipe_options = RecipeOptions(
-                        info.recipe, model_manager->options(model_key, changes)["resolved_with"]);
+                        info.recipe, model_manager->options(model_name, changes)["resolved_with"]);
                     return true;
                 }
                 if (!changes.empty()) {
-                    model_manager->set_options(model_key, changes);
+                    model_manager->set_options(model_name, changes);
                 }
-                info = model_manager->get_model_info(model_key);
+                info = model_manager->get_model_info(model_name);
                 return true;
             });
     }

@@ -153,21 +153,33 @@ class ShadowedNameTests(unittest.TestCase):
             self.call_mcp_tool(server, "lemonade_omni")
             self.assertIsNotNone(server.loaded(ENDPOINT_TEST_MODEL))
 
-    def test_alias_save_is_checked_against_the_model_it_changes(self):
+    def test_saved_options_stay_with_the_builtin(self):
         with lemond(bind_to_different_backends) as server:
             server.register_user_model("acme/cached:cached.gguf")
             alias = {"alias": "al", "target": BUILTIN}
             status, body = server.request("POST", "/internal/aliases", alias)
             self.assertEqual(status, 200, body)
 
-            bound = {BUILTIN: "cpu", USER: "vulkan"}
-            for backend in ("cpu", "vulkan"):
-                server.request(
-                    "POST", "/v1/models/al/options", {"llamacpp_backend": backend}
-                )
-                for model_name, options in server.saved_options().items():
-                    self.assertEqual(options["llamacpp_backend"], bound[model_name])
-            self.assertNotEqual(server.saved_options(), {})
+            for name in (BUILTIN, "al"):
+                with self.subTest(name=name):
+                    path = f"/v1/models/{name}/options"
+                    status, body = server.request(
+                        "POST", path, {"llamacpp_backend": "vulkan"}
+                    )
+                    self.assertEqual(status, 400, body)
+                    self.assertEqual(server.saved_options(), {})
+
+                    cpu = {"llamacpp_backend": "cpu"}
+                    status, body = server.request("POST", path, cpu)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(server.saved_options(), {BUILTIN: cpu})
+                    self.assertEqual(server.request("GET", path)[1]["saved"], cpu)
+                    _, body = server.request("GET", f"/v1/models/{USER}/options")
+                    self.assertEqual(body["saved"], {})
+
+                    status, body = server.request("DELETE", path)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(server.saved_options(), {})
 
 
 if __name__ == "__main__":

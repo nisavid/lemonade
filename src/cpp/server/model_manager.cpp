@@ -406,7 +406,7 @@ json ModelManager::options(const std::string& name, const json& changes) {
     json defaults = nullptr;
     json resolved = nullptr;
     try {
-        const ModelInfo info = get_model_info(cache_key);
+        const ModelInfo info = snapshot()->models.at(cache_key);
         defaults = models::build_recipe_options(
                        info, registry_recipe_options(cache_key), "", json::object())
                        .to_json();
@@ -448,14 +448,14 @@ json ModelManager::write_saved_model_options(const std::string& model_name,
     const std::string id = cache_key_to_canonical_id(cache_key);
     LOG(INFO, "ModelManager") << "Updating saved options for model: " << model_name << std::endl;
 
-    // get_model_info can take the store writer lock itself, since it rebuilds on
+    // snapshot() can take the store writer lock itself, since it rebuilds on
     // demand, so read it before locking. The registry layer is re-read under the
     // lock instead, since the rebuild below has to reflect the registry as it
     // stands at that moment.
     ModelInfo info;
     bool have_info = true;
     try {
-        info = get_model_info(cache_key);
+        info = snapshot()->models.at(cache_key);
     } catch (const std::exception&) {
         have_info = false;
     }
@@ -977,6 +977,14 @@ std::string ModelManager::resolve_model_name(const std::string& model_name) {
 
 std::string ModelManager::get_public_model_name(const std::string& model_name) {
     return store_.public_name_for(model_name);
+}
+
+std::string ModelManager::get_lasting_model_name(const std::string& cache_key) {
+    const std::string name = cache_key_to_canonical_id(cache_key);
+    // The model can be missing from the list for a moment. If another model answers to its
+    // key by then, the prefixed name is still the safe one: it finds nothing.
+    return resolve_model_name(name) == cache_key || resolve_model_name(cache_key) != cache_key
+        ? name : cache_key;
 }
 
 bool ModelManager::model_exists(const std::string& model_name) {
