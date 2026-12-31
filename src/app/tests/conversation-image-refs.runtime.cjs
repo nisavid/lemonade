@@ -159,6 +159,9 @@ async function testBlobFromDataUrl() {
     ['data:image/png;base64,b2s=', 'image/png', 'ok'],
     ['data:audio/ogg;codecs=opus;base64,b2s=', 'audio/ogg;codecs=opus', 'ok'],
     ['data:text/plain;charset=utf-8,a%2Cb,c', 'text/plain;charset=utf-8', 'a,b,c'],
+    ['data:text/plain;charset=utf-8,%C3%A9\u00e9\u{1f34b}', 'text/plain;charset=utf-8', '\u00e9\u00e9\u{1f34b}'],
+    ['data:text/plain,100%', 'text/plain', '100%'],
+    ['data:image/png;base64,b2s%3D', 'image/png', 'ok'],
     ['data:;base64,b2s=', 'image/png', 'ok'],
     ['DATA:image/png;BASE64,b2s=', 'image/png', 'ok'],
   ]) {
@@ -166,6 +169,8 @@ async function testBlobFromDataUrl() {
     assert.equal(blob.type, type);
     assert.equal(await blob.text(), text);
   }
+  const binary = module.exports.blobFromDataUrl('data:application/octet-stream,%FF%00%80a');
+  assert.deepEqual([...new Uint8Array(await binary.arrayBuffer())], [0xff, 0x00, 0x80, 0x61]);
   for (const url of ['blob:x', 'data:image/png;base64', 'data:image/png;base64,?']) {
     assert.throws(() => module.exports.blobFromDataUrl(url));
   }

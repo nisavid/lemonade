@@ -216,8 +216,12 @@ export function blobFromDataUrl(dataUrl: string): Blob {
   if (!match) throw new Error('Expected a data URL.');
   const mime = match[1] || 'image/png';
   const isBase64 = Boolean(match[2]);
-  const payload = match[3] || '';
-  const binary = isBase64 ? atob(payload) : decodeURIComponent(payload);
+  // decodeURIComponent() would turn the escaped bytes into characters, and
+  // throws when they aren't UTF-8.
+  const payload = (match[3] || '')
+    .replace(/[^\x00-\x7f]+/g, text => encodeURIComponent(text))
+    .replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  const binary = isBase64 ? atob(payload) : payload;
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return new Blob([bytes], { type: mime });
