@@ -74,9 +74,9 @@ pub(crate) fn init<R: Runtime>() -> TauriPlugin<R> {
         .on_navigation(|webview, url| {
             let show = decide(url, &app_url(webview.config()), false) == Answer::Show;
             if !show {
-                let host = url.host_str().unwrap_or_default();
+                // The host can be private, so the log doesn't name it.
                 log::info!(
-                    "The window stays on the app: refused {}://{host}",
+                    "The window stays on the app: refused a {}: address",
                     url.scheme()
                 );
             }
