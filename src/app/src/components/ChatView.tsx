@@ -6184,6 +6184,17 @@ const MessageBubble: React.FC<{ message: Message; activeModel: ModelSnapshot | n
               href={message.audioUrl}
               download={(message.audioName || `${displayModel?.name || 'lemonade-audio'}.wav`).replace(/[^a-z0-9._-]+/gi, '-')}
               className="message__action message__audio-download"
+              onClick={event => {
+                // On Linux, the desktop window refuses a `data:` address even when it
+                // is only to be saved.
+                if (!message.audioUrl || !/^data:/i.test(message.audioUrl)) return;
+                event.preventDefault();
+                try {
+                  downloadBlob(blobFromDataUrl(message.audioUrl), event.currentTarget.download);
+                } catch (error) {
+                  console.warn('Could not save the audio:', error);
+                }
+              }}
             >
               <Icon name="download" size={13} /> {t('Download audio')}
             </a>

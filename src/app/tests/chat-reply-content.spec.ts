@@ -253,6 +253,53 @@ test('the desktop host opens only web links in the system browser', async ({ pag
   expect(context.pages()).toHaveLength(1);
 });
 
+test('audio with a data address is saved from a blob address', async ({ page }) => {
+  await mockServer(page);
+  await page.route(/\/api\/v1\/health(?:\?.*)?$/, route => route.fulfill({
+    json: { status: 'ok', version: 'test', all_models_loaded: [{ model_name: 'Speech', type: 'tts', recipe: 'kokoro', device: 'cpu' }] },
+  }));
+  await page.route(/\/api\/v1\/models(?:\?.*)?$/, route => route.fulfill({
+    json: { data: [{ id: 'Speech', name: 'Speech', recipe: 'kokoro', labels: ['tts'], downloaded: true, suggested: true }] },
+  }));
+  await page.route(/\/api\/v1\/models\/Speech\/options$/, route => route.fulfill({
+    json: { model_name: 'Speech', recipe: 'kokoro', saved: {}, effective: {}, defaults: {} },
+  }));
+  await page.route(/\/api\/v1\/audio\/speech$/, route => route.fulfill({ contentType: 'audio/wav', body: 'sound' }));
+  // The chat gets these addresses for its first two sounds, not `blob:` ones.
+  await page.addInitScript(() => {
+    const addresses = ['data:audio/ogg;codecs=opus;base64,c291bmQ=', 'data:audio/wav;base64,?'];
+    const create = URL.createObjectURL;
+    URL.createObjectURL = source => (source as Blob).type === 'audio/wav' && addresses.shift() || create.call(URL, source);
+  });
+  const errors: Error[] = [];
+  page.on('pageerror', error => errors.push(error));
+  const downloads: string[] = [];
+  page.on('download', download => downloads.push(download.url()));
+  await page.goto('/');
+  const links = page.getByRole('link', { name: 'Download audio' });
+  await expect(page.locator('.composer__input')).toHaveAttribute('placeholder', /Speech/);
+  for (const count of [1, 2]) {
+    await page.locator('.composer__input').fill('Say this');
+    await page.locator('.composer__send').click();
+    await expect(links).toHaveCount(count);
+  }
+  await expect(links.first()).toHaveAttribute('href', /^data:/);
+
+  const saved = page.waitForEvent('download');
+  await links.first().click();
+  const download = await saved;
+  expect(download.url()).toMatch(/^blob:/);
+  expect(download.suggestedFilename()).toBe('Speech.wav');
+  expect(readFileSync(await download.path(), 'utf8')).toBe('sound');
+
+  // Malformed data saves nothing and raises no error in the page.
+  const warned = page.waitForEvent('console', message => message.text().startsWith('Could not save the audio'));
+  await links.last().click();
+  await warned;
+  expect(downloads).toHaveLength(1);
+  expect(errors).toEqual([]);
+});
+
 test('the desktop link script reads each address as written', async ({ page, context }) => {
   await serveOutsidePages(context);
   // The page's own listener records what the script leaves to the app, and

@@ -8,6 +8,7 @@ pub mod events;
 pub mod settings;
 pub mod tray_launcher;
 pub mod webview_shim;
+mod window_guard;
 
 use tauri::{Emitter, Manager, WindowEvent};
 
@@ -88,6 +89,7 @@ pub fn run() {
     }
 
     builder
+        .plugin(window_guard::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_deep_link::init())
