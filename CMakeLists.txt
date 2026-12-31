@@ -1628,6 +1628,7 @@ if(NODE_EXECUTABLE AND NPM_EXECUTABLE AND CARGO_EXECUTABLE)
         "${TAURI_APP_SOURCE_DIR}/src/*"
         "${TAURI_APP_SOURCE_DIR}/src-tauri/src/*"
         "${TAURI_APP_SOURCE_DIR}/src-tauri/Cargo.toml"
+        "${TAURI_APP_SOURCE_DIR}/src-tauri/Cargo.lock"
         "${TAURI_APP_SOURCE_DIR}/src-tauri/tauri.conf.json"
         "${TAURI_APP_SOURCE_DIR}/src-tauri/capabilities/*.json"
         "${TAURI_APP_SOURCE_DIR}/assets/*"
