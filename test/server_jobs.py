@@ -427,7 +427,7 @@ class JobEngineTests(unittest.TestCase):
             }
             for i in range(5)
         ]
-        steps.append({"id": "end", "op": "sleep", "params": {"ms": 3000}})
+        steps.append({"id": "end", "op": "sleep", "params": {"ms": 10000}})
         jid = self.create_job("long-errors", steps, inputs=inputs)["id"]
         end = time.time() + 60
         while time.time() < end:

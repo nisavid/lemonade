@@ -256,8 +256,13 @@ static void test_kept_by_all_jobs() {
 
 static void test_unfinished_jobs() {
     Jobs jobs(4 * 1024 * 1024);
-    const std::string unfinished = jobs.start({numbers_step("a", 100 * 1024 * 1024 / 64), {{"id", "b"}, {"op", "wait"}}});
+    g_go = false;
+    const std::string unfinished = jobs.start(
+        {{{"id", "a"}, {"op", "numbers later"}, {"params", {{"count", 100 * 1024 * 1024 / 64}}}},
+         {{"id", "b"}, {"op", "wait"}}});
+    jobs.wait_until_waiting();
     const std::string next = jobs.start(json::array({numbers_step("a", 40 * 1024 * 1024 / 64)}));
+    g_go = true;
     jobs.interrupt_waiting(unfinished);
     const json failed = jobs.wait_for(next, JobStatus::Failed);
     check("kept: unfinished jobs count together",
