@@ -18,7 +18,7 @@ test('a formula cannot add a link, an image, a class, or a style of its own', as
   expect(await content.evaluate(element => [...element.querySelectorAll('*')]
     .filter(part => ['fixed', 'sticky'].includes(getComputedStyle(part).position)).length)).toBe(0);
   // The rule is drawn no larger than ten times the text size.
-  const rule = await content.locator('.katex .rule').evaluate(element => {
+  const rule = await content.locator('.katex .katex-rule').evaluate(element => {
     const box = element.getBoundingClientRect();
     return { width: box.width, height: box.height, em: parseFloat(getComputedStyle(element).fontSize) };
   });
@@ -315,7 +315,7 @@ for (const [name, formula, place] of lineBreakCases) {
       }
       return {
         blocks: blocks.length,
-        lineBreaks: reply.querySelectorAll('.katex .newline').length > 0,
+        lineBreaks: reply.querySelectorAll('.katex .katex-newline').length > 0,
         overlap: Math.max(0, Math.round(area.bottom - later.getBoundingClientRect().top)),
         covered,
       };
@@ -331,10 +331,10 @@ test('a line break in a formula keeps a positive distance and reads a negative o
   ].join('\n\n'));
   const content = replyContent(page);
   await expect(content.locator('.katex-display')).toHaveCount(3);
-  expect(await content.locator('.katex .newline').evaluateAll(breaks => breaks.map(part => part.getAttribute('style'))))
+  expect(await content.locator('.katex .katex-newline').evaluateAll(breaks => breaks.map(part => part.getAttribute('style'))))
     .toEqual([null, 'margin-top:0.5em', null, 'margin-top:0.5em', null]);
   const [none, positive, negative] = await content.locator('.katex-display').evaluateAll(formulas => formulas.map(formula => {
-    const [first, second] = [...formula.querySelectorAll('.katex-html > .base')].map(line => line.getBoundingClientRect().top);
+    const [first, second] = [...formula.querySelectorAll('.katex-html > .katex-base')].map(line => line.getBoundingClientRect().top);
     return Math.round((second - first) * 10) / 10;
   }));
   expect(none).toBeGreaterThan(10);
@@ -437,8 +437,8 @@ test('ordinary maths looks and behaves as before', async ({ page }) => {
   });
   expect(rows).toBe(4);
 
-  await expect(content.locator('.katex .tag')).toHaveText('(1)');
-  await expect(content.locator('.katex .tag')).toBeVisible();
+  await expect(content.locator('.katex .katex-tag')).toHaveText('(1)');
+  await expect(content.locator('.katex .katex-tag')).toBeVisible();
   await expect(markup).toContainText('(2)');
 
   const selected = await markup.evaluate(element => {
