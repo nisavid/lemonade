@@ -245,7 +245,7 @@ namespace lemon::backends {
             ? utils::HttpClient::get(backend_source::release_manifest_url(endpoint, repo, tag))
             : utils::github_api::get("https://api.github.com/repos/" + repo + "/releases/tags/" + tag);
         if (response.status_code == 200) {
-            auto digest = release_file_digest(json::parse(response.body, nullptr, false), mirror, name);
+            auto digest = release_file_digest(utils::JsonUtils::parse_remote(response.body, false), mirror, name);
             if (!digest.empty()) return digest;
         }
         throw std::runtime_error("No published SHA-256 for " + repo + "@" + tag + "/" + name + " on " +
@@ -275,7 +275,7 @@ namespace lemon::backends {
                 throw std::runtime_error("Cannot list Loom SDK releases on " + source + " (HTTP " +
                                          std::to_string(response.status_code) + ")");
             }
-            const auto body = json::parse(response.body);
+            const auto body = utils::JsonUtils::parse_remote(response.body);
             const auto& entries = mirror ? body.at("Data").at("Files") : body;
             if (!entries.is_array()) throw std::runtime_error("Invalid Loom release listing on " + source);
             for (const auto& entry : entries) {
@@ -303,7 +303,7 @@ namespace lemon::backends {
                                          std::to_string(manifest.status_code) + ")");
             }
             const auto wheel = spec.install_params_fn("hrx", tag).filename;
-            if (!release_file_digest(json::parse(manifest.body), true, wheel).empty()) return tag;
+            if (!release_file_digest(utils::JsonUtils::parse_remote(manifest.body), true, wheel).empty()) return tag;
         }
         throw std::runtime_error("No stable Loom SDK with a checksummed wheel for this platform on " + source);
     }
@@ -340,7 +340,7 @@ namespace lemon::backends {
             }
             json manifest;
             try {
-                manifest = json::parse(manifest_resp.body);
+                manifest = utils::JsonUtils::parse_remote(manifest_resp.body);
             } catch (const std::exception& e) {
                 throw std::runtime_error("Failed to parse the ModelScope file list for " + repo +
                                          "@" + tag + ": " + e.what());
@@ -382,7 +382,7 @@ namespace lemon::backends {
 
         json body;
         try {
-            body = json::parse(resp.body);
+            body = utils::JsonUtils::parse_remote(resp.body);
         } catch (const std::exception& e) {
             throw std::runtime_error(
                 "Failed to parse GitHub release response for " + repo + "@" +

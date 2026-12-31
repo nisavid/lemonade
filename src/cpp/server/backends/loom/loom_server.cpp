@@ -21,6 +21,7 @@
 #include "lemon/server_process.h"
 #include "lemon/system_info.h"
 #include "lemon/utils/http_client.h"
+#include "lemon/utils/json_utils.h"
 #include "lemon/utils/path_utils.h"
 #include "lemon/utils/process_manager.h"
 #include "lemon/utils/safe_fs.h"
@@ -107,7 +108,8 @@ std::vector<fs::path> bundle_caches(const std::string& repo_id) {
 json read_json_file(const fs::path& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) throw std::runtime_error("Cannot read " + utils::path_to_utf8(path));
-    return json::parse(stream);
+    const std::string text(std::istreambuf_iterator<char>(stream), {});
+    return utils::JsonUtils::parse_remote(text);
 }
 
 bool file_matches(const fs::path& path, std::uint64_t size, const std::string& algorithm,
@@ -282,7 +284,7 @@ bool listing_card_supported(const models::FetchableRepository& repository,
         throw std::runtime_error(listing.repo_id + " has no readable " + loom::kCardFile + " (HTTP " +
                                  std::to_string(response.status_code) + ")");
     }
-    return loom::supports_card(json::parse(response.body, nullptr, false));
+    return loom::supports_card(utils::JsonUtils::parse_remote(response.body, false));
 }
 
 // The default branch, unless its card is newer than this Lemonade reads: then
@@ -298,7 +300,7 @@ models::RepoListing supported_listing(const models::FetchableRepository& reposit
         huggingface_repository_api_url(endpoint, repo_id, "") + "/refs",
         repository.auth_headers());
     if (refs.status_code == 200) {
-        for (const auto& tag : loom::sdk_tags_newest_first(json::parse(refs.body, nullptr, false))) {
+        for (const auto& tag : loom::sdk_tags_newest_first(utils::JsonUtils::parse_remote(refs.body, false))) {
             listing = repository.list(repo_id, tag);
             if (listing_card_supported(repository, listing)) {
                 LOG(INFO, "Loom") << repo_id << "'s default branch has a newer card format than "

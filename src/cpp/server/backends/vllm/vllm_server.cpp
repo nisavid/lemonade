@@ -40,7 +40,7 @@ static std::string registry_repo_id_from_checkpoint(const std::string& checkpoin
 // Parse quantization_config.quant_method from a config.json body.
 static std::string parse_quant_method(const std::string& config_json) {
     try {
-        json j = json::parse(config_json);
+        json j = JsonUtils::parse_remote(config_json);
         if (j.contains("quantization_config")) {
             const auto& qc = j["quantization_config"];
             if (qc.contains("quant_method") && qc["quant_method"].is_string()) {

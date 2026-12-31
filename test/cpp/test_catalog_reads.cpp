@@ -221,6 +221,13 @@ static void http_catalog_tests(const fs::path& scratch) {
     check("a body that will not parse never becomes the last good one",
           read_text(cache) == rewritten);
 
+    const std::string deep = std::string(256, '[') + std::string(256, ']');
+    document.rewrite(R"({"Deep":{"recipe":"llamacpp","extra":)" + deep + "}}", "\"v3-deep\"");
+    const json after_deep = locator->read(nullptr).value_or(json::object());
+    check("a body that nests too deep falls back to the last good one", after_deep.size() == 2);
+    check("a body that nests too deep never becomes the last good one",
+          read_text(cache) == rewritten);
+
     const std::string three_rows =
         R"({"A":{"recipe":"llamacpp","labels":["chat"]},
             "B":{"recipe":"llamacpp","labels":["chat"]},

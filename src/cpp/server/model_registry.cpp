@@ -297,7 +297,7 @@ std::string registry_search_status_message(RegistryId source,
                                            int status_code,
                                            const std::string& response_body) {
     std::string message;
-    const json body = json::parse(response_body, nullptr, false);
+    const json body = JsonUtils::parse_remote(response_body, false);
     if (body.is_object()) {
         if (auto it = body.find("error"); it != body.end()) {
             if (it->is_string()) message = it->get<std::string>();

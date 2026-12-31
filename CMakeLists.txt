@@ -4934,6 +4934,13 @@ if(BUILD_TESTING AND EXISTS "${_MESSAGE_CONTENT_TEST_SRC}")
     add_cpp_ci_test(MessageContentTest CI ON COMMAND test_message_content)
 endif()
 
+set(_JSON_NESTING_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_json_nesting.cpp")
+if(BUILD_TESTING AND EXISTS "${_JSON_NESTING_TEST_SRC}")
+    add_executable(test_json_nesting test/cpp/test_json_nesting.cpp)
+    target_link_libraries(test_json_nesting PRIVATE lemonade-server-core)
+    add_cpp_ci_test(JsonNestingTest CI ON COMMAND test_json_nesting)
+endif()
+
 set(_ORIGIN_UTILS_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_origin_utils.cpp")
 if(BUILD_TESTING AND EXISTS "${_ORIGIN_UTILS_TEST_SRC}")
     add_executable(test_origin_utils test/cpp/test_origin_utils.cpp)

@@ -1,6 +1,7 @@
 #include "lemon/routing_policy.h"
 #include "lemon/classification_labels.h"
 #include "lemon/error_types.h"
+#include "lemon/utils/json_utils.h"
 
 #include <algorithm>
 #include <atomic>
@@ -760,7 +761,7 @@ private:
             }
             text = trim_copy(text.substr(first_newline + 1, last_fence - first_newline - 1));
         }
-        json parsed = json::parse(text, nullptr, /*allow_exceptions=*/false);
+        json parsed = utils::JsonUtils::parse_remote(text, /*allow_exceptions=*/false);
         return parsed.is_discarded() ? json(nullptr) : parsed;
     }
 

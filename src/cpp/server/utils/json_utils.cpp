@@ -1,11 +1,23 @@
 #include <lemon/utils/json_utils.h>
 #include <lemon/utils/path_utils.h>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
 namespace lemon {
 namespace utils {
+
+static json read_file_value(std::istream& in, const std::string& file_path) {
+    json j;
+    try {
+        in >> j;
+    } catch (const json::exception& e) {
+        throw std::runtime_error("Failed to parse JSON from file " + file_path + ": " + e.what());
+    }
+
+    return j;
+}
 
 json JsonUtils::load_from_file(const std::string& file_path) {
     std::ifstream file(path_from_utf8(file_path));
@@ -13,14 +25,22 @@ json JsonUtils::load_from_file(const std::string& file_path) {
         throw std::runtime_error("Failed to open file: " + file_path);
     }
 
-    json j;
-    try {
-        file >> j;
-    } catch (const json::exception& e) {
-        throw std::runtime_error("Failed to parse JSON from file " + file_path + ": " + e.what());
+    return read_file_value(file, file_path);
+}
+
+json JsonUtils::load_remote_file(const std::string& file_path) {
+    std::ifstream file(path_from_utf8(file_path));
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open file: " + file_path);
     }
 
-    return j;
+    std::stringstream text;
+    text << file.rdbuf();
+    if (exceeds_max_nesting(text.str())) {
+        throw std::runtime_error("Failed to parse JSON from file " + file_path + ": " + kNestingError);
+    }
+
+    return read_file_value(text, file_path);
 }
 
 void JsonUtils::save_to_file(const json& j, const std::string& file_path) {
@@ -38,7 +58,7 @@ void JsonUtils::save_to_file(const json& j, const std::string& file_path) {
 
 json JsonUtils::parse(const std::string& json_str) {
     try {
-        return json::parse(json_str);
+        return parse_remote(json_str);
     } catch (const json::exception& e) {
         throw std::runtime_error(std::string("Failed to parse JSON string: ") + e.what());
     }

@@ -15,6 +15,7 @@
 #include "lemon/server/model_loader.h"
 #include "lemon/server/shared_args.h"
 #include "lemon/streaming_proxy.h"
+#include "lemon/utils/json_utils.h"
 
 namespace lemon {
 
@@ -374,7 +375,7 @@ void stream_sse_to_ndjson(const std::string& openai_body, httplib::DataSink& cli
             }
 
             try {
-                auto openai_chunk = json::parse(json_str);
+                auto openai_chunk = utils::JsonUtils::parse_remote(json_str);
 
                 // Like Ollama, a failed stream ends with one error line and no done line.
                 if (openai_chunk.is_object() && openai_chunk.contains("error") &&

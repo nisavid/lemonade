@@ -1,5 +1,7 @@
 #include "lemon/route_decision_response.h"
 
+#include "lemon/utils/json_utils.h"
+
 #include <utility>
 
 namespace lemon {
@@ -125,7 +127,7 @@ std::string attach_route_decision_to_sse_event(
         return event;
     }
 
-    json parsed = json::parse(payload, nullptr, /*allow_exceptions=*/false);
+    json parsed = utils::JsonUtils::parse_remote(payload, /*allow_exceptions=*/false);
     if (!parsed.is_object()) {
         return event;
     }

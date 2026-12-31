@@ -1091,14 +1091,16 @@ json CloudServer::post_with_auth(const std::string& path, const json& request,
         if (response.status_code == 200) {
             // Return the body unchanged so the chat/completions route picks up the
             // `usage` telemetry like every other backend.
-            return json::parse(response.body);
+            return utils::JsonUtils::parse_remote(response.body);
         }
 
         json error_details;
         try {
-            error_details = json::parse(response.body);
+            error_details = utils::JsonUtils::parse_remote(response.body);
         } catch (...) {
-            error_details = response.body;
+            error_details = utils::JsonUtils::exceeds_max_nesting(response.body)
+                                ? utils::JsonUtils::kNestingError
+                                : response.body;
         }
         return ErrorResponse::create(
             "cloud (" + provider_ + ") request failed",
@@ -1272,7 +1274,7 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
                 if (!json_str.empty() && json_str != "[DONE]") {
                     try {
                         const int chunks_before = telemetry.output_chunks;
-                        StreamingProxy::accumulate_telemetry(json::parse(json_str), telemetry);
+                        StreamingProxy::accumulate_telemetry(utils::JsonUtils::parse_remote(json_str), telemetry);
                         if (chunks_before == 0 && telemetry.output_chunks > 0) {
                             time_to_first_token = std::chrono::duration<double>(
                                 std::chrono::steady_clock::now() - start_time).count();
@@ -1294,7 +1296,7 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
                     return false;
                 }
                 try {
-                    auto chunk = json::parse(json_str);
+                    auto chunk = utils::JsonUtils::parse_remote(json_str);
                     if (!chunk.is_object() || !chunk.contains("usage") || chunk["usage"].is_null()) {
                         return false;
                     }
@@ -1591,7 +1593,7 @@ std::vector<ModelInfo> CloudServer::discover_models(const std::string& provider,
 
     json body;
     try {
-        body = json::parse(response.body);
+        body = utils::JsonUtils::parse_remote(response.body);
     } catch (const std::exception& e) {
         LOG(WARNING, "Cloud") << "Failed to parse /v1/models response from provider '"
                               << provider << "': " << e.what() << std::endl;
@@ -1644,7 +1646,7 @@ std::vector<ModelInfo> CloudServer::discover_models(const std::string& provider,
                 /*max_body_bytes=*/kMaxModelInfoBodyBytes,
                 /*cancel=*/{}, /*follow_redirects=*/false);
             if (info_response.status_code == 200) {
-                model_info_by_name = parse_model_info_index(json::parse(info_response.body));
+                model_info_by_name = parse_model_info_index(utils::JsonUtils::parse_remote(info_response.body));
             } else if (info_response.status_code == 404 || info_response.status_code == 405 ||
                        info_response.status_code == 501) {
                 // "No such endpoint" — the normal answer for providers without

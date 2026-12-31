@@ -573,7 +573,7 @@ public:
             "\n"
             "| Code | Meaning |\n"
             "|------|---------|\n"
-            "| `-32700` | Body was not valid JSON. |\n"
+            "| `-32700` | Body was not valid JSON, or its arrays and objects nest deeper than 256 levels. |\n"
             "| `-32600` | Request was not a JSON-RPC object (or batch was empty / missing `method`). |\n"
             "| `-32601` | Unknown JSON-RPC method (e.g. `resources/list`). |\n"
             "| `-32602` | Invalid `params` for a known method. |\n"

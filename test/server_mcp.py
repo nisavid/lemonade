@@ -203,6 +203,24 @@ class McpGatewayTests(ServerTestBase):
         self.assertEqual(body["jsonrpc"], "2.0")
         self.assertEqual(body["error"]["code"], -32700)
 
+    def test_002a_nesting_limit_returns_minus_32700(self):
+        for levels in (256, 257):
+            nested = "[" * (levels - 2) + "]" * (levels - 2)
+            response = requests.post(
+                MCP_URL,
+                data='{"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"a": %s}}'
+                % nested,
+                headers={"Content-Type": "application/json", **_auth_headers()},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(response.status_code, 200)
+            body = response.json()
+            if levels == 256:
+                self.assertEqual(body["result"], {})
+            else:
+                self.assertEqual(body["error"]["code"], -32700)
+                self.assertIn("256 levels", body["error"]["message"])
+
     def test_003_method_not_found_returns_minus_32601(self):
         """Unknown JSON-RPC method must produce -32601."""
         response = _post({"jsonrpc": "2.0", "id": 1, "method": "nonsense"})

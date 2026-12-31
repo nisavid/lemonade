@@ -745,7 +745,7 @@ CollectionOrchestrator::LoopResult CollectionOrchestrator::run_loop(
             const std::string model = toolset.tool_models.count(name) ? toolset.tool_models[name] : "";
             json args = json::object();
             try {
-                args = json::parse(tc["function"].value("arguments", "{}"));
+                args = utils::JsonUtils::parse_remote(tc["function"].value("arguments", "{}"));
             } catch (const std::exception&) {}
 
             std::string success_text;

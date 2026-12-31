@@ -1,5 +1,7 @@
 #include "lemon/chat_context.h"
 
+#include "lemon/utils/json_utils.h"
+
 #include <algorithm>
 #include <limits>
 #include <utility>
@@ -218,7 +220,7 @@ bool Stream::event(Event frame) {
         return flush_terminal(true) && emit(frame.raw);
     }
     if (frame.data == "[DONE]") return flush_terminal(true) && emit(frame.raw);
-    auto payload = json::parse(frame.data, nullptr, false);
+    auto payload = utils::JsonUtils::parse_remote(frame.data, false);
     if (payload.is_discarded() || !payload.is_object()) {
         // Never leak internally requested debug output on malformed events.
         if (response_.hides_verbose() && frame.data.find("\"__verbose\"") != std::string::npos) {

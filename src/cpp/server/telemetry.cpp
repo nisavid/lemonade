@@ -3,6 +3,7 @@
 #include "lemon/runtime_config.h"
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/http_client.h"
+#include "lemon/utils/json_utils.h"
 #include "lemon/version.h"
 #include <cctype>
 #include <condition_variable>
@@ -866,7 +867,7 @@ static std::string truncate_json_string(const std::string& str, size_t max_len) 
     if (str.length() <= max_len) {
         return str;
     }
-    nlohmann::json j = nlohmann::json::parse(str, nullptr, false);
+    nlohmann::json j = utils::JsonUtils::parse_remote(str, false);
     if (!j.is_discarded()) {
         if (max_len >= 35) {
             size_t budget = max_len - 30;
