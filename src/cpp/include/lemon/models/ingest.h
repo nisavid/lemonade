@@ -94,16 +94,20 @@ class ModelIngest : public ArtifactFetchService {
               bool do_not_upgrade, DownloadProgressCallback progress,
               const utils::CancelToken& cancel, bool allow_backend_args);
 
-    // Fetch an already-registered model, serialized per checkpoint repository.
+    // Fetch an already-registered model, serialized per checkpoint repository. A caller
+    // that passes `updated` must answer for a change it gets there, because a request that
+    // waited for this one no longer reports it.
     void fetch_model(const ModelInfo& info, bool do_not_upgrade,
                      DownloadProgressCallback progress,
-                     const utils::CancelToken& cancel = utils::CancelToken());
+                     const utils::CancelToken& cancel = utils::CancelToken(),
+                     bool* updated = nullptr);
 
     // Disk state only: no request, no registration.
     void populate_from_cached_manifest(ModelInfo& info);  // forwards to the collection unit
 
   private:
     friend class IngestCollections;
+    friend struct ModelIngestTestHook;
 
     void register_user_models(
         const std::vector<std::pair<std::string, nlohmann::json>>& models,
@@ -141,6 +145,10 @@ class ModelIngest : public ArtifactFetchService {
     // Serializes downloads that write the same repository's `.partial` files.
     std::mutex download_locks_mutex_;
     std::map<std::string, std::shared_ptr<std::mutex>> download_locks_;
+    // The paths of each model's last reported change. Only a replacement during a request's
+    // own wait means something to it: files can come and go without a report.
+    using ResolvedPaths = std::map<std::string, std::filesystem::path>;
+    std::map<std::string, std::shared_ptr<const ResolvedPaths>> reported_paths_;
 };
 
 }  // namespace models

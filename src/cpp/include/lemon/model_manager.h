@@ -60,6 +60,7 @@ class ModelArtifactStore;
 class ModelCatalog;
 struct CatalogSetDeps;
 struct FilterReasons;
+struct ModelIngestTestHook;
 struct HostFilter;
 struct ResolvedModel;
 struct StoreSnapshot;
@@ -444,6 +445,7 @@ private:
     models::ModelStore store_;
     std::unique_ptr<models::ArtifactSourceResolver> resolver_;
   private:
+    friend struct models::ModelIngestTestHook;
 
     UpdateCheckResult run_update_scan(const std::vector<std::string>& targets);
     models::SyncService::Deps make_sync_deps();
