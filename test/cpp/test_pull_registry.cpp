@@ -3,10 +3,12 @@
 // says. Every repository read goes through the config seam, so nothing here reaches
 // a real host.
 
+#include <lemon/backends/backend_registry.h>
 #include <lemon/backends/hf_cache_util.h>
 #include <lemon/model_manager.h>
 #include <lemon/models/store_snapshot.h>
 #include <lemon/models/artifact_layout.h>
+#include <lemon/models/backend_availability.h>
 #include <lemon/models/fetchable_repository.h>
 #include <lemon/models/model_errors.h>
 #include <lemon/models/registry_types.h>
@@ -21,6 +23,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -832,6 +836,984 @@ void test_search_is_a_source_answer() {
     check(threw, "search on a silent source throws instead of pretending");
 }
 
+// One shared repository whose revisions come and go upstream. A file is named by its
+// content, so "unchanged between two revisions" is true exactly when the names match.
+using FileContents = std::map<std::string, std::string>;
+
+struct Hub {
+    struct Repo {
+        std::string head;
+        std::map<std::string, FileContents> revisions;
+    };
+    fs::path stage;
+    std::map<std::string, Repo> repos;
+
+    void publish(const std::string& repo_id, const std::string& revision,
+                 const FileContents& files) {
+        for (const auto& [path, content] : files) {
+            ::stage(stage / flat(repo_id) / revision / path, staged_gguf(content));
+        }
+        repos[repo_id].revisions[revision] = files;
+        repos[repo_id].head = revision;
+    }
+    static std::string flat(std::string repo_id) {
+        std::replace(repo_id.begin(), repo_id.end(), '/', '-');
+        return repo_id;
+    }
+};
+
+class HubRepository : public ScriptedRepository {
+  public:
+    HubRepository(const ArtifactRef& ref, const Hub& hub)
+        : ScriptedRepository(ref, {}, hub.stage.generic_string(), nullptr), hub_(hub) {}
+
+    RepoListing list(const std::string& repo_id, const std::string& revision) const override {
+        const Hub::Repo& repo = hub_.repos.at(repo_id);
+        RepoListing listing;
+        listing.repo_id = repo_id;
+        listing.revision = Revision{revision.empty() ? repo.head : revision, true};
+        listing.download_revision = listing.revision.id;
+        for (const auto& [path, content] : repo.revisions.at(listing.revision.id)) {
+            listing.files.push_back(file(path));
+            listing.files.back().size = staged_gguf(content).size();
+        }
+        return listing;
+    }
+    std::string file_url(const RepoRef& ref) const override {
+        return "file://" + hub_.stage.generic_string() + "/" + Hub::flat(ref.repo_id) + "/" +
+               ref.revision.id + "/" + ref.path;
+    }
+    std::map<std::string, lemon::registry_files::HfFileMetadata> file_metadata(
+        const std::string& repo_id, const std::string& revision,
+        const std::vector<std::string>& files) const override {
+        std::map<std::string, lemon::registry_files::HfFileMetadata> metadata;
+        const FileContents& contents = hub_.repos.at(repo_id).revisions.at(revision);
+        for (const auto& path : files) {
+            const auto found = contents.find(path);
+            if (found == contents.end()) continue;
+            auto& entry = metadata[lemon::registry_files::hf_file_metadata_key(repo_id, path)];
+            entry.content_id = found->second;
+            entry.size = staged_gguf(found->second).size();
+        }
+        return metadata;
+    }
+
+  private:
+    const Hub& hub_;
+};
+
+// A store and a server of its own per case. User models register up front; any other name
+// is a built-in one.
+struct SharedRepo {
+    Hub hub;
+    nlohmann::json rows;
+    fs::path models = lemon::test::make_scratch_dir("pull_shared");
+    std::unique_ptr<ModelManager> mm;
+
+    explicit SharedRepo(const nlohmann::json& user_models = nlohmann::json::object())
+        : rows(user_models) {
+        hub.stage = lemon::test::make_scratch_dir("pull_hub");
+        lemon::utils::set_models_dir(models.string());
+        stage(lemon::utils::path_from_utf8(lemon::utils::get_config_dir()) / "user_models.json",
+              rows.dump());
+        restart();
+    }
+    ~SharedRepo() {
+        mm.reset();
+        fs::remove(lemon::utils::path_from_utf8(lemon::utils::get_config_dir()) /
+                   "user_models.json");
+        lemon::utils::set_models_dir("");
+    }
+    void restart() {
+        ModelManagerConfig config;
+        config.availability = [](const std::map<std::string, ModelInfo>&) {
+            lemon::models::BackendAvailability machine;
+            machine.filtering_disabled = true;
+            return machine;
+        };
+        config.default_model_source = [] { return std::string("huggingface"); };
+        config.repository_for = [this](const ArtifactRef& ref) {
+            return std::make_unique<HubRepository>(ref, hub);
+        };
+        mm.reset();
+        mm = std::make_unique<ModelManager>(std::move(config));
+    }
+    std::string id(const std::string& name) const {
+        return rows.contains(name) ? "user." + name : name;
+    }
+    void pull(const std::string& name, lemon::DownloadProgressCallback progress = nullptr) {
+        mm->download_model(id(name), nlohmann::json::object(), false, std::move(progress),
+                           lemon::utils::CancelToken(), true);
+    }
+    // Stops as that file starts.
+    void pull_partway(const std::string& name, int file = 2) {
+        bool stopped = false;
+        try {
+            pull(name, [file](const lemon::DownloadProgress& p) { return p.file_index < file; });
+        } catch (const std::exception&) {
+            stopped = true;
+        }
+        check(stopped, name + "'s pull stops partway");
+    }
+    fs::path revision(const std::string& id, const std::string& repo_id = "vendor/shared") const {
+        return repo_cache(*mm, repo_id) / "snapshots" / id;
+    }
+    std::string active(const std::string& repo_id = "vendor/shared") const {
+        return read_file(repo_cache(*mm, repo_id) / "refs" / "main");
+    }
+    // Asks the disk again, as a restart would. A stopped pull makes every model of its
+    // revision look not downloaded until it is finished.
+    bool reads(const std::string& name, const fs::path& path, bool beside_stopped_pull = false) {
+        restart();
+        const ModelInfo info = mm->get_model_info(id(name));
+        std::error_code ec;
+        const bool same = info.downloaded != beside_stopped_pull &&
+            fs::equivalent(lemon::utils::path_from_utf8(info.resolved_path()), path, ec);
+        if (!same) {
+            std::cerr << "  " << name << (info.downloaded ? "" : " (not downloaded)")
+                      << " resolves to '" << info.resolved_path() << "', expected " << path
+                      << std::endl;
+        }
+        return same;
+    }
+};
+
+nlohmann::json model_row(const std::string& main, const std::string& side = "",
+                         const std::string& recipe = "llamacpp") {
+    nlohmann::json checkpoints = {{"main", main}};
+    if (!side.empty()) checkpoints["side"] = side;
+    return {{"recipe", recipe}, {"checkpoints", checkpoints}};
+}
+
+void test_a_pull_that_finds_nothing_new_keeps_another_models_half_download() {
+    SharedRepo t({{"Kept", model_row("vendor/shared:kept.gguf")},
+                  {"Half", model_row("vendor/shared:half.gguf", "vendor/shared:half-side.gguf")}});
+    t.hub.publish("vendor/shared", "rev-a",
+                  {{"kept.gguf", "1"}, {"half.gguf", "1"}, {"half-side.gguf", "1"}});
+    t.pull("Kept");
+    t.hub.publish("vendor/shared", "rev-b",
+                  {{"kept.gguf", "1"}, {"half.gguf", "2"}, {"half-side.gguf", "2"}});
+    t.pull_partway("Half");
+    stage(t.revision("rev-b") / "half-side.gguf.partial", "the first bytes");
+    const std::string manifest = read_file(t.revision("rev-b") / ".download_manifest.json");
+    check(manifest.find("user.Half") != std::string::npos, "the stopped pull left its manifest");
+
+    t.pull("Kept");
+
+    check(t.active() == "rev-a", "a pull that finds nothing new keeps the previous revision");
+    check(read_file(t.revision("rev-b") / "half.gguf") == staged_gguf("2"),
+          "a finished file of the other model's half download stays");
+    check(read_file(t.revision("rev-b") / "half-side.gguf.partial") == "the first bytes",
+          "the other model's .partial file stays");
+    check(read_file(t.revision("rev-b") / ".download_manifest.json") == manifest,
+          "the other model's manifest stays as it was");
+    check(!t.mm->get_model_info("user.Half").downloaded,
+          "the half download is not reported as downloaded");
+    check(t.reads("Kept", t.revision("rev-a") / "kept.gguf"), "the pulled model still loads");
+
+    t.pull("Half");
+    check(t.reads("Half", t.revision("rev-b") / "half.gguf"), "the half download can be finished");
+    check(t.reads("Kept", t.revision("rev-a") / "kept.gguf"),
+          "finishing it leaves the first model's file");
+}
+
+void test_an_update_keeps_a_half_download_in_an_unchanged_companion_repository() {
+    SharedRepo t({{"Updated", model_row("vendor/own:own.gguf", "vendor/shared:side.gguf")},
+                  {"Half", model_row("vendor/shared:half.gguf", "vendor/shared:half-side.gguf")}});
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish("vendor/shared", "rev-a",
+                  {{"side.gguf", "1"}, {"half.gguf", "1"}, {"half-side.gguf", "1"}});
+    t.pull("Updated");
+    t.hub.publish("vendor/own", "own-b", {{"own.gguf", "2"}});
+    t.hub.publish("vendor/shared", "rev-b",
+                  {{"side.gguf", "1"}, {"half.gguf", "2"}, {"half-side.gguf", "2"}});
+    t.pull_partway("Half");
+
+    t.pull("Updated");
+
+    check(read_file(t.revision("rev-b") / "half.gguf") == staged_gguf("2"),
+          "an update keeps the half download in its companion's repository");
+    check(fs::exists(t.revision("rev-b") / ".download_manifest.json"),
+          "an update keeps the manifest in its companion's repository");
+    check(t.reads("Updated", t.revision("own-b", "vendor/own") / "own.gguf"),
+          "the update itself lands");
+    check(!fs::exists(t.revision("own-a", "vendor/own")),
+          "an update that changed the file still frees the old revision");
+}
+
+void test_an_update_keeps_a_model_pulled_while_it_ran() {
+    SharedRepo t({{"Updated", model_row("vendor/own:own.gguf", "vendor/shared:side.gguf")},
+                  {"Meanwhile", model_row("vendor/shared:meanwhile.gguf")}});
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish("vendor/shared", "rev-a", {{"side.gguf", "1"}, {"meanwhile.gguf", "1"}});
+    t.pull("Updated");
+    t.hub.publish("vendor/own", "own-b", {{"own.gguf", "2"}});
+    t.hub.publish("vendor/shared", "rev-b", {{"side.gguf", "1"}, {"meanwhile.gguf", "2"}});
+
+    bool pulled = false;
+    t.pull("Updated", [&](const lemon::DownloadProgress&) {
+        if (!pulled) {
+            pulled = true;
+            t.pull("Meanwhile");
+        }
+        return true;
+    });
+
+    check(pulled, "the other model was pulled while the update ran");
+    check(t.reads("Meanwhile", t.revision("rev-b") / "meanwhile.gguf"),
+          "a model pulled in full while the update ran stays downloaded");
+    check(t.reads("Updated", t.revision("own-b", "vendor/own") / "own.gguf"),
+          "the updated model stays downloaded");
+}
+
+void test_a_pull_that_finds_nothing_new_keeps_another_programs_files() {
+    SharedRepo t({{"Kept", model_row("vendor/shared:kept.gguf")}});
+    t.hub.publish("vendor/shared", "rev-a", {{"kept.gguf", "1"}});
+    t.pull("Kept");
+    t.hub.publish("vendor/shared", "rev-b", {{"kept.gguf", "1"}, {"other.gguf", "2"}});
+    const fs::path blob = repo_cache(*t.mm, "vendor/shared") / "blobs" / "b10b";
+    stage(blob, staged_gguf("2"));
+    stage(t.revision("rev-b") / "copied.gguf", staged_gguf("2"));
+    std::error_code no_links;
+    fs::create_symlink(fs::path("..") / ".." / "blobs" / "b10b",
+                       t.revision("rev-b") / "other.gguf", no_links);
+
+    t.pull("Kept");
+
+    check(fs::exists(t.revision("rev-b") / "copied.gguf"), "another program's file stays");
+    if (!no_links) {
+        check(read_file(t.revision("rev-b") / "other.gguf") == staged_gguf("2"),
+              "another program's link into blobs/ stays and still opens");
+    }
+    check(fs::exists(blob), "the shared blob stays");
+}
+
+void test_a_pull_that_finds_nothing_new_leaves_nothing_in_the_new_revision() {
+    SharedRepo t({{"Kept", model_row("vendor/shared:kept.gguf", "vendor/shared:side.gguf")}});
+    t.hub.publish("vendor/shared", "rev-a", {{"kept.gguf", "1"}, {"side.gguf", "1"}});
+    t.pull("Kept");
+    t.hub.publish("vendor/shared", "rev-b",
+                  {{"kept.gguf", "1"}, {"side.gguf", "1"}, {"README.md", "2"}});
+    t.pull("Kept");
+    check(!fs::exists(t.revision("rev-b")), "no second copy and no empty folder is left");
+    check(t.reads("Kept", t.revision("rev-a") / "kept.gguf"), "the one copy still loads");
+}
+
+// Two files that Strata's catalog ties to one revision, whatever repository holds them.
+const char* kTied = "Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf";
+const char* kTiedToo = "Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf";
+
+std::string shared(const std::string& name) { return "vendor/shared:" + name; }
+
+std::string revision_tied_to(const ModelInfo& model) {
+    return lemon::backends::ops_for(model.recipe)->checkpoint_revision(model, "main");
+}
+
+const std::string& tied_revision() {
+    static const std::string revision = [] {
+        ModelInfo model;
+        model.recipe = "strata";
+        model.checkpoints["main"] = shared(kTied);
+        return revision_tied_to(model);
+    }();
+    return revision;
+}
+
+void test_a_pull_keeps_the_revision_another_model_is_tied_to() {
+    SharedRepo t({{"Tied", model_row(shared(kTied), "", "strata")},
+                  {"Follows", model_row(shared(kTiedToo))},
+                  {"TiedToo", model_row(shared(kTiedToo), "", "strata")}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "1"}, {kTiedToo, "1"}});
+    t.pull("Tied");
+    t.hub.publish("vendor/shared", "rev-head", {{kTied, "2"}, {kTiedToo, "1"}});
+    t.pull("Follows");
+
+    t.pull("TiedToo");
+
+    check(t.active() == "rev-head", "refs/main stays on what the other model follows");
+    check(t.reads("Tied", t.revision(tied_revision()) / kTied),
+          "a complete model tied to the folder's revision stays");
+    check(t.reads("Follows", t.revision("rev-head") / kTiedToo), "so does the one at the head");
+    check(t.reads("TiedToo", t.revision(tied_revision()) / kTiedToo),
+          "the pulled model gets its own copy of an unchanged file");
+}
+
+void test_a_tied_model_and_one_that_follows_the_head_keep_their_own_copies(bool tied_first) {
+    const std::string order = tied_first ? " (tied model first)" : " (tied model second)";
+    SharedRepo t({{"Tied", model_row(shared(kTied), "", "strata")},
+                  {"Follows", model_row(shared(kTied))}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "1"}});
+    t.hub.publish("vendor/shared", "rev-head", {{kTied, "2"}});
+    t.pull(tied_first ? "Tied" : "Follows");
+    t.pull(tied_first ? "Follows" : "Tied");
+
+    const fs::path tied = t.revision(tied_revision()) / kTied;
+    check(t.reads("Tied", tied), "the tied model reads its own revision" + order);
+    check(t.reads("Follows", t.revision("rev-head") / kTied),
+          "the other model reads what it downloaded" + order);
+
+    t.hub.publish("vendor/shared", "rev-next", {{kTied, "3"}});
+    t.pull("Follows");
+    check(t.reads("Follows", t.revision("rev-next") / kTied), "the update lands" + order);
+    check(!fs::exists(t.revision("rev-head")), "the update frees the old revision" + order);
+    check(t.reads("Tied", tied), "the update leaves the tied model's file" + order);
+}
+
+void test_models_tied_to_one_revision_free_the_one_they_left() {
+    SharedRepo t({{"Tied", model_row(shared(kTied), "", "strata")},
+                  {"Twin", model_row(shared(kTied), "", "strata")}});
+    t.hub.publish("vendor/shared", "rev-old", {{kTied, "0"}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "1"}});
+    stage(t.revision("rev-old") / kTied, staged_gguf("0"));
+    stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-old");
+    t.restart();
+
+    t.pull("Tied");
+
+    check(t.active() == tied_revision(), "with nobody following, refs/main moves");
+    check(!fs::exists(t.revision("rev-old")), "and the old revision is freed");
+    check(t.reads("Tied", t.revision(tied_revision()) / kTied), "the tied model loads");
+    check(t.reads("Twin", t.revision(tied_revision()) / kTied), "and so does its twin");
+}
+
+void test_a_file_that_an_undownloaded_model_reads_is_kept() {
+    SharedRepo t({{"Tied", model_row(shared(kTied), "", "strata")},
+                  {"Reads", model_row(shared(kTied), shared("missing.gguf"))}});
+    t.hub.publish("vendor/shared", "rev-old", {{kTied, "0"}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "1"}});
+    stage(t.revision("rev-old") / kTied, staged_gguf("0"));
+    stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-old");
+    t.restart();
+    check(!t.mm->get_model_info("user.Reads").downloaded, "the other model is incomplete");
+
+    t.pull("Tied");
+
+    check(fs::exists(t.revision("rev-old") / kTied),
+          "a pull keeps a file that an incomplete model reads");
+    check(t.active() == "rev-old", "and refs/main stays on its revision");
+    check(t.reads("Tied", t.revision(tied_revision()) / kTied), "and still lands its own");
+}
+
+void test_a_pull_keeps_its_own_unchanged_file_when_another_moves_the_repository() {
+    SharedRepo t({{"Updated", model_row(shared(kTied), "vendor/own:own.gguf")},
+                  {"Tied", model_row(shared(kTied), "", "strata")},
+                  {"Meanwhile", model_row("vendor/other:other.gguf", shared("meanwhile.gguf"))}});
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish("vendor/other", "other-a", {{"other.gguf", "1"}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "0"}});
+    t.hub.publish("vendor/shared", "rev-a", {{kTied, "1"}, {"meanwhile.gguf", "1"}});
+    t.pull("Updated");
+    t.pull("Tied");
+    t.hub.publish("vendor/own", "own-b", {{"own.gguf", "2"}});
+    t.hub.publish("vendor/shared", "rev-b", {{kTied, "1"}, {"meanwhile.gguf", "2"}});
+
+    bool pulled = false;
+    t.pull("Updated", [&](const lemon::DownloadProgress&) {
+        if (!pulled) {
+            pulled = true;
+            t.pull("Meanwhile");
+        }
+        return true;
+    });
+
+    check(pulled && t.active() == "rev-b", "the other pull moved refs/main meanwhile");
+    check(read_file(t.revision("rev-a") / kTied) == staged_gguf("1"),
+          "a pull keeps its own unchanged file when another one moves refs/main");
+}
+
+const char* kQwen36 = "unsloth/Qwen3.6-35B-A3B-MTP-GGUF";
+const char* kQwen36Q4 = "Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf";
+const char* kQwen38 = "unsloth/Qwen3.8-Flash-Next-GGUF";
+
+FileContents qwen36(const std::string& content) {
+    return {{kQwen36Q4, content},
+            {"Qwen3.6-35B-A3B-UD-Q6_K_XL.gguf", content},
+            {"mmproj-F16.gguf", content}};
+}
+
+std::string qwen38_shard(const std::string& quant, int index, int count) {
+    return quant + "/Qwen3.8-Flash-Next-" + quant + "-0000" + std::to_string(index) + "-of-0000" +
+           std::to_string(count) + ".gguf";
+}
+
+FileContents qwen38(const std::string& content) {
+    FileContents files{{"mmproj-BF16.gguf", content},
+                       {"MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf", content}};
+    for (int i = 1; i <= 4; ++i) files[qwen38_shard("UD-Q4_K_XL", i, 4)] = content;
+    for (int i = 1; i <= 3; ++i) files[qwen38_shard("UD-IQ4_XS", i, 3)] = content;
+    return files;
+}
+
+void test_a_stopped_pull_leaves_a_finished_model_of_its_revision_alone() {
+    SharedRepo t;
+    const std::string tied =
+        revision_tied_to(t.mm->get_model_info("Qwen3.6-35B-A3B-Strata"));
+    t.hub.publish(kQwen36, tied, qwen36("1"));
+    t.hub.publish(kQwen36, "rev-head", qwen36("2"));
+    t.pull("Qwen3.6-35B-A3B-Strata");
+    t.pull_partway("Qwen3.6-35B-A3B-UD-Q6_K_XL-Strata", 1);
+
+    t.pull("Qwen3.6-35B-A3B-MTP-GGUF");
+
+    const fs::path own = t.revision(tied, kQwen36) / kQwen36Q4;
+    check(t.reads("Qwen3.6-35B-A3B-Strata", own, true),
+          "a finished tied model keeps its file beside a stopped pull");
+    check(t.reads("Qwen3.6-35B-A3B-MTP-GGUF", t.revision("rev-head", kQwen36) / kQwen36Q4),
+          "the pulled model loads");
+    t.pull("Qwen3.6-35B-A3B-UD-Q6_K_XL-Strata");
+    check(t.reads("Qwen3.6-35B-A3B-Strata", own), "it loads again once that pull is finished");
+}
+
+void test_a_pull_deletes_nothing_from_a_stopped_pull() {
+    SharedRepo t;
+    const std::string stopped = "Qwen3.8-Flash-Next-Unsloth-UD-Q4_K_XL-Strata";
+    const std::string tied = revision_tied_to(t.mm->get_model_info(stopped));
+    t.hub.publish(kQwen38, tied, qwen38("1"));
+    t.hub.publish(kQwen38, "rev-head", qwen38("2"));
+    t.pull("Qwen3.8-Flash-Next-Unsloth-UD-IQ4_XS-Strata");
+    t.pull_partway(stopped, 3);
+    const fs::path folder = t.revision(tied, kQwen38);
+    stage(folder / (qwen38_shard("UD-Q4_K_XL", 3, 4) + ".partial"), "the first bytes");
+
+    t.pull("Qwen3.8-Flash-Next-Gufo");
+
+    check(fs::exists(folder / qwen38_shard("UD-Q4_K_XL", 1, 4)) &&
+              fs::exists(folder / qwen38_shard("UD-Q4_K_XL", 2, 4)),
+          "the finished shards of a stopped pull stay");
+    check(fs::exists(folder / (qwen38_shard("UD-Q4_K_XL", 3, 4) + ".partial")),
+          "its .partial file stays");
+    check(fs::exists(folder / qwen38_shard("UD-IQ4_XS", 3, 3)),
+          "and so does the finished model beside it");
+}
+
+void test_a_stopped_pull_does_not_hide_the_revision_others_follow() {
+    SharedRepo t({{"Tied", model_row(shared(kTied), "", "strata")},
+                  {"Follows", model_row(shared(kTied))},
+                  {"Stopped", model_row(shared("a.gguf"), shared("b.gguf"))}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "1"}});
+    t.hub.publish("vendor/shared", "rev-head", {{kTied, "2"}, {"a.gguf", "2"}, {"b.gguf", "2"}});
+    t.pull("Follows");
+    t.pull_partway("Stopped");
+
+    t.pull("Tied");
+
+    check(t.active() == "rev-head", "refs/main stays on a revision with a stopped pull");
+    check(fs::exists(t.revision("rev-head") / kTied), "the finished model there keeps its file");
+    t.pull("Stopped");
+    check(t.reads("Follows", t.revision("rev-head") / kTied), "and reads it again afterwards");
+}
+
+void test_a_tied_pull_keeps_what_another_model_read_before_it() {
+    SharedRepo t({{"Other", model_row(std::string(kQwen38) + ":UD-IQ4_XS")}});
+    const std::string strata = "Qwen3.8-Flash-Next-Unsloth-UD-Q4_K_XL-Strata";
+    const std::string tied = revision_tied_to(t.mm->get_model_info(strata));
+    t.hub.publish(kQwen38, tied, qwen38("1"));
+    t.hub.publish(kQwen38, "rev-a", qwen38("2"));
+    t.pull("Qwen3.8-Flash-Next-Gufo");
+    t.hub.publish(kQwen38, "rev-b", qwen38("3"));
+    t.pull("Other");
+    const fs::path read = t.revision("rev-a", kQwen38) / qwen38_shard("UD-Q4_K_XL", 1, 4);
+    check(t.reads("Qwen3.8-Flash-Next-Gufo", read), "the first model still reads what it pulled");
+
+    t.pull(strata);
+
+    for (int i = 1; i <= 4; ++i) {
+        check(fs::exists(t.revision("rev-a", kQwen38) / qwen38_shard("UD-Q4_K_XL", i, 4)),
+              "a tied pull keeps the shard that another model read");
+    }
+    check(t.reads(strata, t.revision(tied, kQwen38) / qwen38_shard("UD-Q4_K_XL", 1, 4)),
+          "the tied model reads its own");
+}
+
+void test_a_tied_model_never_shares_the_copy_of_one_that_updates() {
+    SharedRepo t;
+    const std::string strata = "Qwen3.6-35B-A3B-Strata";
+    const std::string tied = revision_tied_to(t.mm->get_model_info(strata));
+    t.hub.publish(kQwen36, tied, qwen36("1"));
+    t.hub.publish(kQwen36, "rev-head", qwen36("1"));
+    t.pull("Qwen3.6-35B-A3B-MTP-GGUF");
+
+    t.pull(strata);
+
+    const fs::path own = t.revision(tied, kQwen36) / kQwen36Q4;
+    check(t.reads(strata, own), "a tied model gets its own copy of an identical file");
+    std::error_code ec;
+    const auto written = fs::last_write_time(own, ec);
+    t.pull(strata);
+    check(fs::last_write_time(own, ec) == written && !ec, "and does not download it again");
+
+    t.hub.publish(kQwen36, "rev-next", qwen36("2"));
+    t.pull("Qwen3.6-35B-A3B-MTP-GGUF");
+    check(t.reads(strata, own) && read_file(own) == staged_gguf("1"),
+          "the other model's update leaves its weights alone");
+    check(!fs::exists(t.revision("rev-head", kQwen36)), "the update frees the old copy");
+}
+
+void test_a_model_tied_to_a_revision_it_never_got_keeps_its_file() {
+    SharedRepo t({{"Tied", model_row(shared(kTied), "", "strata")},
+                  {"TiedToo", model_row(shared(kTiedToo), "", "strata")}});
+    t.hub.publish("vendor/shared", "rev-old", {{kTied, "0"}, {kTiedToo, "0"}});
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "1"}, {kTiedToo, "1"}});
+    stage(t.revision("rev-old") / kTied, staged_gguf("0"));
+    stage(t.revision("rev-old") / kTiedToo, staged_gguf("0"));
+    stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-old");
+    t.restart();
+
+    t.pull("Tied");
+
+    check(!fs::exists(t.revision("rev-old") / kTied), "the pulled model's old copy is freed");
+    check(t.reads("TiedToo", t.revision("rev-old") / kTiedToo),
+          "a model that still reads the old revision keeps its file");
+    t.pull("TiedToo");
+    check(!fs::exists(t.revision("rev-old")), "its own pull frees the rest");
+    check(t.reads("TiedToo", t.revision(tied_revision()) / kTiedToo), "and lands its own copy");
+}
+
+const char* kQwenImage = "Comfy-Org/Qwen-Image-2.1";
+const char* kQwenImageMain = "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors";
+const char* kQwenImageEncoder = "text_encoders/qwen3vl_8b_int8_convrot.safetensors";
+
+void publish_qwen_image(SharedRepo& t, const std::string& revision, const std::string& content) {
+    t.hub.publish(kQwenImage, revision,
+                  {{kQwenImageMain, content},
+                   {kQwenImageEncoder, content},
+                   {"vae/qwen_image_2.1_vae_bf16.safetensors", content}});
+}
+
+// Ideogram takes its text encoder from Qwen-Image's repository.
+void publish_ideogram(SharedRepo& t) {
+    t.hub.publish("AcademiaSD/Ideogram4.6_weights", "ideogram-a",
+                  {{"Ideogram-4.6-dev_transformer_bf16.safetensors", "1"}});
+    t.hub.publish("Comfy-Org/Fibo-2.0", "fibo-a", {{"vae/flux2-vae.safetensors", "1"}});
+}
+
+void test_a_pull_into_a_stopped_update_leaves_the_working_version() {
+    SharedRepo t;
+    publish_ideogram(t);
+    publish_qwen_image(t, "rev-a", "1");
+    t.pull("Qwen-Image-2.1-Turbo-INT8");
+    publish_qwen_image(t, "rev-b", "2");
+    t.pull_partway("Qwen-Image-2.1-Turbo-INT8");
+
+    t.pull("Ideogram-4.6");
+
+    check(t.reads("Qwen-Image-2.1-Turbo-INT8", t.revision("rev-a", kQwenImage) / kQwenImageMain),
+          "a model whose update stopped works after another model's pull");
+    check(t.mm->get_model_info("Ideogram-4.6").downloaded, "and so does the pulled model");
+    t.pull("Qwen-Image-2.1-Turbo-INT8");
+    check(t.reads("Qwen-Image-2.1-Turbo-INT8", t.revision("rev-b", kQwenImage) / kQwenImageMain),
+          "the stopped update can still be finished");
+}
+
+void test_a_pull_leaves_a_model_that_finished_after_a_stopped_download() {
+    SharedRepo t;
+    publish_ideogram(t);
+    publish_qwen_image(t, "rev-a", "1");
+    t.pull_partway("Qwen-Image-2.1-Turbo-INT8");
+    publish_qwen_image(t, "rev-b", "2");
+    t.pull("Qwen-Image-2.1-Turbo-INT8");
+    publish_qwen_image(t, "rev-c", "3");
+
+    t.pull("Ideogram-4.6");
+
+    check(t.reads("Qwen-Image-2.1-Turbo-INT8", t.revision("rev-b", kQwenImage) / kQwenImageMain),
+          "a model doesn't fall back to its own stopped download");
+}
+
+void test_a_pull_leaves_a_model_whose_update_stopped_in_the_active_revision() {
+    const std::string gufo = "Qwen3.8-Flash-Next-Gufo";
+    SharedRepo t({{"Other", model_row(std::string(kQwen38) + ":UD-IQ4_XS")},
+                  {"Shares", model_row("vendor/own:own.gguf",
+                                       std::string(kQwen38) + ":mmproj-BF16.gguf")}});
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish(kQwen38, "rev-a", qwen38("1"));
+    t.pull(gufo);
+    t.hub.publish(kQwen38, "rev-b", qwen38("2"));
+    t.pull("Other");
+    t.pull_partway(gufo);
+
+    t.pull("Shares");
+
+    check(t.reads(gufo, t.revision("rev-a", kQwen38) / qwen38_shard("UD-Q4_K_XL", 1, 4)),
+          "a model keeps working when another one gets the newer copy of a file they share");
+    check(t.reads("Shares", t.revision("own-a", "vendor/own") / "own.gguf"),
+          "and so does the other one");
+}
+
+void test_a_model_does_not_read_half_a_shard_family() {
+    const std::string gufo = "Qwen3.8-Flash-Next-Gufo";
+    const std::string strata = "Qwen3.8-Flash-Next-Unsloth-UD-Q4_K_XL-Strata";
+    const nlohmann::json rows = {{"Other", model_row(std::string(kQwen38) + ":UD-IQ4_XS")}};
+    {
+        SharedRepo t(rows);
+        t.hub.publish(kQwen38, "rev-a", qwen38("1"));
+        t.pull("Other");
+        t.hub.publish(kQwen38, "rev-b", qwen38("2"));
+        t.pull_partway("Other");
+
+        t.pull(gufo);
+
+        check(t.reads("Other", t.revision("rev-a", kQwen38) / qwen38_shard("UD-IQ4_XS", 1, 3)),
+              "a model whose update stopped between two shards keeps the version that works");
+    }
+    SharedRepo t(rows);
+    t.hub.publish(kQwen38, revision_tied_to(t.mm->get_model_info(strata)), qwen38("1"));
+    t.hub.publish(kQwen38, "rev-a", qwen38("2"));
+    t.pull(gufo);
+    t.pull_partway(strata, 4);
+    t.hub.publish(kQwen38, "rev-b", qwen38("3"));
+    t.pull("Other");
+
+    t.pull("Qwen3.8-Flash-Next-Unsloth-UD-IQ4_XS-Strata");
+
+    check(t.reads(gufo, t.revision("rev-a", kQwen38) / qwen38_shard("UD-Q4_K_XL", 1, 4)),
+          "a complete model doesn't read what is there of another model's shards");
+}
+
+void test_a_stopped_first_pull_does_not_make_another_model_look_downloaded() {
+    SharedRepo t({{"Never", model_row(std::string(kQwen38) + ":UD-IQ4_XS")},
+                  {"Half", model_row("vendor/own:own.gguf",
+                                     std::string(kQwen38) + ":mmproj-BF16.gguf")}});
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish(kQwen38, "rev-a", qwen38("1"));
+
+    t.pull_partway("Half", 1);
+
+    t.restart();
+    check(!t.mm->get_model_info("user.Never").downloaded,
+          "a model that was never pulled doesn't show as downloaded");
+}
+
+const char* kSharedWhole = "vendor/shared";
+
+// Whole takes the repository without naming a file, Part one file of it, and Side takes a
+// companion file from it.
+SharedRepo whole_repository() {
+    return SharedRepo({{"Whole", model_row(kSharedWhole, "", "acestep")},
+                       {"Part", model_row(shared("a.gguf"), shared("b.gguf"))},
+                       {"Side", model_row("vendor/own:own.gguf", shared("side.gguf"))}});
+}
+
+void publish_whole(SharedRepo& t, const std::string& revision, const std::string& content) {
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish(kSharedWhole, revision,
+                  {{"a.gguf", content}, {"b.gguf", content}, {"side.gguf", content}});
+}
+
+bool side_reads(SharedRepo& t, const std::string& revision) {
+    t.restart();
+    const ModelInfo info = t.mm->get_model_info("user.Side");
+    return info.downloaded && fs::path(info.resolved_path("side")) ==
+                                  t.revision(revision) / "side.gguf";
+}
+
+void test_a_pull_leaves_a_whole_repository_out_of_another_models_stopped_download() {
+    SharedRepo t = whole_repository();
+    publish_whole(t, "rev-a", "1");
+    t.pull("Whole");
+    publish_whole(t, "rev-b", "2");
+    t.pull_partway("Part");
+
+    t.pull("Side");
+
+    check(t.reads("Whole", t.revision("rev-a")),
+          "a whole repository works after a pull into another model's stopped download");
+    check(side_reads(t, "rev-a"), "and the pulled model works right away");
+    t.pull("Part");
+    check(t.active() == "rev-b", "refs/main moves once the stopped download is finished");
+    check(side_reads(t, "rev-b"), "and the pulled model reads its new file");
+}
+
+void test_a_pull_leaves_a_whole_repository_out_of_its_own_stopped_update() {
+    SharedRepo t = whole_repository();
+    publish_whole(t, "rev-a", "1");
+    t.pull("Whole");
+    t.pull("Side");
+    publish_whole(t, "rev-b", "2");
+    t.pull_partway("Whole");
+
+    t.pull("Side");
+
+    check(t.reads("Whole", t.revision("rev-a")),
+          "a whole repository whose update stopped works after another model's pull");
+    check(side_reads(t, "rev-a"), "and the pulled model works right away");
+    t.pull("Whole");
+    check(t.active() == "rev-b" && t.reads("Whole", t.revision("rev-b")),
+          "the finished update is the one it reads");
+    check(read_file(t.revision("rev-b") / "b.gguf") == staged_gguf("2"), "with every file");
+    check(side_reads(t, "rev-b"), "and the pulled model reads its new file");
+}
+
+void test_a_pull_keeps_what_a_whole_repository_reads_while_its_update_is_stopped() {
+    SharedRepo t = whole_repository();
+    publish_whole(t, "rev-a", "1");
+    t.pull("Whole");
+    t.pull("Side");
+    // An older download put its file here; Side would find it, so it doesn't need rev-a's.
+    stage(repo_cache(*t.mm, kSharedWhole) / "side.gguf", staged_gguf("0"));
+    publish_whole(t, "rev-b", "2");
+    t.pull_partway("Whole");
+
+    t.pull("Side");
+
+    check(fs::exists(t.revision("rev-a") / "side.gguf"),
+          "a whole repository keeps every file while its update is stopped");
+}
+
+void test_a_pull_finds_a_model_again_after_the_active_revision_was_deleted() {
+    SharedRepo t({{"Old", model_row(shared("a.gguf"))},
+                  {"New", model_row(shared("b.gguf"))},
+                  {"Half", model_row(shared("c.gguf"), shared("b.gguf"))},
+                  {"Side", model_row("vendor/own:own.gguf", shared("side.gguf"))}});
+    const auto publish = [&](const std::string& revision, const std::string& content) {
+        t.hub.publish("vendor/shared", revision,
+                      {{"a.gguf", content}, {"b.gguf", content}, {"c.gguf", content},
+                       {"side.gguf", content}});
+    };
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    publish("rev-a", "1");
+    t.pull("Old");
+    publish("rev-b", "2");
+    t.pull("New");
+    fs::remove_all(t.revision("rev-b"));
+    publish("rev-c", "3");
+    t.pull_partway("Half");
+
+    // Side's only copy lands beside the stopped download, so its own pull reports an error.
+    try {
+        t.pull("Side");
+    } catch (const std::exception&) {
+    }
+
+    check(t.reads("Old", t.revision("rev-a") / "a.gguf"),
+          "a model is found again after a pull, although refs/main named a deleted revision");
+}
+
+void test_a_tied_pull_replaces_a_refs_main_without_a_folder() {
+    SharedRepo t({{"Old", model_row(shared("a.gguf"))},
+                  {"Tied", model_row(shared(kTied), "", "strata")}});
+    t.hub.publish("vendor/shared", "rev-a", {{"a.gguf", "1"}});
+    t.pull("Old");
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "2"}});
+    stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-gone");
+
+    t.pull("Tied");
+
+    check(t.active() == tied_revision(), "a tied pull replaces a refs/main without a folder");
+    check(t.reads("Old", t.revision("rev-a") / "a.gguf"), "a model that follows it is found");
+    check(t.reads("Tied", t.revision(tied_revision()) / kTied), "and the tied model loads");
+}
+
+void test_a_tied_pull_leaves_the_revision_another_pull_moved_to(bool updates) {
+    SharedRepo t({{"Side", model_row("vendor/own:own.gguf", shared(kTied))},
+                  {"Tied", model_row(shared(kTied), "", "strata")}});
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish("vendor/shared", "rev-a", {{kTied, "1"}});
+    if (updates) {
+        t.pull("Side");
+    } else {
+        stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-gone");
+    }
+    t.hub.publish("vendor/shared", tied_revision(), {{kTied, "2"}});
+    t.hub.publish("vendor/shared", "rev-b", {{kTied, "3"}});
+
+    bool pulled = false;
+    t.pull("Tied", [&](const lemon::DownloadProgress&) {
+        if (!pulled) {
+            pulled = true;
+            t.pull("Side");
+        }
+        return true;
+    });
+
+    check(t.active() == "rev-b", "a tied pull leaves refs/main where another pull moved it");
+    check(t.reads("Tied", t.revision(tied_revision()) / kTied),
+          "the tied model reads its own copy");
+    const ModelInfo side = t.mm->get_model_info("user.Side");
+    check(side.downloaded && fs::path(side.resolved_path("side")) == t.revision("rev-b") / kTied,
+          "and the other model reads the companion file it pulled");
+}
+
+void test_a_whole_repository_recovers_from_a_refs_main_without_a_folder() {
+    SharedRepo t = whole_repository();
+    publish_whole(t, "rev-a", "1");
+    t.pull("Whole");
+    stage(repo_cache(*t.mm, kSharedWhole) / "refs" / "main", "rev-gone");
+    publish_whole(t, "rev-b", "2");
+    t.pull_partway("Part");
+
+    try {
+        t.pull("Side");
+    } catch (const std::exception&) {
+    }
+
+    check(t.active() == "rev-b", "a pull replaces a refs/main without a folder");
+    t.pull("Whole");
+    check(t.reads("Whole", t.revision("rev-b")), "and the whole repository's next pull works");
+}
+
+std::string half(int index) { return "Q6/model-0000" + std::to_string(index) + "-of-00002.gguf"; }
+
+// Both takes a split file whole. First names only its first shard, as a companion.
+SharedRepo split_companion() {
+    return SharedRepo({{"Both", model_row(shared("Q6"))},
+                       {"Other", model_row(shared("other.gguf"))},
+                       {"More", model_row(shared("Q6"), shared("other.gguf"))},
+                       {"First", model_row("vendor/own:own.gguf", shared(half(1)))}});
+}
+
+void publish_split(SharedRepo& t, const std::string& revision, const std::string& content) {
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish("vendor/shared", revision,
+                  {{half(1), content}, {half(2), content}, {"other.gguf", content}});
+}
+
+bool first_reads(SharedRepo& t, const std::string& revision) {
+    t.restart();
+    const ModelInfo info = t.mm->get_model_info("user.First");
+    return info.downloaded &&
+           fs::path(info.resolved_path("side")) == t.revision(revision) / half(1);
+}
+
+void test_a_companion_shard_is_read_from_a_complete_set() {
+    SharedRepo t = split_companion();
+    publish_split(t, "rev-a", "1");
+    t.pull("Both");
+    t.pull("First");
+    publish_split(t, "rev-b", "2");
+
+    t.pull("First");
+
+    check(t.active() == "rev-b" && fs::exists(t.revision("rev-b") / half(1)),
+          "a pull fetches the one shard it names");
+    check(first_reads(t, "rev-a"), "and the model reads the complete older set");
+    t.pull("Both");
+    check(first_reads(t, "rev-b"), "until the newer one is complete");
+}
+
+void test_a_pull_keeps_the_complete_set_that_only_its_own_model_reads() {
+    SharedRepo t({{"First", model_row("vendor/own:own.gguf", shared(half(1)))}});
+    publish_split(t, "rev-a", "1");
+    t.pull("First");
+    stage(t.revision("rev-a") / half(2), staged_gguf("1"));
+    publish_split(t, "rev-b", "2");
+
+    t.pull("First");
+
+    check(first_reads(t, "rev-a"), "a model that fetched one newer shard reads the older set");
+    check(fs::exists(t.revision("rev-a") / half(2)), "and the cleanup leaves it complete");
+}
+
+void test_an_incomplete_shard_set_is_read_where_no_other_is() {
+    SharedRepo t = split_companion();
+    publish_split(t, "rev-a", "1");
+    t.pull("First");
+    check(first_reads(t, "rev-a"), "a model that names one shard shows as downloaded with it");
+    publish_split(t, "rev-b", "2");
+    t.pull("Other");
+
+    t.pull_partway("Both");
+
+    check(t.active() == "rev-b" && fs::exists(t.revision("rev-b") / half(1)),
+          "another model's stopped pull leaves the same shard in the active revision");
+    check(first_reads(t, "rev-a"), "and the model still shows as downloaded");
+}
+
+void test_a_complete_set_in_a_stopped_download_is_not_read() {
+    SharedRepo t = split_companion();
+    publish_split(t, "rev-a", "1");
+    t.pull("First");
+    publish_split(t, "rev-b", "2");
+
+    t.pull_partway("More", 3);
+
+    check(fs::exists(t.revision("rev-b") / half(1)) && fs::exists(t.revision("rev-b") / half(2)),
+          "a pull that stopped before its last file has every shard");
+    check(first_reads(t, "rev-a"), "a model goes on reading its one finished shard");
+    t.pull("More");
+    check(first_reads(t, "rev-b"), "until that download is finished");
+}
+
+void test_a_linked_folder_outside_the_repository_is_not_searched_for_shards() {
+    SharedRepo t = split_companion();
+    publish_split(t, "rev-a", "1");
+    t.pull("Both");
+    t.pull("First");
+    const fs::path outside = lemon::test::make_scratch_dir("pull_outside");
+    stage(outside / fs::path(half(1)).filename(), staged_gguf("2"));
+    fs::create_directories(t.revision("rev-b"));
+    std::error_code ec;
+    fs::create_directory_symlink(outside, t.revision("rev-b") / "Q6", ec);
+    if (ec) {
+        std::cout << "[SKIP] cannot create directory symlinks here (" << ec.message() << ")\n";
+        return;
+    }
+    stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-b");
+
+    check(first_reads(t, "rev-b"), "a shard in a linked folder outside the repository is taken");
+}
+
+void test_a_shard_count_that_no_set_reaches() {
+    for (const std::string side : {"model-00001-of-99999.gguf", "model-00001-of-99999999999.gguf",
+                                   "model-00003-of-00002.gguf"}) {
+        SharedRepo t({{"First", model_row("vendor/own:own.gguf", shared(side))}});
+        t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+        t.hub.publish("vendor/shared", "rev-a", {{side, "1"}});
+        t.pull("First");
+        t.restart();
+        const ModelInfo info = t.mm->get_model_info("user.First");
+        check(info.downloaded && fs::path(info.resolved_path("side")) == t.revision("rev-a") / side,
+              "a file named " + side + " is found");
+    }
+}
+
+// Known limit: a folder has one manifest, and the last pull that finishes there removes it,
+// also when it covered another model's stopped download.
+void test_a_finished_pull_uncovers_a_stopped_one_in_its_folder() {
+    const std::string strata = "Qwen3.8-Flash-Next-Unsloth-UD-Q4_K_XL-Strata";
+    SharedRepo t({{"Third", model_row(std::string(kQwen38) + ":third.gguf")}});
+    t.hub.publish(kQwen38, "rev-a", qwen38("1"));
+    t.pull("Qwen3.8-Flash-Next-Gufo");
+    FileContents newer = qwen38("2");
+    newer["third.gguf"] = "2";
+    t.hub.publish(kQwen38, "rev-b", newer);
+    t.pull_partway("Qwen3.8-Flash-Next-Gufo");
+
+    t.pull("Third");
+
+    check(!fs::exists(t.revision("rev-b", kQwen38) / ".download_manifest.json"),
+          "nothing marks the stopped download any more");
+    check(t.reads(strata, t.revision("rev-a", kQwen38) / qwen38_shard("UD-Q4_K_XL", 1, 4)),
+          "a row that names each shard shows as downloaded");
+    for (int i = 2; i <= 4; ++i) {
+        const std::string shard = t.mm->get_model_info(strata).resolved_path(
+            "shard_" + std::to_string(i));
+        check(fs::path(shard) == t.revision("rev-a", kQwen38) / qwen38_shard("UD-Q4_K_XL", i, 4),
+              "and reads shard " + std::to_string(i) + " from the complete older revision");
+    }
+}
+
+void test_a_first_pull_deletes_nothing_it_did_not_replace() {
+    SharedRepo t({{"First", model_row(std::string(kQwen38) + ":UD-IQ4_XS")},
+                  {"Half", model_row("vendor/own:own.gguf",
+                                     std::string(kQwen38) + ":mmproj-BF16.gguf")}});
+    (void)t.mm->get_supported_models();
+    t.hub.publish("vendor/own", "own-a", {{"own.gguf", "1"}});
+    t.hub.publish(kQwen38, "rev-a", qwen38("1"));
+    t.pull_partway("Half");
+    const fs::path other = t.revision("rev-a", kQwen38) / "Qwen3.8-Flash-Next-UD-Q8_0.gguf";
+    const fs::path partial = t.revision("rev-a", kQwen38) / "mmproj-BF16.gguf.partial";
+    stage(other, staged_gguf("1"));
+    stage(partial, "the first bytes");
+    stage(repo_cache(*t.mm, kQwen38) / "refs" / "main", "rev-a");
+    t.hub.publish(kQwen38, "rev-b", qwen38("2"));
+
+    t.pull("First");
+
+    check(fs::exists(other), "a first pull keeps another program's file");
+    check(fs::exists(partial), "and a stopped download in the companion's repository");
+}
+
 }  // namespace
 
 int main() {
@@ -852,6 +1834,44 @@ int main() {
     test_pointer_collection_pull_requires_its_manifest(true);
     test_pointer_collection_pull_rejects_an_unavailable_manifest();
     test_search_is_a_source_answer();
+    test_a_pull_that_finds_nothing_new_keeps_another_models_half_download();
+    test_an_update_keeps_a_half_download_in_an_unchanged_companion_repository();
+    test_an_update_keeps_a_model_pulled_while_it_ran();
+    test_a_pull_that_finds_nothing_new_keeps_another_programs_files();
+    test_a_pull_that_finds_nothing_new_leaves_nothing_in_the_new_revision();
+    test_a_pull_keeps_the_revision_another_model_is_tied_to();
+    test_a_tied_model_and_one_that_follows_the_head_keep_their_own_copies(true);
+    test_a_tied_model_and_one_that_follows_the_head_keep_their_own_copies(false);
+    test_models_tied_to_one_revision_free_the_one_they_left();
+    test_a_file_that_an_undownloaded_model_reads_is_kept();
+    test_a_pull_keeps_its_own_unchanged_file_when_another_moves_the_repository();
+    test_a_stopped_pull_leaves_a_finished_model_of_its_revision_alone();
+    test_a_pull_deletes_nothing_from_a_stopped_pull();
+    test_a_stopped_pull_does_not_hide_the_revision_others_follow();
+    test_a_tied_pull_keeps_what_another_model_read_before_it();
+    test_a_tied_model_never_shares_the_copy_of_one_that_updates();
+    test_a_model_tied_to_a_revision_it_never_got_keeps_its_file();
+    test_a_pull_into_a_stopped_update_leaves_the_working_version();
+    test_a_pull_leaves_a_model_that_finished_after_a_stopped_download();
+    test_a_pull_leaves_a_model_whose_update_stopped_in_the_active_revision();
+    test_a_model_does_not_read_half_a_shard_family();
+    test_a_stopped_first_pull_does_not_make_another_model_look_downloaded();
+    test_a_pull_leaves_a_whole_repository_out_of_another_models_stopped_download();
+    test_a_pull_leaves_a_whole_repository_out_of_its_own_stopped_update();
+    test_a_pull_keeps_what_a_whole_repository_reads_while_its_update_is_stopped();
+    test_a_pull_finds_a_model_again_after_the_active_revision_was_deleted();
+    test_a_tied_pull_replaces_a_refs_main_without_a_folder();
+    test_a_tied_pull_leaves_the_revision_another_pull_moved_to(true);
+    test_a_tied_pull_leaves_the_revision_another_pull_moved_to(false);
+    test_a_whole_repository_recovers_from_a_refs_main_without_a_folder();
+    test_a_companion_shard_is_read_from_a_complete_set();
+    test_a_pull_keeps_the_complete_set_that_only_its_own_model_reads();
+    test_an_incomplete_shard_set_is_read_where_no_other_is();
+    test_a_complete_set_in_a_stopped_download_is_not_read();
+    test_a_linked_folder_outside_the_repository_is_not_searched_for_shards();
+    test_a_shard_count_that_no_set_reaches();
+    test_a_finished_pull_uncovers_a_stopped_one_in_its_folder();
+    test_a_first_pull_deletes_nothing_it_did_not_replace();
 
     if (!g_failures.empty()) {
         std::cerr << g_failures.size() << " failure(s)" << std::endl;

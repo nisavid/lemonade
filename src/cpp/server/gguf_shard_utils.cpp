@@ -63,4 +63,10 @@ std::vector<std::string> gguf_files(const std::string& gguf_path) {
     return files;
 }
 
+bool misses_a_shard(const fs::path& file) {
+    int total = 0;
+    return is_gguf_shard_filename(utils::path_to_utf8(file.filename()), nullptr, &total) &&
+           gguf_files(utils::path_to_utf8(file)).size() < static_cast<size_t>(total);
+}
+
 }  // namespace lemon

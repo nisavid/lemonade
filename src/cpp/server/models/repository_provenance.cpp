@@ -2,7 +2,6 @@
 
 #include "lemon/backends/hf_cache_util.h"
 #include "lemon/models/artifact_store.h"
-#include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/json_utils.h"
 #include "lemon/utils/path_utils.h"
 #include "lemon/utils/safe_fs.h"
@@ -18,7 +17,6 @@ namespace models {
 
 namespace {
 
-constexpr const char* kLog = "RepositoryProvenance";
 constexpr const char kProvenanceFile[] = ".lemonade_registry.json";
 
 }  // namespace
@@ -38,26 +36,6 @@ fs::path read_active_snapshot_path(const fs::path& repo_cache_dir) {
 
 void write_active_snapshot_ref(const fs::path& repo_cache_dir, const std::string& commit_hash) {
     backends::hf_cache::write_ref_main(repo_cache_dir, commit_hash);
-}
-
-void remove_unused_snapshot(const fs::path& repo_cache_dir, const std::string& snapshot_dir,
-                            const std::string& active_ref) {
-    if (repo_cache_dir.empty() || snapshot_dir.empty() || active_ref.empty()) {
-        return;
-    }
-
-    const fs::path unused = utils::path_from_utf8(snapshot_dir);
-    const fs::path active = repo_cache_dir / "snapshots" / utils::path_from_utf8(active_ref);
-    std::error_code ec;
-    if (!safe_exists(unused) || fs::equivalent(unused, active, ec)) {
-        return;
-    }
-    ec.clear();
-    fs::remove_all(unused, ec);
-    if (ec) {
-        LOG(WARNING, kLog) << "Could not remove unused snapshot: " << utils::path_to_utf8(unused)
-                           << " (" << ec.message() << ")" << std::endl;
-    }
 }
 
 // What was processed: the recipe plus every checkpoint it was asked for, so a row

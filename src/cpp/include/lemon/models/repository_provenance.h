@@ -17,10 +17,6 @@ std::filesystem::path read_active_snapshot_path(const std::filesystem::path& rep
 void write_active_snapshot_ref(const std::filesystem::path& repo_cache_dir,
                                const std::string& commit_hash);
 
-// A superseded snapshot, kept only while it is not the active one.
-void remove_unused_snapshot(const std::filesystem::path& repo_cache_dir,
-                            const std::string& snapshot_dir, const std::string& active_ref);
-
 // The snapshot this model was last processed from, so a re-pull can reuse it. Empty when
 // there is none, or when what was processed is not this selection.
 std::string processed_snapshot_id(const std::filesystem::path& repo_cache_dir,

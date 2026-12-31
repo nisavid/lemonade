@@ -213,6 +213,15 @@ static std::string describe_registration_conflict(const ModelInfo& existing,
     return join_conflict_parts(diffs);
 }
 
+bool tied_to_revision(const ModelInfo& model, const std::string& repo_id) {
+    const auto* ops = backends::ops_for(model.recipe);
+    return std::any_of(
+        model.checkpoints.begin(), model.checkpoints.end(), [&](const auto& checkpoint) {
+            return repo_id_from_checkpoint(checkpoint.second) == repo_id &&
+                   !ops->checkpoint_revision(model, checkpoint.first).empty();
+        });
+}
+
 // Load-bearing differences between a local entry and the copy the manifest
 // carries, empty when they agree.
 }  // namespace
@@ -360,12 +369,12 @@ void ModelIngest::download_from_registry(const ModelInfo& info,
             LOG(INFO, "ModelManager") << "Updating " << repo_id << " in place in extra_models_dir: "
                                       << path_to_utf8(repo_cache) << std::endl;
         }
-        ensure_create_directories(repo_cache);
+        // A repository folder without snapshots counts as a downloaded checkpoint.
+        ensure_create_directories(repo_cache / "snapshots");
         const std::string previous_ref = artifacts().active_snapshot_ref(repo_cache);
         const std::string snapshot_id =
             listing.revision.id.empty() ? listing.download_revision : listing.revision.id;
-        fs::path snapshot = repo_cache / "snapshots" / snapshot_id;
-        ensure_create_directories(snapshot);
+        const fs::path snapshot = repo_cache / "snapshots" / snapshot_id;
 
         repo_cache_paths[repo_id] = repo_cache;
         repo_previous_refs[repo_id] = previous_ref;
@@ -378,13 +387,17 @@ void ModelIngest::download_from_registry(const ModelInfo& info,
     std::map<std::string, std::string> headers = repositories.at(main_repo_id)->auth_headers();
 
     // Unchanged artifacts keep refs/main on the previous snapshot; ModelScope has no
-    // commit pin, so its snapshots advance with the tree.
+    // commit pin, so its snapshots advance with the tree. A model tied to a revision
+    // takes its own copy: the previous one changes when another model updates.
     std::set<std::string> repos_reusing_previous_snapshot;
     if (source == models::huggingface_descriptor().id) {
         for (const auto& repo_id : repo_ids) {
             const std::string current_ref = repo_snapshot_ids.at(repo_id);
             const std::string previous_ref = repo_previous_refs.at(repo_id);
-            if (previous_ref.empty() || previous_ref == current_ref) continue;
+            if (previous_ref.empty() || previous_ref == current_ref ||
+                tied_to_revision(info, repo_id)) {
+                continue;
+            }
 
             // Union with the previous revision's listing so a file it dropped
             // isn't missed; the selection itself stays current-revision-only.
@@ -425,10 +438,11 @@ void ModelIngest::download_from_registry(const ModelInfo& info,
             std::map<std::string, registry_files::HfFileMetadata> current_metadata;
             std::map<std::string, registry_files::HfFileMetadata> previous_metadata;
             try {
-                current_metadata = registry_files::fetch_file_metadata_for_ref(
-                    repo_id, current_ref, comparison_files, headers, nullptr);
-                previous_metadata = registry_files::fetch_file_metadata_for_ref(
-                    repo_id, previous_ref, comparison_files, headers, nullptr);
+                const FetchableRepository& repository = *repositories.at(repo_id);
+                current_metadata =
+                    repository.file_metadata(repo_id, current_ref, comparison_files);
+                previous_metadata =
+                    repository.file_metadata(repo_id, previous_ref, comparison_files);
             } catch (const std::exception& e) {
                 LOG(DEBUG, "ModelManager")
                     << "Could not compare " << repo_id << " at " << previous_ref
@@ -477,25 +491,81 @@ void ModelIngest::download_from_registry(const ModelInfo& info,
         manifest["files"].push_back(std::move(entry));
     }
 
+    const auto known_models = [&] {
+        const auto published = deps_.store->read();
+        KnownModels known = published->models;
+        if (published->reasons) {
+            known.insert(published->reasons->hidden.begin(), published->reasons->hidden.end());
+        }
+        return known;
+    };
+    // The tied revision's folder can come before the one where a model that follows
+    // refs/main finds its file, and take that model over.
+    std::set<fs::path> read_before;
+    for (const auto& [repo_id, repo_cache] : repo_cache_paths) {
+        if (!tied_to_revision(info, repo_id)) continue;
+        for (const auto& [name, model] : known_models()) {
+            (void)name;
+            if (tied_to_revision(model, repo_id)) continue;
+            read_before.merge(artifacts().files_read_in(model, repo_cache));
+        }
+    }
+
+    // The new revision's folder can hold another model's download, so a pull that keeps
+    // the previous revision puts nothing there and has nothing to take back.
+    const bool writes_manifest = repos_reusing_previous_snapshot.count(main_repo_id) == 0;
     const fs::path manifest_path =
         path_from_utf8(repo_snapshot_paths.at(main_repo_id)) / ".download_manifest.json";
-    JsonUtils::save_to_file(manifest, path_to_utf8(manifest_path));
+    if (writes_manifest) {
+        ensure_create_directories(manifest_path.parent_path());
+        JsonUtils::save_to_file(manifest, path_to_utf8(manifest_path));
+    }
     download_from_manifest(manifest, headers, progress_callback, cancel);
-    std::error_code manifest_ec;
-    fs::remove(manifest_path, manifest_ec);
+    if (writes_manifest) {
+        std::error_code manifest_ec;
+        fs::remove(manifest_path, manifest_ec);
+    }
+
+    const KnownModels known = known_models();
+    // A stopped download hides the folder from the models that read it.
+    const auto holds_stopped_download = [&](const std::string& repo_id, const std::string& ref) {
+        return utils::safe_exists(repo_cache_paths.at(repo_id) / "snapshots" /
+                                  path_from_utf8(ref) / ".download_manifest.json");
+    };
+    const auto still_followed = [&](const std::string& repo_id, const std::string& ref) {
+        if (holds_stopped_download(repo_id, ref)) return true;
+        const fs::path& repo_cache = repo_cache_paths.at(repo_id);
+        const fs::path snapshot =
+            (repo_cache / "snapshots" / path_from_utf8(ref)).lexically_normal();
+        return std::any_of(known.begin(), known.end(), [&](const auto& entry) {
+            if (tied_to_revision(entry.second, repo_id)) return false;
+            const std::set<fs::path> read = artifacts().files_read_in(entry.second, repo_cache);
+            return std::any_of(read.begin(), read.end(), [&](const fs::path& path) {
+                return path_inside_lexically(path, snapshot);
+            });
+        });
+    };
 
     for (const auto& [repo_id, snapshot_id] : repo_snapshot_ids) {
         const fs::path& cache_path = repo_cache_paths.at(repo_id);
+        const std::string& previous_ref = repo_previous_refs.at(repo_id);
         const bool reusing_previous_snapshot =
             repos_reusing_previous_snapshot.count(repo_id) != 0;
-        const std::string active_snapshot_id = reusing_previous_snapshot
-            ? repo_previous_refs.at(repo_id)
-            : snapshot_id;
+        const std::string active_snapshot_id =
+            reusing_previous_snapshot ? previous_ref : snapshot_id;
 
-        artifacts().write_active_snapshot(cache_path, active_snapshot_id);
-        if (reusing_previous_snapshot) {
-            artifacts().remove_unused_snapshot(
-                cache_path, repo_snapshot_paths.at(repo_id), active_snapshot_id);
+        // Moving refs/main to a revision that only this model is tied to would hand that
+        // revision to every model that follows refs/main, in place of what they downloaded.
+        // On some backends, a model that takes the whole repository reads only the folder
+        // refs/main names, so refs/main doesn't move to one with a stopped download.
+        // Where refs/main names a folder that is gone, the GGUF lookup finds no file in any
+        // revision, so the next pull sets it as if it were absent.
+        if (!reusing_previous_snapshot &&
+            (artifacts().active_snapshot_path(cache_path).empty() ||
+             (!holds_stopped_download(repo_id, snapshot_id) &&
+              (!tied_to_revision(info, repo_id) ||
+               !still_followed(repo_id, artifacts().active_snapshot_ref(cache_path)))))) {
+            artifacts().write_active_snapshot(cache_path, active_snapshot_id);
         }
 
         const RepoListing& listing = listings.at(repo_id);
@@ -531,17 +601,30 @@ void ModelIngest::download_from_registry(const ModelInfo& info,
             }
         }
     }
-    for (const auto& [type, path] : info.resolved_paths) {
+    // Another pull that finishes meanwhile can move refs/main away from a copy that this
+    // pull keeps.
+    const auto kept = [&](const fs::path& path) {
+        return std::any_of(
+            repos_reusing_previous_snapshot.begin(), repos_reusing_previous_snapshot.end(),
+            [&](const std::string& repo_id) {
+                return path_inside_lexically(
+                    path, repo_cache_paths.at(repo_id) / "snapshots" /
+                              path_from_utf8(repo_previous_refs.at(repo_id)));
+            });
+    };
+    for (const auto& [type, resolved] : info.resolved_paths) {
         (void)type;
-        if (!path.empty()) replaced.push_back(path_from_utf8(path));
+        const fs::path path = path_from_utf8(resolved);
+        // A model listed before its repository had a folder still names that whole folder.
+        const bool names_repository = std::any_of(
+            repo_cache_paths.begin(), repo_cache_paths.end(), [&](const auto& repo) {
+                return path_inside_lexically(repo.second / "snapshots", path);
+            });
+        if (!path.empty() && !names_repository && !kept(path)) replaced.push_back(path);
     }
     if (!replaced.empty()) {
-        const auto published = deps_.store->read();
-        KnownModels known = published->models;
-        if (published->reasons) {
-            known.insert(published->reasons->hidden.begin(), published->reasons->hidden.end());
-        }
-        const SupersededReport removed = artifacts().remove_superseded_files(replaced, known);
+        const SupersededReport removed =
+            artifacts().remove_superseded_files(replaced, known, read_before);
         if (removed.removed > 0 || removed.failed > 0) {
             LOG(INFO, "ModelManager")
                 << "Removed " << removed.removed << " file(s) ("

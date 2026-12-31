@@ -27,6 +27,13 @@ RegistrySearchResponse FetchableRepository::search(const std::string&, std::size
     throw std::logic_error("This artifact source does not search; ask supports_search() first");
 }
 
+std::map<std::string, registry_files::HfFileMetadata> FetchableRepository::file_metadata(
+    const std::string& repo_id, const std::string& revision,
+    const std::vector<std::string>& files) const {
+    return registry_files::fetch_file_metadata_for_ref(repo_id, revision, files, auth_headers(),
+                                                       nullptr);
+}
+
 std::unique_ptr<FetchableRepository> create_repository(const RegistryId& id, const ArtifactRef& ref,
                                                        const SourcePlacement& placement) {
     const auto it = factories().find(id);

@@ -10,8 +10,9 @@ namespace models {
 // .partial elsewhere in a directory checkpoint belongs to no running download and is
 // ignored. Empty when nothing is in flight.
 //
-// Presence asks this and nothing else does. A second reader of the markers is a second
-// opinion about whether a download finished, and the two authorities built that way once.
+// Presence asks this, and so does the file lookup that chooses between two copies. A second
+// reader of the markers is a second opinion about whether a download finished, and the two
+// authorities built that way once.
 std::string interrupted_download(const std::string& resolved_path);
 
 }  // namespace models

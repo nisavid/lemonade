@@ -59,4 +59,7 @@ std::uintmax_t sharded_gguf_size_bytes(const std::filesystem::path& shard_path);
 // or the file alone.
 std::vector<std::string> gguf_files(const std::string& gguf_path);
 
+// Whether `file` is a shard whose family isn't all beside it. No backend can load such a family.
+bool misses_a_shard(const std::filesystem::path& file);
+
 } // namespace lemon
