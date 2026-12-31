@@ -18,6 +18,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <set>
 
 namespace fs = std::filesystem;
 
@@ -119,6 +120,38 @@ bool job_needs_exclusive(const Job& job, const OpRegistry& registry) {
         if (h && h->exclusive) return true;
     }
     return false;
+}
+
+// Newest first, because an old step may no longer describe a model once a newer one can't be
+// resolved.
+json models_to_restore(const Job& job) {
+    json models = json::object();
+    std::set<std::string> decided;
+    SizeBudget references(kMaxReferencedBytes);
+    for (auto s = job.steps.rbegin(); s != job.steps.rend(); ++s) {
+        const bool load = s->op == "load";
+        if (s->status != StepStatus::Completed || (!load && s->op != "unload")) continue;
+        bool named = false;
+        try {
+            json model;
+            if (s->params.contains("model"))
+                model = resolve_refs(s->params["model"], job.context, references);
+            named = true;
+            if (!model.is_string()) {
+                if (load) continue;
+                break;
+            }
+            const std::string name = model.get<std::string>();
+            if (!decided.insert(name).second || !load) continue;
+            json params = resolve_refs(s->params, job.context, references);
+            models[name] = std::move(params);
+        } catch (const std::exception& e) {
+            LOG(WARNING, "Jobs") << "job " << job.id << " restores no model from step '" << s->id
+                                 << (named ? "': " : "' or before: ") << e.what() << std::endl;
+            if (!named) break;
+        }
+    }
+    return models;
 }
 
 }
@@ -547,34 +580,10 @@ void JobManager::worker_main() {
         bool ready = !exclusive || guard.begin(&ctrl->cancel);
         if (ready && guard.held && registry_.restore_exclusive) {
             json manifest = json::object();
-            SizeBudget references(kMaxReferencedBytes);
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 auto it = jobs_.find(id);
-                if (it != jobs_.end()) {
-                    const Job& job = it->second;
-                    for (const auto& s : job.steps) {
-                        if (references.left() == 0) break;
-                        if (s.status != StepStatus::Completed) continue;
-                        try {
-                            if (s.op == "load") {
-                                json params = resolve_refs(s.params, job.context, references);
-                                if (params.contains("model") && params["model"].is_string())
-                                    manifest[params["model"].get<std::string>()] = params;
-                            } else if (s.op == "unload") {
-                                json params = resolve_refs(s.params, job.context, references);
-                                if (params.contains("model") && params["model"].is_string())
-                                    manifest.erase(params["model"].get<std::string>());
-                                else
-                                    manifest = json::object();
-                            }
-                        } catch (const std::exception& e) {
-                            LOG(WARNING, "Jobs")
-                                << "job " << id << " restore manifest skipped step '" << s.id
-                                << "': " << e.what() << std::endl;
-                        }
-                    }
-                }
+                if (it != jobs_.end()) manifest = models_to_restore(it->second);
             }
             ready = registry_.restore_exclusive(id, manifest, &ctrl->cancel);
         }

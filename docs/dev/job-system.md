@@ -107,11 +107,13 @@ them, plus 4 KiB for an error text, which is cut to that length. A replaced valu
 longer counts. A new job above this gets a `400`. A step that would exceed it fails,
 subject to its `on_fail` policy.
 
-All jobs together may keep 1 GiB. Above it, finished jobs are evicted: the oldest ones
-that keep more than a fiftieth of it go first, and any others only when there are none
-of those. A new job that would take the unfinished jobs above 1 GiB gets a `429`. A
-running job may still grow: its step fails only if the unfinished jobs would keep more
-than 1.25 GiB.
+All jobs together may keep 1 GiB. When a job is created, after each successful step, and
+at startup, finished jobs are evicted until the total fits or none is left: the oldest
+ones that keep more than a fiftieth of it go first, and any others only when there are
+none of those. A job isn't evicted the moment it finishes, so that its client can still
+read the result; a later job or step may evict it. A new job that would take the
+unfinished jobs above 1 GiB gets a `429`. A running job may still grow: its step fails
+only if the unfinished jobs would keep more than 1.25 GiB.
 
 ## Recipe: steps
 
@@ -203,9 +205,13 @@ A single worker runs one job at a time.
   state from its persisted record — the completed `load`/`unload` steps
   (parameters resolved against the persisted context, in execution order)
   describe exactly what should be resident, and resuming a recovered job
-  reloads that before re-running the pending step. If a restore fails, the job
-  still resumes and the dependent step fails with its normal `on_fail`
-  semantics.
+  reloads that before re-running the pending step. The newest step that names a
+  model decides about it. The references of these steps may put in up to 64 MiB
+  together, counted from the newest step; a step that exceeds what is left can't
+  be resolved. A model whose last `load` can't be resolved is not reloaded, and
+  neither is any model from before a step whose model name can't be resolved. If
+  a restore fails, the job still resumes and the dependent step fails with its
+  normal `on_fail` semantics.
 - **delete** — removes the job. Deleting an active job persists a deletion
   tombstone *before* the call returns, then interrupts it and defers the actual
   removal until the worker has finished cleanup (reconcile unload), so a deleted

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -73,7 +74,8 @@ static OpRegistry registry(json* manifest = nullptr) {
         while (!cancel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         return json::object();
     });
-    add("load", [](const json&, const json&, CancelFlag&) -> json { return json::object(); }, true);
+    for (const char* op : {"load", "unload"})
+        add(op, [](const json&, const json&, CancelFlag&) -> json { return json::object(); }, true);
     out.restore_exclusive = [manifest](const std::string&, const json& models, CancelFlag*) {
         if (manifest) *manifest = models;
         return true;
@@ -436,19 +438,58 @@ static void test_new_job_starts_pending() {
     check("create: no model is restored for a new job", manifest == json::object());
 }
 
-static void test_restore_shares_one_limit() {
+using Sizes = std::map<std::string, int>;
+
+static Sizes restored(json steps) {
+    steps.push_back({{"op", "wait"}});
+    for (size_t i = 0; i < steps.size(); ++i) steps[i]["id"] = "s" + std::to_string(i);
     json manifest;
     Jobs jobs(JobManager::kMaxKeptBytes, &manifest);
-    const auto load = [](const std::string& model) -> json {
-        return {{"id", model}, {"op", "load"}, {"params", {{"model", model}, {"x", "${inputs.x}"}}}};
-    };
-    const std::string id = jobs.start({load("m0"), load("m1"), {{"id", "w"}, {"op", "wait"}}},
-                                      {{"x", numbers(40 * 1024 * 1024 / 64)}});
+    const std::string id = jobs.start(steps, {{"mib", numbers(1024 * 1024 / 64)}, {"name", "m"}});
     jobs.interrupt_waiting(id);
     jobs.manager->resume(id);
     jobs.interrupt_waiting(id);
+    Sizes sizes;
+    for (auto it = manifest.begin(); it != manifest.end(); ++it) sizes[it.key()] = it.value()["ctx_size"];
+    return sizes;
+}
+
+static void test_restored_models() {
+    const auto load = [](const std::string& model, const json& ctx_size, size_t mib = 0) -> json {
+        return {{"op", "load"},
+                {"params", {{"model", model}, {"ctx_size", ctx_size},
+                            {"x", json::array_t(mib, "${inputs.mib}")}}}};
+    };
+    const auto unload = [](const json& params) -> json { return {{"op", "unload"}, {"params", params}}; };
+    const json unload_m = unload({{"model", "m"}});
+
+    check("resume: the last load or unload of a model counts",
+          restored({load("n", 1), load("m", 1), unload_m, load("m", 2), unload({{"model", "n"}}), load("o", 3)})
+              == Sizes{{"m", 2}, {"o", 3}});
     check("resume: the steps to restore share one limit",
-          manifest.contains("m0") && !manifest.contains("m1"));
+          restored({load("m", 1, 40), load("n", 2, 40)}) == Sizes{{"n", 2}});
+    check("resume: a model gets its newest settings above the limit",
+          restored({load("m", 1, 40), load("m", 2, 40)}) == Sizes{{"m", 2}});
+    check("resume: a model whose newest settings exceed the limit isn't restored",
+          restored({load("m", 1), load("m", 2, 40), load("n", 3, 40)}) == Sizes{{"n", 3}});
+    check("resume: an unloaded model isn't restored above the limit",
+          restored({load("m", 1, 40), load("n", 2, 40), unload_m}) == Sizes{{"n", 2}});
+    check("resume: no model from before an unload of all is restored above the limit",
+          restored({load("m", 1), load("n", 2, 40), unload(json::object()), load("o", 3, 40)})
+              == Sizes{{"o", 3}});
+    check("resume: no model from before an unknown one is restored",
+          restored({load("m", 1), unload({{"model", "${inputs.name}"}}), load("n", 2, 40), load("o", 3, 40)})
+              == Sizes{{"o", 3}});
+    check("resume: settings that aren't used leave room for another model",
+          restored({load("n", 1, 20), load("m", 2, 40), load("m", 3, 40)})
+              == Sizes{{"m", 3}, {"n", 1}});
+
+    const auto extract = [](const json& value) -> json {
+        return {{"op", "echo"}, {"params", {{"value", value}}}, {"extract", {{"k", "value"}}}};
+    };
+    check("resume: a model whose newest settings are gone isn't restored",
+          restored({extract({{"size", 2}}), load("m", 1), load("m", "${k.size}"), extract(3), load("n", 4)})
+              == Sizes{{"n", 4}});
 }
 
 int main() {
@@ -464,7 +505,7 @@ int main() {
     test_loaded_job_counts_the_same();
     test_error_text();
     test_new_job_starts_pending();
-    test_restore_shares_one_limit();
+    test_restored_models();
     if (g_failures) {
         std::printf("%d FAILURE(S)\n", g_failures);
         return 1;
