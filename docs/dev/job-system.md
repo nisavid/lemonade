@@ -107,7 +107,7 @@ them, plus 4 KiB for an error text, which is cut to that length. A replaced valu
 longer counts. A new job above this gets a `400`. A step that would exceed it fails,
 subject to its `on_fail` policy.
 
-All jobs together may keep 1 GiB. When a job is created, after each successful step, and
+All jobs together may keep 1 GiB. When a job is created, when a step adds its output, and
 at startup, finished jobs are evicted until the total fits or none is left: the oldest
 ones that keep more than a fiftieth of it go first, and any others only when there are
 none of those. A job isn't evicted the moment it finishes, so that its client can still

@@ -136,13 +136,14 @@ json models_to_restore(const Job& job) {
             json model;
             if (s->params.contains("model"))
                 model = resolve_refs(s->params["model"], job.context, references);
-            named = true;
-            if (!model.is_string()) {
+            const std::string name = model.is_string() ? model.get<std::string>() : std::string();
+            if (name.empty()) {
                 if (load) continue;
                 break;
             }
-            const std::string name = model.get<std::string>();
-            if (!decided.insert(name).second || !load) continue;
+            const bool newest = decided.insert(name).second;
+            named = true;
+            if (!newest || !load) continue;
             json params = resolve_refs(s->params, job.context, references);
             models[name] = std::move(params);
         } catch (const std::exception& e) {

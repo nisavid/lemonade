@@ -474,9 +474,10 @@ static void test_restored_models() {
           restored({load("m", 1), load("m", 2, 40), load("n", 3, 40)}) == Sizes{{"n", 3}});
     check("resume: an unloaded model isn't restored above the limit",
           restored({load("m", 1, 40), load("n", 2, 40), unload_m}) == Sizes{{"n", 2}});
-    check("resume: no model from before an unload of all is restored above the limit",
-          restored({load("m", 1), load("n", 2, 40), unload(json::object()), load("o", 3, 40)})
-              == Sizes{{"o", 3}});
+    for (const json& all : {json::object(), json{{"model", ""}}})
+        check("resume: no model from before an unload of all is restored above the limit",
+              restored({load("m", 1), load("n", 2, 40), unload(all), load("o", 3, 40)})
+                  == Sizes{{"o", 3}});
     check("resume: no model from before an unknown one is restored",
           restored({load("m", 1), unload({{"model", "${inputs.name}"}}), load("n", 2, 40), load("o", 3, 40)})
               == Sizes{{"o", 3}});
