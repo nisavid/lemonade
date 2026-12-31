@@ -262,6 +262,22 @@ async function main(): Promise<void> {
   assert.equal(routerDeleteData.mode, 'router');
   assert.equal(deletedModel, 'user.router', 'Router deletion must call the server definition delete endpoint');
 
+  const deleteInstruction = async (kept?: { path: string; read_by: string[] }[]): Promise<string> => {
+    (api as any).deleteModel = async () => ({ status: 'success', message: 'Deleted', kept });
+    const deleted = await lemonade!.execute({
+      id: 'call-model-delete', type: 'function',
+      function: { name: 'delete_model', arguments: JSON.stringify({ model_name: 'image-model' }) },
+    });
+    return JSON.parse(deleted.content).answer_instruction;
+  };
+  const plainInstruction = 'Tell the user the model was deleted from local storage.';
+  assert.equal(await deleteInstruction(), plainInstruction);
+  assert.equal(await deleteInstruction([]), plainInstruction);
+  assert.equal(
+    await deleteInstruction([{ path: '/a', read_by: ['user.first'] }, { path: '/b', read_by: ['user.first', 'user.second'] }]),
+    `${plainInstruction} Also tell the user that the files or folders in response.kept stay because these models use them: user.first, user.second.`,
+  );
+
   const generate3d = lemonade!.tools.find(tool => (tool as any).function?.name === 'generate_3d');
   assert.ok(generate3d);
   calls.length = 0;

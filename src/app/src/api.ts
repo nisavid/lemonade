@@ -38,8 +38,21 @@ export interface LemonadeRequestError extends Error {
   url?: string;
   endpoint?: string;
   userMessage?: string;
+  /** The server's own words, without the URL and status that userMessage adds. */
+  serverMessage?: string;
   /** fetch() itself failed, so there is no HTTP response to report. */
   unreachable?: boolean;
+}
+
+export interface DeleteModelResult {
+  status: string;
+  message: string;
+  bytes_freed?: number;
+  kept?: { path: string; read_by: string[] }[];
+}
+
+export function modelsUsingKeptFiles({ kept }: DeleteModelResult): string {
+  return [...new Set(kept?.flatMap(item => item.read_by))].join(', ');
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -89,6 +102,11 @@ export function friendlyErrorMessage(err: unknown): string {
   if (e?.userMessage) return e.userMessage;
   if (e?.message) return e.message;
   return String(err || 'Unknown error');
+}
+
+export function deleteErrorMessage(err: unknown): string {
+  const e = err as LemonadeRequestError;
+  return (e?.status !== 401 && e?.status !== 403 && e?.serverMessage) || friendlyErrorMessage(err);
 }
 
 function serverErrorMessage(responseText: string): string {
@@ -1331,6 +1349,7 @@ class LemonadeAPI {
       err.status = resp.status;
       err.url = url;
       err.endpoint = endpoint;
+      err.serverMessage = serverMessage;
       err.userMessage = resp.status === 401
         ? auth === 'admin'
           ? 'The server rejected the admin API key. Enter the matching admin key in the MCP panel.'
@@ -1840,8 +1859,8 @@ class LemonadeAPI {
     return this._loadModel(modelName, recipeOptions, modelInfo, argumentSource, true);
   }
 
-  async deleteModel(modelName: string): Promise<unknown> {
-    const result = await this._json('/api/v1/delete', {
+  async deleteModel(modelName: string): Promise<DeleteModelResult> {
+    const result = await this._json<DeleteModelResult>('/api/v1/delete', {
       method: 'POST',
       body: { model_name: modelName },
     });

@@ -2,19 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import api, { friendlyErrorMessage } from '../api';
 import { Icon } from './Icon';
 import { DownloadListItem, downloadStore, isDownloadActive } from '../features/downloadManager/downloadStore';
+import { deleteNoticeStore } from '../features/models/deleteNoticeStore';
 import { useI18n } from '../i18n';
+import { backendLabel, formatBytes } from '../modelPresentation';
 
 interface DownloadManagerProps {
   isVisible: boolean;
   onClose: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.min(Math.max(Math.floor(Math.log(bytes) / Math.log(k)), 0), sizes.length - 1);
-  return `${(bytes / Math.pow(k, i)).toFixed(2)} ${sizes[i]}`;
 }
 
 function formatTotalBytes(download: DownloadListItem): string {
@@ -213,16 +207,22 @@ const DownloadManager: React.FC<DownloadManagerProps> = ({ isVisible, onClose })
   });
 
   const handleDeletePartial = (download: DownloadListItem) => withBusy(download.id, async () => {
+    const [recipe, backend] = download.modelName.split(':');
+    const isModel = download.downloadType === 'model';
+    const name = isModel || !backend ? displayName(download.modelName) : `${backendLabel(recipe)} (${backend})`;
+    const noticeKey = isModel ? download.modelName : `backend:${download.modelName}`;
+    deleteNoticeStore.clear(noticeKey);
     try {
-      if (download.downloadType === 'model') {
-        await api.deleteModel(download.modelName);
-      } else {
-        const [recipe, backend] = download.modelName.split(':');
-        if (recipe && backend) await api.uninstallBackend(recipe, backend);
+      if (isModel) {
+        deleteNoticeStore.showKept(noticeKey, name, await api.deleteModel(download.modelName));
+      } else if (recipe && backend) {
+        await api.uninstallBackend(recipe, backend);
       }
-    } finally {
-      await removeDownload(download);
+    } catch (err) {
+      deleteNoticeStore.showError(noticeKey, name, err);
+      return;
     }
+    await removeDownload(download);
   });
 
   const handleResume = (download: DownloadListItem) => withBusy(download.id, async () => {
