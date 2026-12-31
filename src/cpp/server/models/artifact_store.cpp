@@ -252,7 +252,8 @@ ManifestFacts read_manifest(const fs::path& path) {
     ManifestFacts facts;
     std::ifstream in(path, std::ios::binary);
     if (!in) return facts;
-    const json doc = json::parse(in, nullptr, /*allow_exceptions=*/false);
+    const std::string text(std::istreambuf_iterator<char>(in), {});
+    const json doc = utils::JsonUtils::parse_remote(text, /*allow_exceptions=*/false);
     if (doc.is_discarded() || !doc.is_object()) return facts;
     facts.readable = true;
     if (doc.contains("model_name") && doc["model_name"].is_string()) {

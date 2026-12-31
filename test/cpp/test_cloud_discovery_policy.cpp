@@ -709,6 +709,51 @@ int main() {
         }
     }
 
+    {
+        httplib::Server svr;
+        const int port = svr.bind_to_any_port("127.0.0.1");
+        if (port <= 0) {
+            r.check(false, "integration nesting: failed to bind loopback test server");
+        } else {
+            std::atomic<int> listing_levels{256};
+            std::atomic<int> info_levels{256};
+            const auto nested = [](int levels) {
+                return std::string(levels, '[') + std::string(levels, ']');
+            };
+            svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+                res.set_content(R"({"data": [{"id": "test-model", "supports_chat": true,
+                                              "max_input_tokens": 100000, "extra": )" +
+                                    nested(listing_levels - 3) + "}]}",
+                                "application/json");
+            });
+            svr.Get("/v1/model/info", [&](const httplib::Request&, httplib::Response& res) {
+                res.set_content(R"({"data": [{"model_name": "test-model", "model_info": {
+                                              "context_window": 262144, "extra": )" +
+                                    nested(info_levels - 4) + "}}]}",
+                                "application/json");
+            });
+            std::thread server_thread([&svr]() { svr.listen_after_bind(); });
+            svr.wait_until_ready();
+
+            const std::string base_url = "http://127.0.0.1:" + std::to_string(port) + "/v1";
+            const auto discover = [&base_url]() {
+                return CloudServer::discover_models("test", "test-key", base_url,
+                                                    /*allow_insecure_http=*/true);
+            };
+            const auto at_limit = discover();
+            r.check(at_limit.size() == 1 && at_limit[0].max_context_window == 262144,
+                    "integration nesting: 256 levels are read");
+            info_levels = 257;
+            const auto deep_info = discover();
+            r.check(deep_info.size() == 1 && deep_info[0].max_context_window == 100000,
+                    "integration nesting: listing kept when model/info has 257 levels");
+            listing_levels = 257;
+            r.check(discover().empty(), "integration nesting: a listing with 257 levels is refused");
+            svr.stop();
+            server_thread.join();
+        }
+    }
+
     // Capability precedence and merge rules as unit tests: the enrichment is
     // JSON in / ModelInfo out, so these scenarios need no loopback server.
     // One happy-path and one 404 loopback test above cover the fetch itself.

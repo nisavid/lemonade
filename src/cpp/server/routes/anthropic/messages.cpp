@@ -20,6 +20,7 @@
 #include "lemon/server/openai_args.h"
 #include "lemon/server/shared_args.h"
 #include "lemon/utils/http_client.h"
+#include "lemon/utils/json_utils.h"
 #include "lemon/utils/session_utils.h"
 
 namespace lemon {
@@ -169,7 +170,7 @@ json parse_openai_tool_arguments(const json& tool_call, std::vector<std::string>
         }
 
         try {
-            auto parsed = json::parse(args_str);
+            auto parsed = utils::JsonUtils::parse_remote(args_str);
             if (parsed.is_object()) {
                 return parsed;
             }

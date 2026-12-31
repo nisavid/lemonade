@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "lemon/anthropic_error.h"
+#include "lemon/utils/json_utils.h"
 
 namespace lemon {
 namespace anthropic {
@@ -114,7 +115,7 @@ public:
             }
 
             try {
-                auto chunk = nlohmann::json::parse(json_str);
+                auto chunk = utils::JsonUtils::parse_remote(json_str);
                 if (!process_chunk(chunk)) {
                     return false;
                 }

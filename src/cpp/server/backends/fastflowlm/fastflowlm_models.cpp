@@ -124,7 +124,7 @@ int64_t read_flm_max_context_window(const ModelInfo& info) {
     if (config_path.empty()) return 0;
 
     try {
-        json config = lemon::utils::JsonUtils::load_from_file(config_path);
+        json config = lemon::utils::JsonUtils::load_remote_file(config_path);
         if (config.contains("max_position_embeddings") && config["max_position_embeddings"].is_number_integer()) {
             int64_t value = config["max_position_embeddings"].get<int64_t>();
             return value > 0 ? value : 0;

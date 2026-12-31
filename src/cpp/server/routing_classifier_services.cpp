@@ -2,6 +2,7 @@
 
 #include "lemon/models/model_info.h"
 #include "lemon/thinking_controls.h"
+#include "lemon/utils/json_utils.h"
 
 #include <cmath>
 #include <memory>
@@ -106,7 +107,7 @@ std::map<std::string, double> parse_scores_payload(const json& payload) {
 }
 
 json parse_json_text(const std::string& text) {
-    json parsed = json::parse(text, nullptr, /*allow_exceptions=*/false);
+    json parsed = utils::JsonUtils::parse_remote(text, /*allow_exceptions=*/false);
     return parsed.is_discarded() ? json(nullptr) : parsed;
 }
 

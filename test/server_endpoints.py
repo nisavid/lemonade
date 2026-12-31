@@ -3148,6 +3148,124 @@ class EndpointTests(ServerTestBase):
             )
         print("[OK] Streaming chat through cloud provider round-trips SSE")
 
+    def test_012l_cloud_reply_nesting_limit(self):
+        provider = "testnesting"
+        upstream_id = "vendor/nested"
+        public_name = f"{provider}.{upstream_id}"
+        chunks = []
+
+        def nested(levels):
+            value = []
+            for _ in range(levels - 1):
+                value = [value]
+            return value
+
+        def chat_response(request):
+            kind, levels = request["messages"][-1]["content"].split()
+            reply = {
+                "object": "chat.completion",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Hello"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+            if kind == "reply":
+                reply["extra"] = nested(int(levels) - 1)
+            else:
+                arguments = json.dumps({"a": nested(int(levels) - 1)})
+                reply["choices"][0]["message"]["tool_calls"] = [
+                    {
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": arguments},
+                    }
+                ]
+            return reply
+
+        base_url, stop_provider = self._start_mock_cloud_provider(
+            [upstream_id], chat_handler=chat_response, sse_chunks=chunks
+        )
+
+        def ask(url, content, stream=False):
+            return requests.post(
+                url,
+                json={
+                    "model": public_name,
+                    "messages": [{"role": "user", "content": content}],
+                    "max_tokens": 5,
+                    "stream": stream,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+
+        chat = f"{self.base_url}/chat/completions"
+        messages = f"http://localhost:{PORT}/v1/messages"
+        ollama = f"http://localhost:{PORT}/api/chat"
+        try:
+            requests.post(
+                f"{self.base_url}/install",
+                json={"backend": "cloud", "provider": provider, "base_url": base_url},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            requests.post(
+                f"{self.base_url}/cloud/auth",
+                json={
+                    "provider": provider,
+                    "api_key": "k",
+                    "allow_insecure_http": True,
+                },
+                timeout=TIMEOUT_DEFAULT,
+            )
+
+            response = ask(chat, "reply 256")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["extra"], nested(255))
+            response = ask(chat, "reply 257")
+            self.assertGreaterEqual(response.status_code, 500, response.text)
+            self.assertIn("256 levels", response.json()["error"]["message"])
+
+            for levels in (256, 257):
+                arguments = {"a": nested(levels - 1)}
+                read = levels == 256
+                with self.subTest(levels=levels):
+                    message = ask(ollama, f"arguments {levels}").json()["message"]
+                    self.assertEqual(
+                        message["tool_calls"][0]["function"]["arguments"],
+                        arguments if read else {},
+                    )
+
+                    content = ask(messages, f"arguments {levels}").json()["content"]
+                    tool_use = next(b for b in content if b["type"] == "tool_use")
+                    self.assertEqual(
+                        tool_use["input"],
+                        arguments if read else {"_raw": json.dumps(arguments)},
+                    )
+
+                    chunks[:] = [
+                        {
+                            "choices": [{"index": 0, "delta": {"content": "Hello"}}],
+                            "extra": nested(levels - 1),
+                        }
+                    ]
+                    for url in (ollama, messages):
+                        response = ask(url, "hi", stream=True)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual("Hello" in response.text, read, response.text)
+        finally:
+            stop_provider()
+            requests.delete(
+                f"{self.base_url}/cloud/auth/{provider}",
+                timeout=TIMEOUT_DEFAULT,
+            )
+            requests.post(
+                f"{self.base_url}/uninstall",
+                json={"backend": "cloud", "provider": provider},
+                timeout=TIMEOUT_DEFAULT,
+            )
+
     def test_012g_install_rejects_bad_provider_name(self):
         """Provider names must be [a-z0-9_-]+ lowercase. Uppercase ('Fireworks'
         vs 'fireworks') would resolve the same env var but be distinct registry

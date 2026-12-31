@@ -1,6 +1,9 @@
 #include "lemon/utils/json_utils.h"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 
 using lemon::utils::JsonUtils;
@@ -33,6 +36,41 @@ static std::string mixed(int pairs, const std::string& inner) {
     return repeat("{\"a\":[", pairs) + inner + repeat("]}", pairs);
 }
 
+template <typename Error, typename Read>
+static bool refuses(Read read) {
+    try {
+        read();
+    } catch (const Error& e) {
+        return std::string(e.what()).find(JsonUtils::kNestingError) != std::string::npos;
+    } catch (...) {
+    }
+    return false;
+}
+
+static void remote_text_tests(TestResult& r) {
+    using nlohmann::json;
+    const std::string deep = arrays(257);
+
+    r.check(JsonUtils::parse_remote(arrays(256)).dump() == arrays(256), "256 remote levels are read");
+    r.check(refuses<json::parse_error>([&] { JsonUtils::parse_remote(deep); }),
+            "257 remote levels are a parse error");
+    r.check(JsonUtils::parse_remote(deep, false).is_discarded(),
+            "257 remote levels are discarded without exceptions");
+    r.check(JsonUtils::parse_remote("{\"a\": nope", false).is_discarded(),
+            "invalid remote JSON is discarded without exceptions");
+    r.check(refuses<std::runtime_error>([&] { JsonUtils::parse(deep); }),
+            "JsonUtils::parse refuses 257 levels");
+
+    const auto path = std::filesystem::temp_directory_path() / "lemonade_test_json_nesting.json";
+    const auto load = [&path](const std::string& text) {
+        std::ofstream(path, std::ios::binary) << text;
+        return JsonUtils::load_remote_file(path.string());
+    };
+    r.check(load(arrays(256)).dump() == arrays(256), "a remote file with 256 levels is read");
+    r.check(refuses<std::runtime_error>([&] { load(deep); }), "a remote file with 257 is refused");
+    std::filesystem::remove(path);
+}
+
 int main() {
     TestResult r;
     const auto too_deep = [](const std::string& text) {
@@ -56,6 +94,8 @@ int main() {
     r.check(!too_deep(""), "empty text");
     r.check(!too_deep("{\"a\": nope"), "invalid JSON is left to the parser");
     r.check(too_deep("]]}}" + arrays(257)), "closing brackets alone do not raise the limit");
+
+    remote_text_tests(r);
 
     printf("\n%d passed, %d failed\n", r.passed, r.failed);
     return r.failed == 0 ? 0 : 1;

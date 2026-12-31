@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <nlohmann/json.hpp>
 
 namespace lemon {
@@ -22,7 +23,43 @@ public:
     static constexpr int kMaxNesting = 256;
     static constexpr const char* kNestingError = "JSON must not nest deeper than 256 levels";
 
-    static bool exceeds_max_nesting(const std::string& json_str);
+    static bool exceeds_max_nesting(std::string_view json_str) {
+        int depth = 0;
+        bool in_string = false;
+        for (size_t i = 0; i < json_str.size(); ++i) {
+            const char c = json_str[i];
+            if (in_string) {
+                if (c == '\\') {
+                    ++i;
+                } else if (c == '"') {
+                    in_string = false;
+                }
+            } else if (c == '"') {
+                in_string = true;
+            } else if (c == '[' || c == '{') {
+                if (++depth > kMaxNesting) {
+                    return true;
+                }
+            } else if ((c == ']' || c == '}') && depth > 0) {
+                --depth;
+            }
+        }
+        return false;
+    }
+
+    // Copying, printing, or comparing a deeply nested value recurses and can exhaust the
+    // stack, so text from another host is refused before it becomes a value.
+    static json parse_remote(std::string_view text, bool allow_exceptions = true) {
+        if (!exceeds_max_nesting(text)) {
+            return json::parse(text, nullptr, allow_exceptions);
+        }
+        if (allow_exceptions) {
+            throw json::parse_error::create(101, std::size_t{0}, kNestingError, nullptr);
+        }
+        return json(json::value_t::discarded);
+    }
+
+    static json load_remote_file(const std::string& file_path);
 
     // Convert JSON to pretty string
     static std::string to_string(const json& j, int indent = 2);

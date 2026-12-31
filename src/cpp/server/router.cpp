@@ -44,6 +44,7 @@
 #include "lemon/eviction_engine.h"
 #include "lemon/suspend_inhibitor.h"
 #include "lemon/utils/http_client.h"
+#include "lemon/utils/json_utils.h"
 #include "lemon/utils/recipe_arg_resolver.h"
 
 namespace fs = std::filesystem;
@@ -4135,7 +4136,7 @@ void Router::chat_completion_stream(const std::string& request_body, httplib::Da
                 std::string json_str = line.substr(6);
                 if (json_str.find("[DONE]") == std::string::npos) {
                     try {
-                        auto parsed = json::parse(json_str);
+                        auto parsed = utils::JsonUtils::parse_remote(json_str);
                         observe_stream_content(live_request, parsed);
                         if (parsed.contains("choices") && parsed["choices"].is_array() && !parsed["choices"].empty()) {
                             auto delta = parsed["choices"][0]["delta"];
@@ -4310,7 +4311,7 @@ void Router::completion_stream(const std::string& request_body, httplib::DataSin
                 std::string json_str = line.substr(6);
                 if (json_str.find("[DONE]") == std::string::npos) {
                     try {
-                        auto parsed = json::parse(json_str);
+                        auto parsed = utils::JsonUtils::parse_remote(json_str);
                         observe_stream_content(live_request, parsed);
                         if (parsed.contains("choices") && parsed["choices"].is_array() && !parsed["choices"].empty()) {
                             auto choice = parsed["choices"][0];
@@ -4427,7 +4428,7 @@ void Router::responses_stream(const std::string& request_body, httplib::DataSink
                 std::string json_str = line.substr(6);
                 if (json_str.find("[DONE]") == std::string::npos) {
                     try {
-                        auto parsed = json::parse(json_str);
+                        auto parsed = utils::JsonUtils::parse_remote(json_str);
                         observe_stream_content(live_request, parsed);
                         if (!hide_outputs) {
                             StreamingProxy::accumulate_responses_delta(parsed, *accumulated_text);

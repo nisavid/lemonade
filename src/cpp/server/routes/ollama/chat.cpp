@@ -9,6 +9,7 @@
 #include "lemon/server/gateway_conversion.h"
 #include "lemon/server/openai_args.h"
 #include "lemon/server/shared_args.h"
+#include "lemon/utils/json_utils.h"
 
 namespace lemon {
 namespace {
@@ -36,7 +37,7 @@ json normalize_ollama_tool_calls(json tool_calls) {
 
         std::string arguments = function["arguments"].get<std::string>();
         try {
-            function["arguments"] = json::parse(arguments);
+            function["arguments"] = utils::JsonUtils::parse_remote(arguments);
         } catch (const std::exception&) {
             function["arguments"] = json::object();
         }

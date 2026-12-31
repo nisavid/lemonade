@@ -586,7 +586,7 @@ std::string BackendManager::fetch_latest_github_tag(const std::string& repo,
 
     std::string tag;
     try {
-        auto releases = json::parse(resp.body);
+        auto releases = utils::JsonUtils::parse_remote(resp.body);
         if (!releases.is_array() || releases.empty()) {
             throw std::runtime_error("expected a non-empty JSON array of releases");
         }

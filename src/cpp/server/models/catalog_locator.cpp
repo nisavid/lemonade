@@ -2,6 +2,7 @@
 
 #include <lemon/utils/aixlog.hpp>
 #include <lemon/utils/http_client.h>
+#include <lemon/utils/json_utils.h>
 #include <lemon/utils/path_utils.h>
 #include <lemon/utils/safe_fs.h>
 
@@ -43,7 +44,7 @@ bool read_body(const fs::path& path, std::string& body, CatalogState& observed) 
 }
 
 nlohmann::json parse_document(const std::string& id, const std::string& body) {
-    nlohmann::json document = nlohmann::json::parse(body);
+    nlohmann::json document = utils::JsonUtils::parse_remote(body);
     if (!document.is_object()) {
         throw std::runtime_error("Catalog '" + id + "' is not a JSON object of model rows");
     }

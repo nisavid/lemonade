@@ -87,7 +87,7 @@ static json read_cached_collection_manifest(const models::ModelArtifactStore& ar
         if (entry.path().extension() != ".json") continue;
         json candidate;
         try {
-            candidate = JsonUtils::load_from_file(path_to_utf8(entry.path()));
+            candidate = JsonUtils::load_remote_file(path_to_utf8(entry.path()));
         } catch (const std::exception&) {
             continue;
         }
