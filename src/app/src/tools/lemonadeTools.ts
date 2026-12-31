@@ -2,7 +2,7 @@
  * Lemonade tool definitions and executor.
  * Exposes lemonade server management as OpenAI-compatible function calling tools.
  */
-import api, { searchHuggingFace, HFModelResult, PullVariantsResult } from '../api';
+import api, { modelsUsingKeptFiles, searchHuggingFace, HFModelResult, PullVariantsResult } from '../api';
 import { getCollectionComponents, isCollectionModel } from '../features/collections/collectionModels';
 import { capabilityFromLoaded, deploymentKindFromLabels, modelStructure } from '../modelCapabilities';
 import { routerRegistrationOptions } from '../features/router/routerStore';
@@ -1021,14 +1021,17 @@ export async function executeTool(call: ToolCall): Promise<ToolResult> {
         const resolved = resolveModel(data.data as AnyModel[], health?.all_models_loaded || [], requested);
         const routerModel = isRouterModel(resolved);
         const response = await api.deleteModel(requested);
+        const keptInstruction = response.kept?.length
+          ? ` Also tell the user that the files or folders in response.kept stay because these models use them: ${modelsUsingKeptFiles(response)}.`
+          : '';
         const result = {
           status: 'deleted',
           model: requested,
           mode: routerModel ? 'router' : undefined,
           response,
-          answer_instruction: routerModel
+          answer_instruction: (routerModel
             ? 'Tell the user the registered Router definition was deleted. There was no Router runtime process or downloadable Router artifact to remove.'
-            : 'Tell the user the model was deleted from local storage.',
+            : 'Tell the user the model was deleted from local storage.') + keptInstruction,
         };
         return toolPayload(call, result, `Deleted ${routerModel ? 'Router ' : ''}${requested}`);
       }

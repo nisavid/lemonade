@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRe
 import type { LoadedModel, ModelInfo } from './api';
 import { Icon } from './components/Icon';
 import ChatView from './components/ChatView';
+import ModelDeleteNotice from './components/ModelDeleteNotice';
 import { scheduleIdleWork } from './startupScheduler';
 import { attachServerModelState, useServerModelState } from './features/models/modelState';
 import { preloadInteractionSurfaces } from './interactionPreload';
@@ -1361,6 +1362,7 @@ const App: React.FC = () => {
           </div>
         )}
       </main>
+      <ModelDeleteNotice />
       </div>
     </>
   );

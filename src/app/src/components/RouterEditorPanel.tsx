@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import api, { type CloudProviderRow, type ModelInfo } from '../api';
+import api, { deleteErrorMessage, type CloudProviderRow, type ModelInfo } from '../api';
 import { useI18n } from '../i18n';
 import { capabilityFromModelInfo, isRouterRecipe } from '../modelCapabilities';
 import { Icon } from './Icon';
@@ -848,7 +848,7 @@ export const RouterEditorPanel: React.FC<RouterEditorPanelProps> = ({
       // Close the modal so the persistent editor error is immediately visible;
       // the router remains loaded and the user can retry intentionally.
       setConfirmation(null);
-      setError(deleteError instanceof Error ? deleteError.message : t('Could not delete router.'));
+      setError(deleteError instanceof Error ? deleteErrorMessage(deleteError) : t('Could not delete router.'));
     } finally {
       setDeleting(false);
     }

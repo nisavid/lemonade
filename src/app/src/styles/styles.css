@@ -3521,7 +3521,7 @@ optgroup {
   animation: toast-in var(--duration-base) var(--ease-out);
 }
 
-.manager__toast--external-model,
+.manager__toast--delete,
 .manager__toast--sync {
   width: min(560px, calc(100vw - var(--space-8)));
   padding: var(--space-2) var(--space-2) var(--space-2) var(--space-4);
@@ -3532,9 +3532,22 @@ optgroup {
   line-height: var(--leading-normal);
 }
 
+/* The app's other toasts share the row below. One that grows taller must not cover this one. */
+.manager__toast--delete {
+  bottom: calc(var(--space-6) + 48px + var(--space-2));
+  z-index: 2001;
+}
+
 .manager__toast-message {
   flex: 1;
   min-width: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.manager__toast-message > * + * {
+  margin-top: var(--space-2);
 }
 
 .manager__toast-dismiss,

@@ -1161,7 +1161,7 @@ test.describe('Lemonade UI — Feature Parity', () => {
     await page.locator('.model-list-panel__list .workspace-list-row').filter({ hasText: 'External Directory Model' }).click();
     await page.getByRole('button', { name: 'Delete custom model definition for extra.external-directory-model' }).click();
 
-    const notice = page.locator('.manager__toast--external-model');
+    const notice = page.locator('.manager__toast--delete');
     await expect(notice).toContainText('External Directory Model is managed in your external models folder. Delete it directly from that folder.');
     await expect(page.getByRole('button', { name: 'Open external models folder for External Directory Model' })).toHaveCount(0);
     expect(deleteRequested).toBe(false);

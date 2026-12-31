@@ -1,5 +1,5 @@
 import React, { Suspense, useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import api, { ModelInfo, LoadedModel, PullCallbacks, PullVariantsResult, HFModelResult, ModelRegistryProvider, searchHuggingFace, searchModelScope, friendlyErrorMessage } from '../api';
+import api, { ModelInfo, LoadedModel, PullCallbacks, PullVariantsResult, HFModelResult, ModelRegistryProvider, searchHuggingFace, searchModelScope, deleteErrorMessage, friendlyErrorMessage } from '../api';
 import { copyTextToClipboard } from '../clipboard';
 import { capabilityFromModelInfo, modelCapabilityTags, modelSupportsChatImageInput } from '../modelCapabilities';
 import { Icon } from './Icon';
@@ -15,6 +15,7 @@ import {
 import { DEFAULT_CONTEXT_SIZE } from '../modelConfiguration';
 import { canAddEngineVariant, collectCompanionCheckpoints, companionCheckpointFields, engineVariantGroups, modelCompanionCheckpoints, variantNameTaken, variantSource, type VariantSource } from '../features/models/engineVariants';
 import { DownloadListItem, activeDownloadForModel, downloadStore, isDownloadActive } from '../features/downloadManager/downloadStore';
+import { deleteNoticeStore } from '../features/models/deleteNoticeStore';
 import { isModelSyncRunning, modelSyncFailureText, modelSyncStore, openServerLogs, type ModelSyncSnapshot } from '../features/models/modelSyncStore';
 import { ModelListPanel, capabilityTagIconTarget, modelIsCustom, modelMatchesBackends, modelMatchesTags, modelMatchesTasks } from './ModelListPanel';
 import type { FilterTab, PrimaryFilter } from './ModelListPanel';
@@ -47,10 +48,6 @@ export async function preloadModelManagerSecondary(): Promise<void> {
 const EMPTY_MODELS: ModelInfo[] = [];
 const EMPTY_LOADED_MODELS: LoadedModel[] = [];
 const EXTRA_MODELS_DIR_SOURCE = 'extra_models_dir';
-
-type ExternalModelDeleteNotice = {
-  displayName: string;
-};
 
 function modelName(m: ModelInfo | null | undefined): string {
   if (!m) return '';
@@ -1186,7 +1183,6 @@ const ModelManager: React.FC<ModelManagerProps> = ({ onModelSelect, openModelReq
   const [editingCustomModelName, setEditingCustomModelName] = useState<string | null>(null);
   const [customError, setCustomError] = useState<string | null>(null);
   const [customJsonNotice, setCustomJsonNotice] = useState<string | null>(null);
-  const [externalModelDeleteNotice, setExternalModelDeleteNotice] = useState<ExternalModelDeleteNotice | null>(null);
   const [customDraft, setCustomDraft] = useState<CustomModelDraftState>(() => createEmptyCustomDraft());
   const [dynamicRecipeOptions, setDynamicRecipeOptions] = useState<Partial<Record<CustomModelCapability, CustomRecipeOption[]>>>({});
   const [customRecipeAvailabilityLoaded, setCustomRecipeAvailabilityLoaded] = useState(false);
@@ -1199,7 +1195,6 @@ const ModelManager: React.FC<ModelManagerProps> = ({ onModelSelect, openModelReq
   // Real disk usage for the storage meter (null until/unless lemond exposes it).
   const [storageInfo, setStorageInfo] = useState<import('../api').StorageInfo | null>(null);
   const customJsonInputRef = useRef<HTMLInputElement>(null);
-  const externalModelDeleteNoticeTimerRef = useRef<number | null>(null);
 
   const [serverDefaultCtxSize, setServerDefaultCtxSize] = useState<number>(DEFAULT_CONTEXT_SIZE);
 
@@ -1233,12 +1228,6 @@ const ModelManager: React.FC<ModelManagerProps> = ({ onModelSelect, openModelReq
       unsubscribe();
       window.removeEventListener('focus', onFocus);
     };
-  }, []);
-
-  useEffect(() => () => {
-    if (externalModelDeleteNoticeTimerRef.current != null) {
-      window.clearTimeout(externalModelDeleteNoticeTimerRef.current);
-    }
   }, []);
 
   // The full catalog uses /models?show_all=true and can take noticeably longer
@@ -1799,22 +1788,17 @@ const ModelManager: React.FC<ModelManagerProps> = ({ onModelSelect, openModelReq
       await handleDeleteRouterDefinition(name);
       setRouterDeleteCandidate(null);
     } catch (err) {
-      setRouterDeleteError(err instanceof Error ? err.message : 'Could not delete router definition.');
+      setRouterDeleteError(err instanceof Error ? deleteErrorMessage(err) : 'Could not delete router definition.');
     } finally {
       setDeletingRouterDefinition(false);
     }
   };
 
   const showExternalModelDeleteNotice = (model: ModelInfo) => {
-    if (externalModelDeleteNoticeTimerRef.current != null) {
-      window.clearTimeout(externalModelDeleteNoticeTimerRef.current);
-    }
-    setExternalModelDeleteNotice({
-      displayName: String(model.display_name || modelName(model)),
-    });
-    externalModelDeleteNoticeTimerRef.current = window.setTimeout(() => {
-      externalModelDeleteNoticeTimerRef.current = null;
-      setExternalModelDeleteNotice(null);
+    const key = modelName(model);
+    deleteNoticeStore.show({
+      key,
+      text: t => t('{name} is managed in your external models folder. Delete it directly from that folder.', { name: model.display_name || key }),
     }, 8000);
   };
 
@@ -1830,8 +1814,8 @@ const ModelManager: React.FC<ModelManagerProps> = ({ onModelSelect, openModelReq
       setRouterDeleteCandidate(model);
       return;
     }
+    const displayName = model.display_name || name;
     if (modelIsCustom(model)) {
-      const displayName = model.display_name || name;
       const message = isCollectionModel(model)
         ? `Delete Omni collection "${displayName}"? This removes only the collection definition. Component model files will not be removed.`
         : `Delete custom model "${displayName}"? This removes the model definition and downloaded model files, if present.`;
@@ -1839,26 +1823,30 @@ const ModelManager: React.FC<ModelManagerProps> = ({ onModelSelect, openModelReq
 
 ${t('Shared model files are kept while another registration references them.')}`;
       if (!confirm(confirmation)) return;
+      markBusy(name);
+      deleteNoticeStore.clear(name);
       try {
-        if (!api.isConnected) throw new Error('Connect to the Lemonade server before deleting a custom model.');
-        await api.deleteModel(name);
+        if (!api.isConnected) throw new Error(t('Connect to the Lemonade server before deleting a custom model.'));
+        deleteNoticeStore.showKept(name, displayName, await api.deleteModel(name));
         await refresh();
         setSelectedDetailModelId(current => current === name ? null : current);
       } catch (err) {
-        console.error('Custom model delete failed:', err);
+        deleteNoticeStore.showError(name, displayName, err);
       }
+      clearBusy(name);
       return;
     }
-    const confirmation = `Delete "${model.display_name || name}"? This removes the downloaded files. If the model is loaded, it will be unloaded first.`;
+    const confirmation = `Delete "${displayName}"? This removes the downloaded files. If the model is loaded, it will be unloaded first.`;
     if (!confirm(`${confirmation}
 
 ${t('Shared model files are kept while another registration references them.')}`)) return;
     markBusy(name);
+    deleteNoticeStore.clear(name);
     try {
-      await api.deleteModel(name);
+      deleteNoticeStore.showKept(name, displayName, await api.deleteModel(name));
       await refresh();
-    } catch (err: any) {
-      console.error('Delete failed:', err);
+    } catch (err) {
+      deleteNoticeStore.showError(name, displayName, err);
     }
     clearBusy(name);
   };
@@ -2950,22 +2938,6 @@ ${t('Shared model files are kept while another registration references them.')}`
               </button>
             </>
           )}
-        </div>
-      )}
-      {externalModelDeleteNotice && (
-        <div className="manager__toast manager__toast--external-model" role="status" aria-live="polite" aria-atomic="true">
-          <span className="manager__toast-message">
-            {t('{name} is managed in your external models folder. Delete it directly from that folder.', { name: externalModelDeleteNotice.displayName })}
-          </span>
-          <button
-            type="button"
-            className="manager__toast-dismiss"
-            onClick={() => setExternalModelDeleteNotice(null)}
-            aria-label={t('Dismiss notification')}
-            title={t('Dismiss')}
-          >
-            <Icon name="x" size={14} aria-hidden="true" />
-          </button>
         </div>
       )}
       <WorkspaceMobileMenuButton
