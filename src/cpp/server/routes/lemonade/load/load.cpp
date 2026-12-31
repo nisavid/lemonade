@@ -223,6 +223,7 @@ public:
 
         backend_source::ScopedOverride source_scope(req.value(kBackendSource, ""));
         std::optional<PinService::LoadScope> pin_scope;
+        uint64_t outdated_instance = 0;
 
         try {
             // Cloud models are registered at cache build, cloud auth and install, so an
@@ -312,14 +313,19 @@ public:
             if (!model_manager.is_model_downloaded(model_name) && !is_model_collection_recipe(info.recipe)) {
                 LOG(INFO, "Server") << "Model not downloaded, downloading..." << std::endl;
                 // Hold the preparation, so that a delete waits for the download, unless the
-                // download can report an update: answering that waits for every preparation.
+                // download can move a running model's files: another request's update of that
+                // model must neither wait for this download nor cancel this load.
                 const bool can_report = model_manager.download_can_report_update(info);
-                const bool live = can_report && ctx_.router->is_model_loaded(model_name);
-                if (live) preparation.reset();
-                model_manager.download_registered_model(info, false, nullptr, utils::CancelToken(),
-                                                        can_report);
-                if (live) prepare();
+                const uint64_t running =
+                    can_report ? ctx_.router->loaded_instance_id(model_name) : 0;
+                if (running != 0) preparation.reset();
+                if (model_manager.download_for_load(info, can_report)) outdated_instance = running;
+                if (running != 0) prepare();
                 info = model_manager.get_model_info(model_name);
+                if (outdated_instance != 0) {
+                    outdated_instance = ctx_.router->outdated_instance_id(info, running);
+                    preparation->replace_instance(outdated_instance);
+                }
             }
 
             // The nulled keys leave this load's options, not recipe_options.json.
@@ -381,6 +387,11 @@ public:
         } catch (const BackendArgsAuthorizationError& e) {
             write_error(res, req.spec.error_format, kBackendArgsAdminRequired, e.what());
         } catch (const std::exception& e) {
+            // A refused load leaves the old process on the replaced files.
+            if (outdated_instance != 0 &&
+                ctx_.router->loaded_instance_id(model_name) == outdated_instance) {
+                model_manager.report_model_updated(model_name);
+            }
             // Before recording the failure, which a pin set during the load would clear.
             pin_scope.reset();
             ctx_.pins->record_load_failure(model_name, e.what());

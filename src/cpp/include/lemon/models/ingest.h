@@ -89,10 +89,12 @@ class ModelIngest : public ArtifactFetchService {
                         bool allow_missing_checkpoint, bool replace_existing, bool allow_backend_args);
 
     // Register if needed, then fetch. A `collection.omni` entry resolves its
-    // components and fetches each one.
+    // components and fetches each one. A caller that passes `updated` gets the model's own
+    // update there, in place of the notification.
     void pull(const std::string& model_name, const nlohmann::json& model_data,
               bool do_not_upgrade, DownloadProgressCallback progress,
-              const utils::CancelToken& cancel, bool allow_backend_args);
+              const utils::CancelToken& cancel, bool allow_backend_args,
+              bool* updated = nullptr);
 
     // Fetch an already-registered model, serialized per checkpoint repository. A caller
     // that passes `updated` must answer for a change it gets there, because a request that
@@ -119,7 +121,8 @@ class ModelIngest : public ArtifactFetchService {
               bool do_not_upgrade, DownloadProgressCallback progress,
               std::set<std::string>& visited, bool register_only,
               bool allow_missing_checkpoint, bool replace_existing,
-              const utils::CancelToken& cancel, bool allow_backend_args);
+              const utils::CancelToken& cancel, bool allow_backend_args,
+              bool* updated = nullptr);
 
     void download_from_registry(const ModelInfo& info, DownloadProgressCallback progress_callback,
                                 const utils::CancelToken& cancel) const;
@@ -145,8 +148,8 @@ class ModelIngest : public ArtifactFetchService {
     // Serializes downloads that write the same repository's `.partial` files.
     std::mutex download_locks_mutex_;
     std::map<std::string, std::shared_ptr<std::mutex>> download_locks_;
-    // The paths of each model's last reported change. Only a replacement during a request's
-    // own wait means something to it: files can come and go without a report.
+    // The paths of each model's last change that a request took on. Only a replacement during
+    // a request's own wait means something to it: files can come and go without a report.
     using ResolvedPaths = std::map<std::string, std::filesystem::path>;
     std::map<std::string, std::shared_ptr<const ResolvedPaths>> reported_paths_;
 };

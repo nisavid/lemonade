@@ -5,6 +5,7 @@
 #include <vector>
 #include <memory>
 #include <functional>
+#include <map>
 #include <chrono>
 #include <mutex>
 #include <atomic>
@@ -399,6 +400,16 @@ public:
         std::lock_guard<std::mutex> lock(state_mutex_);
         return model_name_;
     }
+    // The files this process was started with, by checkpoint type.
+    void set_resolved_paths(std::map<std::string, std::string> paths) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        resolved_paths_ = std::move(paths);
+    }
+    std::map<std::string, std::string> get_resolved_paths() const {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        return resolved_paths_;
+    }
+
     std::string get_checkpoint() const {
         std::lock_guard<std::mutex> lock(state_mutex_);
         return checkpoint_;
@@ -712,6 +723,7 @@ protected:
     // Multi-model support fields
     std::string model_name_;
     std::string checkpoint_;
+    std::map<std::string, std::string> resolved_paths_;
     ModelType model_type_ = ModelType::LLM;
     ResidencyClass residency_class_ = ResidencyClass::Standard;
     DeviceType device_type_ = DEVICE_NONE;

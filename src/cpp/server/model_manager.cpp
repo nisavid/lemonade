@@ -719,14 +719,29 @@ bool ModelManager::download_can_report_update(const ModelInfo& info) const {
 
 void ModelManager::download_registered_model(const ModelInfo& info, bool do_not_upgrade,
                                              DownloadProgressCallback progress_callback,
-                                             const utils::CancelToken& cancel,
-                                             std::optional<bool> can_report_update) {
-    if (can_report_update ? *can_report_update : download_can_report_update(info)) {
+                                             const utils::CancelToken& cancel) {
+    if (download_can_report_update(info)) {
         ingest_->pull(info.model_name, json::object(), do_not_upgrade, progress_callback,
                       cancel, /*allow_backend_args=*/true);
         return;
     }
     ingest_->fetch_model(info, do_not_upgrade, progress_callback, cancel);
+}
+
+bool ModelManager::download_for_load(const ModelInfo& info, bool can_report_update) {
+    const utils::CancelToken cancel;
+    if (!can_report_update) {
+        ingest_->fetch_model(info, /*do_not_upgrade=*/false, nullptr, cancel);
+        return false;
+    }
+    bool updated = false;
+    ingest_->pull(info.model_name, json::object(), /*do_not_upgrade=*/false, nullptr, cancel,
+                  /*allow_backend_args=*/true, &updated);
+    return updated;
+}
+
+void ModelManager::report_model_updated(const std::string& model_name) {
+    change_notifier_.model_updated(model_name);
 }
 
 void ModelManager::register_model(const std::string& model_name,
