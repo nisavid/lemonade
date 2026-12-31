@@ -33,7 +33,6 @@ API_KEY = "secret_key"
 APP_PROTOCOL = "lemonade-realtime"
 START_ATTEMPTS = 300
 
-# What each path answers to a message of an unknown type
 UNKNOWN_TYPE_ANSWERS = {
     "/realtime": "Unknown message type",
     "/logs/stream": "Expected logs.subscribe message",
@@ -680,8 +679,6 @@ class WebSocketAuthTests(unittest.TestCase):
     async def _check_nesting_limit(
         self, port, subprotocols, answers=UNKNOWN_TYPE_ANSWERS
     ):
-        """257 levels get an error that names the limit; 256 levels are read."""
-
         async def answer(ws, levels):
             arrays = levels - 1
             await ws.send('{"type": "x", "a": ' + "[" * arrays + "]" * arrays + "}")
@@ -747,7 +744,6 @@ class WebSocketAuthTests(unittest.TestCase):
             shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_017_nesting_limit_with_key(self):
-        """With a key: the same limit on every path, and before signing in."""
         asyncio.run(self._check_nesting_limit(self.port, auth_subprotocols(API_KEY)))
         before_sign_in = {"/spans/stream": "Unauthorized"}
         asyncio.run(

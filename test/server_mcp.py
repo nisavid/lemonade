@@ -204,7 +204,6 @@ class McpGatewayTests(ServerTestBase):
         self.assertEqual(body["error"]["code"], -32700)
 
     def test_002a_nesting_limit_returns_minus_32700(self):
-        """A body with 257 levels gets -32700; one with 256 is answered."""
         for levels in (256, 257):
             nested = "[" * (levels - 2) + "]" * (levels - 2)
             response = requests.post(

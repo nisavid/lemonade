@@ -1,5 +1,3 @@
-// Unit tests for the limit on how deep a client's JSON may nest.
-
 #include "lemon/utils/json_utils.h"
 
 #include <cstdio>

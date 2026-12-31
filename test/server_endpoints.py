@@ -922,7 +922,6 @@ class EndpointTests(ServerTestBase):
         self.assertIn("format", bad_format.text)
 
     def test_004b_json_nesting_limit(self):
-        """A body with 257 levels gets 400 invalid_json; one with 256 is read."""
         for levels in (256, 257):
             nested = "[" * (levels - 1) + "]" * (levels - 1)
             response = requests.post(

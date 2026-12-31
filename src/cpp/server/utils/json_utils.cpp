@@ -51,7 +51,7 @@ bool JsonUtils::exceeds_max_nesting(const std::string& json_str) {
         const char c = json_str[i];
         if (in_string) {
             if (c == '\\') {
-                ++i;  // the escaped character
+                ++i;
             } else if (c == '"') {
                 in_string = false;
             }
