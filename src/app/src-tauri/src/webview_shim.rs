@@ -157,8 +157,7 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
         settings.set_javascript_can_open_windows_automatically(false);
     }
 
-    // Grant microphone/camera requests of the app's own page. The request
-    // itself doesn't name an origin.
+    // A microphone or camera request doesn't name an origin.
     let own = app.clone();
     wv.connect_permission_request(move |wv, request| {
         if request.is::<UserMediaPermissionRequest>() {
@@ -174,9 +173,8 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
         }
     });
 
-    // Only the app's own pages go on. WebKit asks this when it has a response
-    // and hasn't shown anything of it yet. Kept beside the navigation hook on
-    // purpose; both must agree.
+    // WebKit asks this when it has a response and hasn't shown anything of it
+    // yet. Kept beside the navigation hook on purpose; both must agree.
     let own = app.clone();
     wv.connect_decide_policy(move |_wv, decision, _type| {
         let Some(response) = decision.downcast_ref::<ResponsePolicyDecision>() else {
@@ -224,8 +222,8 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
         true
     });
 
-    // A new window never opens in the app. WebKit reports only the ones that a
-    // person asked for, given the setting above.
+    // Given the setting above, WebKit reports only the new windows that a
+    // person asked for.
     wv.connect_create(move |_wv, action| {
         if let Some(uri) = action.request().and_then(|request| request.uri()) {
             window_guard::open_asked(&uri, &app);
@@ -330,7 +328,6 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
         }
     };
 
-    // Grant microphone + camera to the app's own origin only.
     let mut token = 0i64;
     let own = app.clone();
     let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
@@ -355,9 +352,7 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview, app: Url) {
         log::warn!("WebView2: add_PermissionRequested failed: {err}");
     }
 
-    // Only the app's own pages go on. An http or https address opens in the
-    // system browser when a person asked for it. wry's own handler denies
-    // every new window.
+    // wry's own handler denies every new window.
     let own = app.clone();
     let handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         let Some(args) = args else { return Ok(()) };

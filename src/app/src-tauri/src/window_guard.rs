@@ -1,11 +1,8 @@
 //! Keeps the app's window on the app's own pages.
 //!
-//! `is_app_address` says what is the app's, and `decide` adds when a web
-//! address opens in the browser. Tauri's navigation hook asks `decide` about
-//! an address before the window goes there. The hook gets only the address, so
-//! it can show a page or refuse it. The handlers in `webview_shim.rs` ask
-//! `is_app_page` on Linux and Windows. Where the platform says that a person
-//! asked, they pass the address to `open_asked`.
+//! Tauri's navigation hook gets only the address, so it can't tell whether a
+//! person asked for the page. On Linux and Windows, the handlers in
+//! `webview_shim.rs` can.
 //!
 //! The app embeds no frames (`frame-src 'none'`) and has one window:
 //! - By wry's source, the hook is also asked about a frame's address on Linux
@@ -36,7 +33,6 @@ fn decide(url: &Url, app: &Url, person_asked: bool) -> Answer {
     }
 }
 
-/// True for an address of the app's own origin.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn is_app_page(address: &str, app: &Url) -> bool {
     Url::parse(address).is_ok_and(|url| is_app_address(&url, app))
@@ -61,8 +57,6 @@ fn same_origin(url: &Url, app: &Url) -> bool {
         && url.password().is_none()
 }
 
-/// Where Tauri serves the app from: the dev server under `tauri dev`,
-/// otherwise the address of its own protocol on this platform.
 pub(crate) fn app_url(config: &Config) -> Url {
     app_url_for(config, tauri::is_dev(), cfg!(windows))
 }
@@ -91,7 +85,6 @@ pub(crate) fn init<R: Runtime>() -> TauriPlugin<R> {
         .build()
 }
 
-/// Takes the address that a person asked for, where the platform says so.
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn open_asked(address: &str, app: &Url) {
     let Ok(url) = Url::parse(address) else { return };
