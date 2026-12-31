@@ -22,14 +22,6 @@
 //!      - Windows (WebView2): not auto-granted by wry (only clipboard is);
 //!        we subscribe to `PermissionRequested` and allow Microphone and
 //!        Camera.
-//!
-//! 3. **Linux-only navigation policy hook** — for any non-click navigation
-//!    to an external URL (programmatic `location.href = ...`, an iframe
-//!    setting its src to an http(s) link, etc.), webkit2gtk's `decide-policy`
-//!    signal is intercepted and the request is routed to `openExternal`
-//!    instead. macOS/Windows have analogous hooks but they would require
-//!    replacing wry's existing navigation delegate; the user-script approach
-//!    covers the click case which is by far the most common.
 
 use tauri::WebviewWindow;
 
@@ -38,15 +30,55 @@ const CLICK_INTERCEPTOR_JS: &str = r#"
   if (window.__lemonadeExternalLinkInterceptorInstalled) return;
   window.__lemonadeExternalLinkInterceptorInstalled = true;
 
-  // Intercept anchor clicks in this frame. http(s) URLs are routed to the
+  const XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+  // An SVG link may carry its address only as `xlink:href`.
+  const rawLinkHref = (el) => {
+    if (el.hasAttribute('href')) return el.getAttribute('href');
+    if (el.hasAttributeNS(XLINK_NS, 'href')) return el.getAttributeNS(XLINK_NS, 'href');
+    return null;
+  };
+
+  // A link without an address is skipped, so that it cannot stand in for a
+  // link around it.
+  const closestLinkWithHref = (target) => {
+    let el = target instanceof Element
+      ? target
+      : target && target.parentElement
+        ? target.parentElement
+        : null;
+    while (el) {
+      const candidate = el.closest('a, area');
+      if (!candidate) return null;
+      if (rawLinkHref(candidate) !== null) return candidate;
+      el = candidate.parentElement;
+    }
+    return null;
+  };
+
+  // A web link is an absolute http or https address. The address is read as
+  // written, never resolved against the page, so links into the app itself
+  // stay with the app on every platform.
+  const webUrl = (raw) => {
+    if (!raw) return null;
+    try {
+      const url = new URL(raw);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : null;
+    } catch (_) {
+      return null;
+    }
+  };
+
+  // Intercept link clicks in this frame. http(s) URLs are routed to the
   // top frame for delegation to window.api.openExternal.
-  document.addEventListener('click', (event) => {
-    const el = event.target && event.target.closest
-      ? event.target.closest('a[href]')
-      : null;
+  const onLinkActivated = (event) => {
+    // Every non-primary button arrives as auxclick; only the middle one
+    // follows a link.
+    if (event.type === 'auxclick' && event.button !== 1) return;
+    const el = closestLinkWithHref(event.target);
     if (!el) return;
-    const href = el.href || el.getAttribute('href') || '';
-    if (!/^https?:\/\//i.test(href)) return;
+    const href = webUrl(rawLinkHref(el));
+    if (!href) return;
     event.preventDefault();
     event.stopPropagation();
     if (window.parent !== window) {
@@ -64,17 +96,18 @@ const CLICK_INTERCEPTOR_JS: &str = r#"
       // new-window handler.
       window.open(href, '_blank', 'noopener,noreferrer');
     }
-  }, true);
+  };
+  document.addEventListener('click', onLinkActivated, true);
+  document.addEventListener('auxclick', onLinkActivated, true);
 
   // Top frame: receive forwarded hrefs from child frames.
   if (window.parent === window) {
     window.addEventListener('message', (event) => {
       const data = event && event.data;
-      if (data && data.__lemonadeOpenExternal && typeof data.href === 'string'
-          && /^https?:\/\//i.test(data.href)) {
-        if (window.api && typeof window.api.openExternal === 'function') {
-          window.api.openExternal(data.href);
-        }
+      if (!data || !data.__lemonadeOpenExternal || typeof data.href !== 'string') return;
+      const href = webUrl(data.href);
+      if (href && window.api && typeof window.api.openExternal === 'function') {
+        window.api.openExternal(href);
       }
     });
   }
@@ -93,12 +126,10 @@ pub(crate) fn apply(window: &WebviewWindow) {
 
 #[cfg(target_os = "linux")]
 fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
-    use glib::object::{Cast, ObjectExt};
+    use glib::object::ObjectExt;
     use webkit2gtk::{
-        NavigationPolicyDecision, NavigationPolicyDecisionExt, PermissionRequestExt,
-        PolicyDecisionExt, PolicyDecisionType, SettingsExt, URIRequestExt, UserContentInjectedFrames,
-        UserContentManagerExt, UserMediaPermissionRequest, UserScript, UserScriptInjectionTime,
-        WebViewExt,
+        PermissionRequestExt, SettingsExt, UserContentInjectedFrames, UserContentManagerExt,
+        UserMediaPermissionRequest, UserScript, UserScriptInjectionTime, WebViewExt,
     };
 
     let wv = webview.inner();
@@ -131,39 +162,6 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
         );
         manager.add_script(&script);
     }
-
-    // Belt-and-suspenders fallback for non-click navigations to external URLs.
-    // The user script catches clicks; this catches programmatic navigations
-    // that bypass the click handler (e.g. `location.href = ...`).
-    wv.connect_decide_policy(|_wv, decision, decision_type| {
-        if decision_type != PolicyDecisionType::NavigationAction {
-            return false;
-        }
-        let nav_decision: NavigationPolicyDecision =
-            match decision.clone().downcast::<NavigationPolicyDecision>() {
-                Ok(d) => d,
-                Err(_) => return false,
-            };
-        let Some(action) = nav_decision.navigation_action() else {
-            return false;
-        };
-        let Some(request) = action.request() else {
-            return false;
-        };
-        let Some(uri_gstr) = request.uri() else {
-            return false;
-        };
-        let uri = uri_gstr.to_string();
-        if !is_external_url(&uri) {
-            return false;
-        }
-        log::info!("Routing external link to system browser: {uri}");
-        if let Err(err) = tauri_plugin_opener::open_url(&uri, None::<&str>) {
-            log::warn!("openExternal failed for {uri}: {err}");
-        }
-        decision.ignore();
-        true
-    });
 }
 
 // ---------- macOS (WKWebView) ----------
@@ -264,43 +262,5 @@ fn install_platform_shim(webview: tauri::webview::PlatformWebview) {
         );
     if let Err(err) = result {
         log::warn!("WebView2: AddScriptToExecuteOnDocumentCreated failed: {err}");
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_external_url(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    if lower.starts_with("file://")
-        || lower.starts_with("tauri://")
-        || lower.starts_with("about:")
-        || lower.starts_with("data:")
-        || lower.starts_with("blob:")
-    {
-        return false;
-    }
-    if lower.starts_with("http://localhost")
-        || lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("https://127.0.0.1")
-    {
-        return false;
-    }
-    lower.starts_with("http://") || lower.starts_with("https://")
-}
-
-#[cfg(test)]
-mod tests {
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn classifies_external_urls() {
-        use super::is_external_url;
-        assert!(!is_external_url("file:///app/index.html"));
-        assert!(!is_external_url("tauri://localhost/index.html"));
-        assert!(!is_external_url("http://localhost:13305/api/v1/health"));
-        assert!(!is_external_url("https://127.0.0.1:8080/foo"));
-        assert!(is_external_url("https://lemonade-server.ai/marketplace.html"));
-        assert!(is_external_url("http://example.com/"));
-        assert!(!is_external_url("about:blank"));
-        assert!(!is_external_url("data:text/html,foo"));
     }
 }

@@ -39,8 +39,6 @@ env_logger = "0.11"
 #   (b) inject a per-frame click interceptor that routes external http(s) link
 #       clicks (including inside cross-origin iframes like the marketplace) to
 #       the system browser via tauri-plugin-opener
-#   (c) on Linux, intercept any non-click navigation to an external URL via
-#       webkit2gtk's decide-policy signal as a belt-and-suspenders fallback
 #
 # All version pins match wry's so the WebView types unify across Tauri's
 # internal calls and ours.

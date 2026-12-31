@@ -736,21 +736,19 @@ function stripFrontmatter(source: string): string {
 const readmeCache = new Map<string, string>();
 const failedReadmeAssets = new Set<string>();
 
-function isExternalReadmeUrl(value: string): boolean {
-  return /^(?:[a-z][a-z\d+.-]*:|\/\/|#)/i.test(value);
-}
-
+// An empty result means that the address can't be used.
 function resolveHfReadmeUrl(repo: string, value: string, kind: 'asset' | 'link'): string {
   const trimmed = String(value || '').trim();
-  if (!trimmed || isExternalReadmeUrl(trimmed)) return trimmed;
+  if (!trimmed) return '';
+  if (trimmed.startsWith('#')) return kind === 'link' ? trimmed : '';
   // HF READMEs commonly use both `assets/foo.png` and `/assets/foo.png` for
   // repository-local files. A leading slash must therefore not resolve against
   // Lemonade's own web-server root.
-  const repoRelative = trimmed.replace(/^\/+/, '');
+  const address = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed.replace(/^\/+/, '');
   const base = kind === 'asset'
     ? `https://huggingface.co/${repo}/resolve/main/`
     : `https://huggingface.co/${repo}/blob/main/`;
-  try { return new URL(repoRelative, base).toString(); } catch { return trimmed; }
+  try { return new URL(address, base).toString(); } catch { return ''; }
 }
 
 function rewriteReadmeSrcset(repo: string, value: string): string {
@@ -763,7 +761,7 @@ function rewriteReadmeSrcset(repo: string, value: string): string {
       const match = trimmed.match(/^(\S+)(\s+.+)?$/);
       if (!match) return trimmed;
       const resolved = resolveHfReadmeUrl(repo, match[1], 'asset');
-      if (failedReadmeAssets.has(resolved)) return '';
+      if (!resolved || failedReadmeAssets.has(resolved)) return '';
       return `${resolved}${match[2] || ''}`;
     })
     .filter(Boolean)
@@ -777,21 +775,19 @@ function renderHfReadmeHtml(source: string, repo: string): string {
   if (!root) return sanitized;
 
   root.querySelectorAll<HTMLImageElement>('img').forEach(image => {
-    const rawSrc = image.getAttribute('src');
-    let assetFailed = false;
-    if (rawSrc) {
-      const src = resolveHfReadmeUrl(repo, rawSrc, 'asset');
-      assetFailed = failedReadmeAssets.has(src);
-      if (assetFailed) {
-        image.setAttribute('data-readme-asset-failed', 'true');
-        image.classList.add('detail-readme__asset--failed');
-        const fallback = parsed.createElement('span');
-        fallback.className = 'detail-readme__asset-fallback';
-        fallback.textContent = image.alt ? `Image unavailable: ${image.alt}` : 'README image unavailable';
-        image.insertAdjacentElement('afterend', fallback);
-      } else {
-        image.setAttribute('src', src);
-      }
+    const src = resolveHfReadmeUrl(repo, image.getAttribute('src') || '', 'asset');
+    const assetFailed = failedReadmeAssets.has(src);
+    if (assetFailed) {
+      image.setAttribute('data-readme-asset-failed', 'true');
+      image.classList.add('detail-readme__asset--failed');
+      const fallback = parsed.createElement('span');
+      fallback.className = 'detail-readme__asset-fallback';
+      fallback.textContent = image.alt ? `Image unavailable: ${image.alt}` : 'README image unavailable';
+      image.insertAdjacentElement('afterend', fallback);
+    } else if (src) {
+      image.setAttribute('src', src);
+    } else {
+      image.removeAttribute('src');
     }
     const rawSrcset = image.getAttribute('srcset');
     if (rawSrcset && !assetFailed) {
@@ -804,8 +800,9 @@ function renderHfReadmeHtml(source: string, repo: string): string {
   });
 
   root.querySelectorAll<HTMLSourceElement>('source').forEach(sourceNode => {
-    const rawSrc = sourceNode.getAttribute('src');
-    if (rawSrc) sourceNode.setAttribute('src', resolveHfReadmeUrl(repo, rawSrc, 'asset'));
+    const src = resolveHfReadmeUrl(repo, sourceNode.getAttribute('src') || '', 'asset');
+    if (src) sourceNode.setAttribute('src', src);
+    else sourceNode.removeAttribute('src');
     const rawSrcset = sourceNode.getAttribute('srcset');
     if (rawSrcset) {
       const srcset = rewriteReadmeSrcset(repo, rawSrcset);
@@ -815,10 +812,17 @@ function renderHfReadmeHtml(source: string, repo: string): string {
   });
 
   root.querySelectorAll<HTMLAnchorElement>('a[href]').forEach(anchor => {
-    const rawHref = anchor.getAttribute('href');
-    if (!rawHref) return;
-    anchor.setAttribute('href', resolveHfReadmeUrl(repo, rawHref, 'link'));
-    if (!rawHref.startsWith('#')) {
+    const href = resolveHfReadmeUrl(repo, anchor.getAttribute('href') || '', 'link');
+    // Left in place, an empty or unusable address can lead to the app's own page.
+    if (!href) {
+      anchor.removeAttribute('href');
+      return;
+    }
+    anchor.setAttribute('href', href);
+    if (href.startsWith('#')) {
+      anchor.removeAttribute('target');
+      anchor.removeAttribute('rel');
+    } else {
       anchor.setAttribute('target', '_blank');
       anchor.setAttribute('rel', 'noreferrer noopener');
     }

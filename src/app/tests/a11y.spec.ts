@@ -2245,6 +2245,54 @@ test.describe('Accessibility — model README raw-HTML rendering (#2355)', () =>
     expect(text).not.toContain('license: apache-2.0');
     expect(text).not.toContain('pipeline_tag');
   });
+
+  test('README addresses are resolved in full or dropped, except headings', async ({ page }) => {
+    await page.route('https://example.com/**', route => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg"/>' }));
+    const huggingFace = 'https://huggingface.co/gguf-community/Llama-3.1-8B-Instruct';
+    const links: [string, string | null][] = [
+      ['//example.com/docs', 'https://example.com/docs'],
+      ['https://example.com/docs', 'https://example.com/docs'],
+      ['http:example.com/docs', 'http://example.com/docs'],
+      ['docs/file.md', `${huggingFace}/blob/main/docs/file.md`],
+      ['/docs/file.md', `${huggingFace}/blob/main/docs/file.md`],
+      ['mailto:someone@example.com', 'mailto:someone@example.com'],
+      ['#heading', '#heading'],
+      [' #heading', '#heading'],
+      ['', null],
+      ['&#xFEFF;', null],
+      ['//', null],
+      ['http:/', null],
+      ['http:/:80/../../index.html', null],
+      ['ht&#9;tp:/:80/../../index.html', null],
+      ['/http://:80/../../../index.html', null],
+      ['\\\\:80/../../index.html', null],
+    ];
+    await goToModelsWithReadme(page, [
+      ...links.map(([address], index) => `<a class="link-${index}" href="${address}" target="_self" rel="opener">link</a>`),
+      '<img src="//example.com/badge.svg" srcset="//example.com/badge-2x.svg 2x, http:/ 3x, #x 4x" alt="badge">',
+      '<picture><source src=""><img src="" alt="unusable"></picture>',
+      ...['//', '#x'].map(address => `<picture><source src="${address}" srcset="${address} 2x"><img src="${address}" srcset="${address} 2x" alt="unusable"></picture>`),
+    ].join('\n\n'));
+
+    const container = page.locator('.detail-readme');
+    for (const [index, [address, expected]] of links.entries()) {
+      const link = container.locator(`.link-${index}`);
+      expect(await link.getAttribute('href'), address).toBe(expected);
+      if (expected?.startsWith('#')) {
+        await expect(link).not.toHaveAttribute('target');
+        await expect(link).not.toHaveAttribute('rel');
+      } else if (expected) {
+        await expect(link).toHaveAttribute('target', '_blank');
+        await expect(link).toHaveAttribute('rel', 'noreferrer noopener');
+      }
+    }
+    const badge = container.locator('img[alt="badge"]');
+    await expect(badge).toHaveAttribute('src', 'https://example.com/badge.svg');
+    await expect(badge).toHaveAttribute('srcset', 'https://example.com/badge-2x.svg 2x');
+    await expect(container.locator('picture img')).toHaveCount(3);
+    await expect(container.locator('picture source')).toHaveCount(3);
+    await expect(container.locator('picture :is([src], [srcset])')).toHaveCount(0);
+  });
 });
 
 // ─── 26. #2355 left-rail parity — pin / favorite (client-local) ───────────────

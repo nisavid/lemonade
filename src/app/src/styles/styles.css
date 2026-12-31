@@ -1079,6 +1079,69 @@ input[type="checkbox"]:disabled {
   color: var(--text-primary);
 }
 
+/* Formulas position their parts, so nothing a reply draws may leave its
+   message. The z-index makes a stacking context where `contain: paint` is
+   not supported, which keeps the layers below inside the message. Wide
+   content scrolls here instead of widening the chat pane, and the padding
+   keeps focus rings at the edges visible. It scrolls sideways. A search in
+   the page can still move a box whose overflow is hidden, so if it is
+   scrolled down, it returns to its top, the one place where it comes to
+   rest. */
+.message__markup {
+  --edge-above: 0px;
+  --edge-below: 0px;
+  position: relative;
+  z-index: 0;
+  contain: paint;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scroll-snap-type: y mandatory;
+  margin: calc(-1 * max(4px, var(--edge-above))) -4px calc(-1 * max(4px, var(--edge-below)));
+  padding: max(0px, 4px - var(--edge-above)) 4px max(0px, 4px - var(--edge-below));
+}
+
+/* The wrapper keeps margins inside, so the first and last block can no
+   longer merge theirs with the margin of the row above or below. Where a
+   neighbour has one, an empty block stands in for it and the wrapper cancels
+   the neighbour's own, which leaves every block where it was. */
+.message__markup::before,
+.message__markup::after {
+  content: '';
+  display: block;
+}
+
+/* The upper one also marks the top as the place where the wrapper comes to
+   rest. Its scroll margin reaches over the wrapper's top padding, and far to
+   the right, because a mark that is scrolled out of view is not used. */
+.message__markup::before {
+  margin-bottom: var(--edge-above);
+  scroll-snap-align: start;
+  scroll-margin: 4px 10000000px 0 0;
+}
+
+.message__markup::after { margin-top: var(--edge-below); }
+
+.message__author + .message__content .message__markup { --edge-above: var(--space-2); }
+.message__content:has(+ .message__actions) .message__markup { --edge-below: var(--space-2); }
+.message__content:has(+ .message__metrics) .message__markup { --edge-below: var(--space-3); }
+
+/* Each formula is a layer of its own, and it stays inline so that it wraps
+   and sits on the baseline as before. */
+.message__markup .katex,
+.message__markup .katex-display {
+  position: relative;
+  z-index: 0;
+}
+
+/* Controls and code sit above formulas and overflowing glyphs, wherever they
+   are nested. */
+.message__markup .options-block,
+.message__markup .code-block,
+.message__markup pre {
+  position: relative;
+  z-index: 1;
+}
+
 .message__content p { margin: 0 0 var(--space-3); }
 .message__content p:last-child { margin-bottom: 0; }
 
@@ -1142,7 +1205,7 @@ input[type="checkbox"]:disabled {
   font-weight: var(--weight-semibold);
 }
 
-.message__content a {
+.message__content a[href] {
   color: var(--accent-fg);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -1217,6 +1280,13 @@ input[type="checkbox"]:disabled {
   margin: 4px 0;
   padding-left: 18px;
 }
+
+/* The number of a list item hangs in the indent of its list. A list whose
+   numbers have more than two digits gets room for them, in the reasoning
+   section as well: for three digits, for four, and for five or more. */
+.message__markup ol.list--digits-3 { padding-left: calc(3ch + 0.75em); }
+.message__markup ol.list--digits-4 { padding-left: calc(4ch + 0.75em); }
+.message__markup ol.list--digits-5 { padding-left: calc(10ch + 0.75em); }
 
 .message__thinking-content .message__content li { margin: 0 0 4px; }
 .message__thinking-content .message__content li:last-child { margin-bottom: 0; }
