@@ -204,10 +204,15 @@ public:
     void download_registered_model(const ModelInfo& info,
                                 bool do_not_upgrade = false,
                                 DownloadProgressCallback progress_callback = nullptr,
-                                const utils::CancelToken& cancel = utils::CancelToken(),
-                                // The caller's own download_can_report_update(), for a caller that
-                                // acted on it: the setting behind it can change in between.
-                                std::optional<bool> can_report_update = std::nullopt);
+                                const utils::CancelToken& cancel = utils::CancelToken());
+
+    // Returns whether the files moved instead of reporting it, so that a load can restart
+    // the model once. If the load then fails, report_model_updated() is still due.
+    // `can_report_update` is the caller's own download_can_report_update(), and the setting
+    // behind it can change in between. A load that found it false does not restart a
+    // model for its new files, so it must leave that change to a request that reports it.
+    bool download_for_load(const ModelInfo& info, bool can_report_update);
+    void report_model_updated(const std::string& model_name);
 
     // Search a remote catalog. Throws std::runtime_error for a source that has
     // no search to give.

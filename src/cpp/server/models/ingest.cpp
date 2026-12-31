@@ -591,10 +591,11 @@ void ModelIngest::pull(const std::string& model_name,
                                  const json& model_data,
                                  bool do_not_upgrade,
                                  DownloadProgressCallback progress_callback,
-                                 const utils::CancelToken& cancel, bool allow_backend_args) {
+                                 const utils::CancelToken& cancel, bool allow_backend_args,
+                                 bool* updated) {
     std::set<std::string> visited;
     pull(model_name, model_data, do_not_upgrade, progress_callback, visited,
-         false, false, false, cancel, allow_backend_args);
+         false, false, false, cancel, allow_backend_args, updated);
 }
 
 void ModelIngest::pull(const std::string& model_name,
@@ -605,7 +606,8 @@ void ModelIngest::pull(const std::string& model_name,
                                  bool register_only,
                                  bool allow_missing_checkpoint,
                                  bool replace_existing,
-                                 const utils::CancelToken& cancel, bool allow_backend_args) {
+                                 const utils::CancelToken& cancel, bool allow_backend_args,
+                                 bool* updated) {
     // Keep a mutable registration payload so legacy re-pulls that omit the
     // registry retain the source recorded on the existing model. The original
     // request remains untouched for validation and download semantics.
@@ -1053,9 +1055,11 @@ void ModelIngest::pull(const std::string& model_name,
         return;
     }
 
-    bool updated = false;
-    fetch_model(model_info, do_not_upgrade, progress_callback, cancel, &updated);
-    if (updated) deps_.notifier->model_updated(model_name);
+    bool changed = false;
+    fetch_model(model_info, do_not_upgrade, progress_callback, cancel, &changed);
+    if (!changed) return;
+    if (updated) *updated = true;
+    else deps_.notifier->model_updated(model_name);
 }
 
 void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
@@ -1157,7 +1161,7 @@ void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
         const ResolvedPaths paths = deps_.store->resolved_paths_for(info.model_name);
         std::lock_guard<std::mutex> guard(download_locks_mutex_);
         auto& reported = reported_paths_[info.model_name];
-        // A request that this one waited for may have reported this model already.
+        // A request that this one waited for may have taken this change on already.
         *updated = paths != (reported == reported_before ? paths_before : *reported);
         if (*updated) reported = std::make_shared<const ResolvedPaths>(paths);
     }

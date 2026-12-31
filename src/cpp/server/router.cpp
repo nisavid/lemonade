@@ -182,7 +182,8 @@ Router::PreparedModelLoad::PreparedModelLoad(
       generation_(other.generation_),
       load_purpose_(other.load_purpose_),
       existing_model_policy_(other.existing_model_policy_),
-      watchdog_options_(std::move(other.watchdog_options_)) {
+      watchdog_options_(std::move(other.watchdog_options_)),
+      outdated_instance_id_(other.outdated_instance_id_) {
     other.router_ = nullptr;
 }
 
@@ -1452,6 +1453,21 @@ int Router::loaded_model_pid(const std::string& model_name) const {
     return server && server->is_backend_alive() ? server->get_process_id() : -1;
 }
 
+uint64_t Router::loaded_instance_id(const std::string& model_name) const {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    WrappedServer* server = find_server_by_model_name(resolve_model_name(model_name));
+    return server && server->is_backend_alive() ? server->get_instance_id() : 0;
+}
+
+uint64_t Router::outdated_instance_id(const ModelInfo& info, uint64_t known_outdated) const {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    WrappedServer* server = find_server_by_model_name(resolve_model_name(info.model_name));
+    if (!server || !server->is_backend_alive()) return 0;
+    const uint64_t running = server->get_instance_id();
+    return running == known_outdated || server->get_resolved_paths() != info.resolved_paths
+               ? running : 0;
+}
+
 std::string Router::canonical_model_name(const std::string& model_name) const {
     std::lock_guard<std::mutex> lock(load_mutex_);
     return resolve_model_name(model_name);
@@ -1787,11 +1803,19 @@ void Router::load_model_impl(
             return;
         }
 
+        const auto is_outdated = [&](const WrappedServer& resident) {
+            return resident.get_instance_id() == preparation.outdated_instance_id_;
+        };
+        const auto must_reload = [&](const WrappedServer& resident) {
+            return is_outdated(resident) ||
+                   (preparation.existing_model_policy_ ==
+                        ExistingModelPolicy::ReconcileOptions &&
+                    should_reload_for_option_change(
+                        resident, effective_options, model_info.recipe));
+        };
+
         if (existing_pre && existing_pre->is_backend_alive() &&
-            (preparation.existing_model_policy_ !=
-                 ExistingModelPolicy::ReconcileOptions ||
-             !should_reload_for_option_change(
-                 *existing_pre, effective_options, model_info.recipe))) {
+            !must_reload(*existing_pre)) {
             transition_server_residency_locked(
                 existing_pre, requested_residency_class);
             LOG(DEBUG, "Router")
@@ -1876,11 +1900,9 @@ void Router::load_model_impl(
             existing = nullptr;
         }
         if (existing) {
-            if (preparation.existing_model_policy_ ==
-                    ExistingModelPolicy::ReconcileOptions &&
-                should_reload_for_option_change(
-                    *existing, effective_options, model_info.recipe)) {
-                LOG(INFO, "Router") << "Options changed, reloading model: "
+            if (must_reload(*existing)) {
+                LOG(INFO, "Router") << (is_outdated(*existing) ? "Files" : "Options")
+                                    << " changed, reloading model: "
                                     << canonical_model_name << std::endl;
                 reload_existing = existing;
             } else {
@@ -1975,7 +1997,8 @@ void Router::load_model_impl(
 
         if (reload_existing) {
             admission_candidates.push_back({
-                reload_existing->get_model_name(), false, reload_existing->is_busy()});
+                reload_existing->get_model_name(), false,
+                !is_outdated(*reload_existing) && reload_existing->is_busy()});
         }
 
         const bool is_unmetered_load = is_unmetered_recipe(model_info.recipe);
@@ -2068,6 +2091,7 @@ void Router::load_model_impl(
 
         // Set model metadata
         new_server->set_model_metadata(canonical_model_name, model_info.checkpoint(), model_type, device_type, effective_options);
+        new_server->set_resolved_paths(model_info.resolved_paths);
         new_server->set_ctx_size_auto(ctx_size_auto);
         new_server->set_residency_class(requested_residency_class);
         new_server->set_pinned(final_pinned);
@@ -2257,6 +2281,7 @@ void Router::load_model_impl(
             // Create new server for retry
             std::unique_ptr<WrappedServer> retry_server = create_backend_server(model_info);
             retry_server->set_model_metadata(canonical_model_name, model_info.checkpoint(), model_type, device_type, effective_options);
+            retry_server->set_resolved_paths(model_info.resolved_paths);
             retry_server->set_ctx_size_auto(ctx_size_auto);
             retry_server->set_residency_class(requested_residency_class);
             retry_server->set_pinned(final_pinned);

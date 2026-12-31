@@ -1,8 +1,8 @@
 // POST /v1/load when the load itself downloads and that download moves the model's
-// files. With default_model_source=auto the download reports the update on the
-// loading thread, and the server answers it by unloading or reloading the model,
-// which waits for every prepared load of that model. The route must not hold one
-// then, and must hold one for every other download, so that a delete waits for it.
+// files. With default_model_source=auto the load restarts a running model itself, once.
+// The route must not hold a prepared load while it downloads for a running model, because
+// another request's update waits for every one. It must hold one for every other download,
+// so that a delete waits for it.
 
 #include <lemon/backends/backend_descriptor_registry.h>
 #include <lemon/backends/hf_cache_util.h>
@@ -50,6 +50,8 @@ void register_lemonade_models_routes(RouteRegistry& registry, ServerContext& ctx
 // What the stand-in backend was asked to do, in order.
 struct BackendLog {
     std::mutex mutex;
+    std::atomic<int> largest_ctx_that_fits{std::numeric_limits<int>::max()};
+    std::vector<std::string> starts;
     std::vector<std::string> loaded_paths;
     int unloads = 0;
 };
@@ -63,8 +65,12 @@ public:
 
     DeviceType effective_device(const RecipeOptions&) const override { return DEVICE_CPU; }
 
-    void load(const std::string&, const ModelInfo& info, const RecipeOptions&, bool) override {
+    void load(const std::string& name, const ModelInfo& info, const RecipeOptions& options,
+              bool) override {
         std::lock_guard<std::mutex> lock(log_->mutex);
+        const int ctx_size = options.get_option("ctx_size").get<int>();
+        log_->starts.push_back(name + " " + std::to_string(ctx_size));
+        if (ctx_size > log_->largest_ctx_that_fits) throw std::runtime_error("out of memory");
         log_->loaded_paths.push_back(info.resolved_path());
     }
 
@@ -73,7 +79,9 @@ public:
         ++log_->unloads;
     }
 
-    bool is_backend_alive() const override { return true; }
+    bool is_backend_alive() const override { return !crashed; }
+
+    std::atomic<bool> crashed{false};
 
 private:
     std::shared_ptr<BackendLog> log_;
@@ -84,6 +92,15 @@ struct RouterModelLifecycleTestHook {
         router.backend_server_factory_ = [log = std::move(log)](const ModelInfo& info) {
             return std::make_unique<RecordingServer>(info.recipe, log);
         };
+    }
+
+    static void crash(Router& router, const std::string& model_name) {
+        static_cast<RecordingServer*>(resident(router, model_name))->crashed = true;
+    }
+
+    static WrappedServer* resident(Router& router, const std::string& model_name) {
+        std::lock_guard<std::mutex> lock(router.load_mutex_);
+        return router.find_server_by_model_name(model_name);
     }
 
     // True once a delete has claimed the model and waits for its prepared loads.
@@ -146,6 +163,15 @@ T finish(std::future<T>& result, const std::string& what) {
     return result.get();
 }
 
+template <typename Condition>
+void wait_until(Condition condition, const std::string& what) {
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() > until) give_up(what);
+        std::this_thread::yield();
+    }
+}
+
 // A registry download that a test can hold open.
 struct Gate {
     std::promise<void> entered;
@@ -154,6 +180,7 @@ struct Gate {
     std::atomic<bool> taken{false};
     std::atomic<bool> armed{true};
     std::shared_ptr<Gate> for_the_next_download;
+    std::atomic<int> revision{1};
 
     void pass() {
         if (!armed) return;
@@ -193,7 +220,7 @@ public:
         if (gate_) gate_->pass();
         RepoListing listing;
         listing.repo_id = repo_id;
-        listing.revision = {"snap-1", false};
+        listing.revision = {"snap-" + std::to_string(gate_ ? gate_->revision.load() : 1), false};
         listing.download_revision = "main";
         for (const auto& name : kStagedFiles) {
             RegistryFile file;
@@ -228,6 +255,8 @@ json server_config() {
     values["log_level"] = "error";
     values["no_fetch_executables"] = true;
     values["disable_model_filtering"] = true;
+    // Not a path, so a load that names this backend is refused before admission.
+    values["llamacpp"]["vulkan_bin"] = 7;
     return values;
 }
 
@@ -291,10 +320,9 @@ struct LoadServer {
     }
 
     json load(const std::string& model_name, json options = json::object()) {
-        options["model_name"] = model_name;
-        options["llamacpp_backend"] = "cpu";
-        options["ctx_size"] = 4096;
-        return post("/v1/load", options);
+        json body = {{"model_name", model_name}, {"llamacpp_backend", "cpu"}, {"ctx_size", 4096}};
+        body.update(options);
+        return post("/v1/load", body);
     }
 
     bool is_pinned(const std::string& model_name) {
@@ -306,6 +334,11 @@ struct LoadServer {
     std::vector<std::string> loaded_paths() {
         std::lock_guard<std::mutex> lock(log->mutex);
         return log->loaded_paths;
+    }
+
+    std::vector<std::string> starts() {
+        std::lock_guard<std::mutex> lock(log->mutex);
+        return log->starts;
     }
 
     int unloads() {
@@ -434,20 +467,26 @@ void delete_waits_for_a_download(bool running) {
           who + "the cancelled load started no process");
 }
 
-// One server for every overlap, because stopping a server takes about six seconds.
+// One server for most cases, because stopping a server takes about six seconds.
 struct SharedServer {
     SharedServer() {
         downloads->taken = true;
         downloads->opened.set_value();
+        server.models.register_model(name, definition("vendor/updated"), false, false, true);
+        server.models.register_model(idle, definition("vendor/idle"), false, false, true);
     }
 
     void clear() {
         downloads->for_the_next_download = nullptr;
+        downloads->revision = 1;
         automatic = true;
         server.router.unload_model();
+        server.log->largest_ctx_that_fits = std::numeric_limits<int>::max();
         use_new_models_dir(server.models);
     }
 
+    const std::string name = "user.Updated";
+    const std::string idle = "user.Idle";
     std::shared_ptr<Gate> downloads = std::make_shared<Gate>();
     std::atomic<bool> automatic{true};
     LoadServer server{downloads, [this] { return automatic.load(); }};
@@ -465,7 +504,7 @@ struct Overlap {
 // The second request waits for the first one's download of the same repository. Its own
 // download then finds what the first one fetched in place, and must still account for a
 // change of its model that nobody reported.
-void overlapping_requests_report_each_update_once(SharedServer& shared, bool pinned,
+void overlapping_requests_answer_each_update_once(SharedServer& shared, bool pinned,
                                                   const Overlap& overlap) {
     const std::string who = (pinned ? "pinned, " : "unpinned, ") + overlap.what + ": ";
     const std::set<std::string> names = {overlap.first, overlap.second};
@@ -500,13 +539,9 @@ void overlapping_requests_report_each_update_once(SharedServer& shared, bool pin
         give_up(who + "the first request starts its download");
     }
     auto second = start([&] { return send(overlap.second, overlap.second_pulls); });
-    const auto until = std::chrono::steady_clock::now() + kDeadline;
-    while (ModelIngestTestHook::downloads_in_progress(server.models, "vendor/overlap") < 2) {
-        if (std::chrono::steady_clock::now() > until) {
-            give_up(who + "the second request waits for that download");
-        }
-        std::this_thread::yield();
-    }
+    wait_until([&] {
+        return ModelIngestTestHook::downloads_in_progress(server.models, "vendor/overlap") == 2;
+    }, who + "the second request waits for that download");
     first_gate->opened.set_value();
     check(finish(first, who + "the first request returns"), who + "the first request succeeds");
     if (second_entered.wait_for(kDeadline) != std::future_status::ready) {
@@ -517,8 +552,10 @@ void overlapping_requests_report_each_update_once(SharedServer& shared, bool pin
 
     // A pull stops an unpinned model, and the next request for it starts it.
     const bool runs = pinned || !overlap.second_pulls;
-    check(server.update_reports == static_cast<int>(names.size()),
-          who + "each model's update is reported once");
+    // With auto, a load restarts its model itself.
+    const std::size_t reports = overlap.automatic ? 0 : names.size();
+    check(server.update_reports == static_cast<int>(reports),
+          who + "each update that no load took over is reported once");
     check(server.unloads() - unloads == static_cast<int>(names.size()),
           who + "each old process is stopped once");
     check(server.loaded_paths().size() - starts == (runs ? names.size() : 0),
@@ -533,8 +570,7 @@ void overlapping_requests_report_each_update_once(SharedServer& shared, bool pin
     }
 }
 
-void overlapping_requests() {
-    SharedServer shared;
+void overlapping_requests(SharedServer& shared) {
     const std::string model = "user.Overlap";
     const std::string other_file = "user.Overlap-other-file";
     const std::string same_file = "user.Overlap-same-file";
@@ -553,13 +589,222 @@ void overlapping_requests() {
     };
     for (const bool pinned : {false, true}) {
         for (const auto& overlap : overlaps) {
-            overlapping_requests_report_each_update_once(shared, pinned, overlap);
+            overlapping_requests_answer_each_update_once(shared, pinned, overlap);
         }
     }
 }
 
-// The setting can become auto at any moment of a load. The route decides from it whether
-// to hold the model, and the download whether to report an update, so the two must agree.
+// A model that runs with 8192 tokens of context, which no longer fit, and whose files are gone
+// from a new models directory. An idle, unpinned model runs beside it.
+struct MovedModel {
+    MovedModel(SharedServer& shared, bool pinned, const std::string& what)
+        : who(std::string(pinned ? "pinned, " : "unpinned, ") + what + ": "),
+          name(shared.name), idle(shared.idle), server(shared.server),
+          entered(gate->entered.get_future()) {
+        shared.clear();
+        for (const auto& [model, options] : std::vector<std::pair<std::string, json>>{
+                 {name, {{"ctx_size", 8192}, {"pinned", pinned}}}, {idle, json::object()}}) {
+            auto load = start([&] { return server.load(model, options); });
+            check(succeeded(finish(load, who + "a load of " + model + " returns")),
+                  who + "it succeeds");
+        }
+        new_dir = use_new_models_dir(server.models);
+        server.log->largest_ctx_that_fits = 4096;
+        server.log->starts.clear();
+        server.log->unloads = 0;
+        server.update_reports = 0;
+        shared.downloads->for_the_next_download = gate;
+    }
+
+    void wait_for_the_download() {
+        if (entered.wait_for(kDeadline) != std::future_status::ready) {
+            give_up(who + "a download starts");
+        }
+    }
+
+    void expect_running(std::vector<std::string> contexts, bool pinned) {
+        for (auto& context : contexts) context = name + " " + context;
+        check(server.starts() == contexts, who + "only the expected processes start");
+        check(server.router.is_model_loaded(name) && server.is_pinned(name) == pinned,
+              who + "the model runs, " + (pinned ? "pinned" : "unpinned"));
+        check(is_under(server.loaded_paths().back(), new_dir), who + "it runs from its new files");
+        check(server.router.is_model_loaded(idle), who + "the idle model still runs");
+    }
+
+    const std::string who;
+    const std::string name;
+    const std::string idle;
+    LoadServer& server;
+    std::shared_ptr<Gate> gate = std::make_shared<Gate>();
+    std::future<void> entered;
+    fs::path new_dir;
+};
+
+void a_load_restarts_the_model_once_with_its_own_options(SharedServer& shared, bool pinned,
+                                                         const json& requested_pin) {
+    MovedModel moved(shared, pinned, "a load with \"pinned\": " + requested_pin.dump());
+    moved.gate->opened.set_value();
+    auto load = start([&] { return moved.server.load(moved.name, {{"pinned", requested_pin}}); });
+    check(succeeded(finish(load, moved.who + "it returns")), moved.who + "it succeeds");
+    moved.expect_running({"4096"}, requested_pin.is_boolean() ? requested_pin.get<bool>() : pinned);
+    check(moved.server.unloads() == 1, moved.who + "the old process is stopped once");
+}
+
+void a_refused_load_leaves_the_update_to_the_server(SharedServer& shared, bool pinned) {
+    MovedModel moved(shared, pinned, "a load that is refused after its download");
+    moved.server.log->largest_ctx_that_fits = 8192;
+    moved.gate->opened.set_value();
+    auto load = start([&] {
+        return moved.server.load(moved.name, {{"llamacpp_backend", "vulkan"}});
+    });
+    check(!succeeded(finish(load, moved.who + "it returns")), moved.who + "it fails");
+    check(moved.server.update_reports == 1, moved.who + "the update is reported once");
+    if (pinned) {
+        moved.expect_running({"8192"}, true);
+    } else {
+        check(!moved.server.router.is_model_loaded(moved.name) && moved.server.starts().empty(),
+              moved.who + "the model is stopped, as after any other update");
+        check(moved.server.router.is_model_loaded(moved.idle),
+              moved.who + "the idle model still runs");
+    }
+}
+
+void a_change_during_the_download_is_kept(SharedServer& shared, bool pinned,
+                                          const std::string& what,
+                                          const std::function<void(MovedModel&)>& change) {
+    MovedModel moved(shared, pinned, what + " during the download");
+    auto load = start([&] { return moved.server.load(moved.name); });
+    moved.wait_for_the_download();
+    auto changed = start([&] { change(moved); return true; });
+    finish(changed, moved.who + "it does not wait for the download");
+    moved.gate->opened.set_value();
+    check(succeeded(finish(load, moved.who + "the load returns")), moved.who + "the load succeeds");
+    moved.expect_running({"4096"}, false);
+}
+
+// The second load is past its own look for the files when the first one's download ends.
+void a_load_prepared_before_the_download_ends_succeeds(SharedServer& shared, bool pinned) {
+    MovedModel moved(shared, pinned, "a second load, prepared before the download ends");
+    Router& router = moved.server.router;
+    auto first = start([&] { return moved.server.load(moved.name); });
+    moved.wait_for_the_download();
+    auto preparation = router.prepare_model_load(moved.name, LoadPurpose::UserInference,
+                                                 Router::ExistingModelPolicy::ReconcileOptions);
+    moved.gate->opened.set_value();
+    check(first.wait_for(500ms) == std::future_status::timeout,
+          moved.who + "the first load waits for it");
+    check(!RouterModelLifecycleTestHook::mutation_waiting(router, moved.name),
+          moved.who + "the first load does not cancel it");
+    std::string error;
+    try {
+        router.load_prepared_model(
+            std::move(preparation), moved.server.models.get_model_info(moved.name),
+            RecipeOptions("llamacpp", {{"llamacpp_backend", "cpu"}, {"ctx_size", 4096}}));
+    } catch (const std::exception& e) {
+        error = e.what();
+    }
+    check(error.empty(), moved.who + "it succeeds " + error);
+    check(succeeded(finish(first, moved.who + "the first load returns")),
+          moved.who + "the first load succeeds");
+    moved.expect_running({"4096"}, pinned);
+}
+
+// The server still answers another request's update, and the load does not repeat it.
+void a_pull_beside_a_load_reports_its_own_update(SharedServer& shared, bool pinned) {
+    MovedModel moved(shared, pinned, "a pull that a load waits for");
+    moved.server.log->largest_ctx_that_fits = 8192;
+    moved.gate->for_the_next_download = std::make_shared<Gate>();
+    auto pull = start([&] {
+        moved.server.models.download_model(moved.name, json::object(), false, nullptr,
+                                           utils::CancelToken(), true);
+        return true;
+    });
+    moved.wait_for_the_download();
+    auto load = start([&] { return moved.server.load(moved.name); });
+    wait_until([&] {
+        return ModelIngestTestHook::downloads_in_progress(moved.server.models,
+                                                          "vendor/updated") == 2;
+    }, moved.who + "the load waits for the pull's download");
+    moved.gate->opened.set_value();
+    finish(pull, moved.who + "the pull returns");
+    moved.gate->for_the_next_download->opened.set_value();
+    check(succeeded(finish(load, moved.who + "the load returns")), moved.who + "the load succeeds");
+    check(moved.server.update_reports == 1, moved.who + "the update is reported once");
+    moved.expect_running(pinned ? std::vector<std::string>{"8192", "4096"}
+                                : std::vector<std::string>{"4096"}, pinned);
+}
+
+void a_restart_waits_for_a_request_in_progress(SharedServer& shared, bool pinned) {
+    MovedModel moved(shared, pinned, "a load while the model answers a request");
+    WrappedServer* busy = RouterModelLifecycleTestHook::resident(moved.server.router, moved.name);
+    check(busy->acquire_for_inference(), moved.who + "the request starts");
+    moved.gate->opened.set_value();
+    auto load = start([&] { return moved.server.load(moved.name); });
+    check(load.wait_for(500ms) == std::future_status::timeout,
+          moved.who + "the load waits for the request");
+    check(moved.server.unloads() == 0, moved.who + "the request keeps its process");
+    busy->release_inference();
+    check(succeeded(finish(load, moved.who + "the load then returns")),
+          moved.who + "the load succeeds");
+    moved.expect_running({"4096"}, pinned);
+}
+
+// One file of the model is gone, and its repository has a newer revision. The process crashes
+// during the download, and the next request restarts it on the old revision, which is still
+// the listed one.
+void a_process_restarted_during_the_download_is_replaced(SharedServer& shared, bool pinned) {
+    const std::string who = std::string(pinned ? "pinned, " : "unpinned, ") +
+                            "a crash and restart during the download: ";
+    const std::string name = "user.Two-files";
+    LoadServer& server = shared.server;
+    shared.clear();
+    const fs::path dir = use_new_models_dir(server.models);
+    json two_files = definition("vendor/two-files");
+    two_files["checkpoints"]["mmproj"] = "vendor/two-files:other.gguf";
+    server.models.register_model(name, two_files, false, false, true);
+    auto first = start([&] { return server.load(name, {{"pinned", pinned}}); });
+    check(succeeded(finish(first, who + "the first load returns")), who + "it succeeds");
+
+    std::vector<fs::path> gone;
+    for (const auto& file : fs::recursive_directory_iterator(dir)) {
+        if (file.path().filename() == "other.gguf") gone.push_back(file.path());
+    }
+    for (const auto& file : gone) fs::remove(file);
+    server.models.invalidate_models_cache();
+    auto gate = std::make_shared<Gate>();
+    auto entered = gate->entered.get_future();
+    shared.downloads->revision = 2;
+    shared.downloads->for_the_next_download = gate;
+    const int unloads = server.unloads();
+    const std::size_t starts = server.loaded_paths().size();
+    server.update_reports = 0;
+
+    auto load = start([&] { return server.load(name); });
+    if (entered.wait_for(kDeadline) != std::future_status::ready) {
+        give_up(who + "a download starts");
+    }
+    RouterModelLifecycleTestHook::crash(server.router, name);
+    auto chat = start([&] {
+        return server.router.chat_completion({{"model", name}, {"messages", json::array()}});
+    });
+    finish(chat, who + "a chat request during the download returns");
+    const auto restarted = server.loaded_paths();
+    check(restarted.size() - starts == 1 &&
+              restarted.back().find("snap-1") != std::string::npos,
+          who + "it restarts the process on the old revision");
+    gate->opened.set_value();
+    check(succeeded(finish(load, who + "the load returns")), who + "the load succeeds");
+    const auto paths = server.loaded_paths();
+    check(paths.size() - starts == 2 && paths.back().find("snap-2") != std::string::npos &&
+              paths.back() == server.models.get_model_info(name).resolved_path(),
+          who + "the load starts it once, on the new revision");
+    check(server.unloads() - unloads == 2, who + "both old processes are stopped");
+    check(server.update_reports == 0, who + "no update is left for the server to answer");
+    check(server.is_pinned(name) == pinned, who + "its pin is unchanged");
+}
+
+// The setting can become auto at any moment of a load. A model that the route still holds
+// must then not be reported as updated, because the answer would wait for the route.
 void a_source_change_during_a_load_never_blocks_it() {
     const std::string name = "user.Switched";
     std::atomic<int> reads{0};
@@ -592,7 +837,26 @@ int main() {
     reload_of_a_running_model_moves_it(/*pinned=*/true);
     delete_waits_for_a_download(/*running=*/false);
     delete_waits_for_a_download(/*running=*/true);
-    overlapping_requests();
+    {
+        SharedServer shared;
+        overlapping_requests(shared);
+        for (const bool pinned : {false, true}) {
+            a_process_restarted_during_the_download_is_replaced(shared, pinned);
+            for (const json& requested_pin : {json(), json(false), json(true)}) {
+                a_load_restarts_the_model_once_with_its_own_options(shared, pinned, requested_pin);
+            }
+            a_refused_load_leaves_the_update_to_the_server(shared, pinned);
+            a_load_prepared_before_the_download_ends_succeeds(shared, pinned);
+            a_pull_beside_a_load_reports_its_own_update(shared, pinned);
+            a_restart_waits_for_a_request_in_progress(shared, pinned);
+            a_change_during_the_download_is_kept(shared, pinned, "a runtime unpin",
+                [](MovedModel& moved) { moved.server.router.set_model_pinned(moved.name, false); });
+            a_change_during_the_download_is_kept(shared, pinned, "a saved unpin",
+                [](MovedModel& moved) { moved.server.pins.unpin(moved.name); });
+            a_change_during_the_download_is_kept(shared, pinned, "an unload",
+                [](MovedModel& moved) { moved.server.router.unload_model(moved.name); });
+        }
+    }
     a_source_change_during_a_load_never_blocks_it();
 
     std::printf("%s\n", failures == 0 ? "All load route update tests passed"

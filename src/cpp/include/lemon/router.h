@@ -221,6 +221,10 @@ public:
         PreparedModelLoad& operator=(PreparedModelLoad&&) = delete;
         ~PreparedModelLoad();
 
+        // Replace this process even when its options match or it is answering requests: it
+        // runs on outdated files. A process that another load has already put in its place is kept.
+        void replace_instance(uint64_t instance_id) { outdated_instance_id_ = instance_id; }
+
     private:
         friend class Router;
 
@@ -247,6 +251,7 @@ public:
         ExistingModelPolicy existing_model_policy_ =
             ExistingModelPolicy::ReuseExisting;
         std::optional<RecipeOptions> watchdog_options_;
+        uint64_t outdated_instance_id_ = 0;
     };
 
     class ModelRuntimeMutation {
@@ -459,6 +464,10 @@ public:
     std::map<std::string, json> unload_job_models(const std::map<std::string, int>& owned_live,
                                                   const std::map<std::string, bool>& snapshot_pins);
     int loaded_model_pid(const std::string& model_name) const;
+    uint64_t loaded_instance_id(const std::string& model_name) const;  // 0 when not loaded
+    // The running process of `info`'s model if it is `known_outdated`, or if it runs on other
+    // files than `info` names: during the download it can be restarted on the old ones. Otherwise 0.
+    uint64_t outdated_instance_id(const ModelInfo& info, uint64_t known_outdated) const;
     std::string canonical_model_name(const std::string& model_name) const;
 
     // Registry lookup for seams that need ModelInfo without owning ModelManager
