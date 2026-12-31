@@ -91,6 +91,9 @@ struct ModelInfo {
     // GGUF architecture metadata (populated for llamacpp models, used for auto ctx_size)
     GgufMetadata gguf;
     RecipeOptions recipe_options;
+    // Kept apart from recipe_options, which a save replaces, so that a reset can go back
+    // to them.
+    json authored_options;
 
     // Multi-model support fields
     ModelType type = ModelType::LLM;      // Model type for LRU cache management

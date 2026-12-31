@@ -5,6 +5,7 @@
 #include "lemon/runtime_config.h"
 #include "lemon/server/model_options.h"
 #include "lemon/server/server_context.h"
+#include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/path_utils.h"
 
 #include <chrono>
@@ -359,6 +360,133 @@ static void test_shadowed_builtin_ignores_the_user_models_arguments() {
     fs::remove_all(fx.root);
 }
 
+static lemon::ModelManagerConfig config_with_catalog(const Fixture& fx, const json& rows) {
+    const fs::path document = fx.root / "catalog.json";
+    write_file(document, rows.dump());
+    lemon::ModelManagerConfig config;
+    config.default_model_source = [] { return std::string("huggingface"); };
+    config.model_catalogs = [path = path_to_utf8(document)] {
+        return json::array({json{{"id", "zz-catalog"}, {"path", path}}});
+    };
+    return config;
+}
+
+static json options_in_use(ModelManager& manager, const std::string& name) {
+    return manager.get_model_info(name).recipe_options.to_json();
+}
+
+static void test_a_catalog_rows_options_outlast_a_save() {
+    const json authored = {{"ctx_size", 2222}, {"llamacpp_args", "--threads 3"}};
+    const json row = {{"checkpoint", "zzopts/zzrepo:main.gguf"},
+                      {"recipe", "llamacpp"},
+                      {"recipe_options", authored}};
+    const json with_new_ctx = {{"ctx_size", 4096}, {"llamacpp_args", "--threads 3"}};
+    Fixture fx = create_fixture();
+    use_fixture_dirs(fx);
+    {
+        ModelManager manager(config_with_catalog(fx, {{"Listed", row}}));
+        check("a catalog row's options are the model's defaults",
+              manager.options("Listed")["defaults"] == authored);
+        check("a preview keeps them under the change",
+              manager.options("Listed", json{{"ctx_size", 4096}})["resolved_with"] == with_new_ctx);
+
+        manager.set_options("Listed", json{{"ctx_size", 4096}});
+        check("a save keeps them under what was saved",
+              options_in_use(manager, "Listed") == with_new_ctx);
+        manager.invalidate_models_cache();
+        check("a rebuild after the save changes nothing",
+              options_in_use(manager, "Listed") == with_new_ctx);
+
+        manager.replace_options("Listed", json::object(), /*allow_backend_args=*/true);
+        check("a reset brings them back", options_in_use(manager, "Listed") == authored);
+
+        manager.download_model("Listed", json{{"recipe_options", {{"ctx_size", 4096}}}},
+                               /*do_not_upgrade=*/true, nullptr, lemon::utils::CancelToken(),
+                               /*allow_backend_args=*/false);
+        check("a pull that sets an option keeps the others",
+              options_in_use(manager, "Listed") == with_new_ctx);
+    }
+    fs::remove_all(fx.root);
+}
+
+static void test_a_refused_rows_options_never_apply() {
+    const json refused = {{"checkpoint", "zzopts/zzrepo:main.gguf"},
+                          {"recipe", "llamacpp"},
+                          {"source", "huggingface"},
+                          {"registry_source", "modelscope"},
+                          {"recipe_options", {{"ctx_size", 1111}, {"llamacpp_args", "--threads 1"}}}};
+    const json accepted = {{"checkpoint", "zzopts/zzrepo:main.gguf"},
+                           {"recipe", "llamacpp"},
+                           {"recipe_options", {{"ctx_size", 2222}}}};
+    Fixture fx = create_fixture();
+    write_file(fx.root / "user_models.json", json{{"Contested", refused}}.dump());
+    use_fixture_dirs(fx);
+    {
+        ModelManager manager(config_with_catalog(fx, {{"user.Contested", accepted}}));
+        const std::string name = "user.Contested";
+        check("the accepted row's options are in use at first",
+              options_in_use(manager, name) == json{{"ctx_size", 2222}});
+        check("the defaults are the accepted row's",
+              manager.options(name)["defaults"] == json{{"ctx_size", 2222}});
+
+        manager.set_options(name, json{{"ctx_size", 4096}});
+        check("a save brings back nothing from the refused row",
+              options_in_use(manager, name) == json{{"ctx_size", 4096}});
+        manager.replace_options(name, json::object(), /*allow_backend_args=*/true);
+        check("neither does a reset", options_in_use(manager, name) == json{{"ctx_size", 2222}});
+
+        manager.download_model(name, json{{"recipe_options", {{"ctx_size", 4096}}}},
+                               /*do_not_upgrade=*/true, nullptr, lemon::utils::CancelToken(),
+                               /*allow_backend_args=*/false);
+        check("neither does a pull", options_in_use(manager, name) == json{{"ctx_size", 4096}});
+    }
+    fs::remove_all(fx.root);
+}
+
+// The server logs a save before it takes the lock, so a log sink can change the list in
+// between.
+static void test_a_save_uses_the_row_that_a_rebuild_brought_meanwhile() {
+    const auto rows = [](const char* arguments) {
+        return json{{"Listed",
+                     {{"checkpoint", "zzopts/zzrepo:main.gguf"},
+                      {"recipe", "llamacpp"},
+                      {"recipe_options", {{"llamacpp_args", arguments}}}}}};
+    };
+    for (const bool pull : {false, true}) {
+        Fixture fx = create_fixture();
+        use_fixture_dirs(fx);
+        {
+            ModelManager manager(config_with_catalog(fx, rows("--threads 3")));
+            manager.get_model_info("Listed");
+            const std::string save_logged = pull ? "Saving options for model: Listed"
+                                                 : "Updating saved options for model: Listed";
+            bool changed = false;
+            const auto sink = AixLog::Log::instance().add_logsink<AixLog::SinkCallback>(
+                AixLog::Filter(AixLog::Severity::info),
+                [&](const AixLog::Metadata&, const std::string& message) {
+                    if (changed || message.find(save_logged) == std::string::npos) return;
+                    changed = true;
+                    write_file(fx.root / "catalog.json", rows("--threads 5").dump());
+                    manager.invalidate_models_cache();
+                    manager.get_model_info("Listed");
+                });
+            if (pull) {
+                manager.download_model("Listed", json{{"recipe_options", {{"ctx_size", 4096}}}},
+                                       /*do_not_upgrade=*/true, nullptr,
+                                       lemon::utils::CancelToken(), /*allow_backend_args=*/false);
+            } else {
+                manager.set_options("Listed", json{{"ctx_size", 4096}});
+            }
+            AixLog::Log::instance().remove_logsink(sink);
+            check(pull ? "a pull keeps the options of a row that changed meanwhile"
+                       : "a save keeps the options of a row that changed meanwhile",
+                  options_in_use(manager, "Listed") ==
+                      json{{"ctx_size", 4096}, {"llamacpp_args", "--threads 5"}});
+        }
+        fs::remove_all(fx.root);
+    }
+}
+
 static void test_corrupt_file_is_not_fatal() {
     Fixture seeded = create_fixture(R"([1, 2, 3])");
     use_fixture_dirs(seeded);
@@ -399,6 +527,9 @@ int main() {
     test_shadowed_builtin_keeps_its_own_options();
     test_options_save_keeps_its_model_when_the_name_changes_hands();
     test_shadowed_builtin_ignores_the_user_models_arguments();
+    test_a_catalog_rows_options_outlast_a_save();
+    test_a_refused_rows_options_never_apply();
+    test_a_save_uses_the_row_that_a_rebuild_brought_meanwhile();
     test_corrupt_file_is_not_fatal();
 
     fs::remove_all(fx.root);

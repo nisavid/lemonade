@@ -74,16 +74,6 @@ namespace lemon {
 // Properties which are defined by the user for model registration.
 
 
-// The registry row a cache key was minted from, null when there is none; the pin
-// must outlive the pointer. Deliberately not parse_canonical_id(): a key like
-// "builtin.X" has no row, which is what every registry lookup has always done.
-static const json* registry_row(const models::RegistryDocuments::Pin& rows,
-                                const std::string& cache_key) {
-    return rows.row(is_user_model_name(cache_key) ? models::RegistryDocument::User
-                                                  : models::RegistryDocument::Builtin,
-                    strip_user_model_prefix(cache_key));
-}
-
 RegistryId ModelManager::download_source_for(const ModelInfo& info) const {
     return ingest_->download_source_for(info);
 }
@@ -101,8 +91,8 @@ static DeviceType device_type_for_recipe(const std::string& recipe) {
 
 std::unique_ptr<models::ModelComposition> ModelManager::make_composition() {
     models::ModelComposition::Deps deps;
-    deps.load_catalogs = [this](std::map<std::string, json>& authored, models::CatalogSet& built) {
-        built.replace_with(models::product_catalogs(make_catalog_deps(authored)));
+    deps.load_catalogs = [this](models::CatalogSet& built) {
+        built.replace_with(models::product_catalogs(make_catalog_deps()));
         for (const auto& catalog : config_.extra_catalogs) {
             built.add(catalog);
         }
@@ -381,8 +371,12 @@ void ModelManager::save_model_options(ModelInfo& info, bool allow_backend_args) 
 
     StoreWrite store_write(*this);
     if (!allow_backend_args) {
-        info.recipe_options = models::build_recipe_options(
-            info, registry_recipe_options(info.model_name), id, json{{id, saved}});
+        // The model can have been registered again since the caller read `info`.
+        if (const auto row = store_write.draft().find(info.model_name);
+            row != store_write.draft().end()) {
+            info.authored_options = row->second.authored_options;
+        }
+        info.recipe_options = models::build_recipe_options(info, id, json{{id, saved}});
     }
     models::ModelStore::patch_options(store_write.draft(), info);
 }
@@ -407,23 +401,13 @@ json ModelManager::options(const std::string& name, const json& changes) {
     json resolved = nullptr;
     try {
         const ModelInfo info = snapshot()->models.at(cache_key);
-        defaults = models::build_recipe_options(
-                       info, registry_recipe_options(cache_key), "", json::object())
-                       .to_json();
+        defaults = models::build_recipe_options(info, "", json::object()).to_json();
         // Same layering as write_saved_model_options, so a read of what changes
         // would produce cannot differ from the state the write lands.
-        resolved = models::build_recipe_options(
-                       info, registry_recipe_options(cache_key), id, json{{id, applied}})
-                       .to_json();
+        resolved = models::build_recipe_options(info, id, json{{id, applied}}).to_json();
     } catch (const std::exception&) {
     }
     return {{"saved", saved}, {"defaults", defaults}, {"resolved_with", resolved}};
-}
-
-json ModelManager::registry_recipe_options(const std::string& cache_key) {
-    const models::RegistryDocuments::Pin rows = registries_.pin();
-    const json* row = registry_row(rows, cache_key);
-    return row ? models::row_recipe_options(*row) : json(nullptr);
 }
 
 json ModelManager::replace_options(const std::string& name, const json& saved,
@@ -448,18 +432,6 @@ json ModelManager::write_saved_model_options(const std::string& model_name,
     const std::string id = cache_key_to_canonical_id(cache_key);
     LOG(INFO, "ModelManager") << "Updating saved options for model: " << model_name << std::endl;
 
-    // snapshot() can take the store writer lock itself, since it rebuilds on
-    // demand, so read it before locking. The registry layer is re-read under the
-    // lock instead, since the rebuild below has to reflect the registry as it
-    // stands at that moment.
-    ModelInfo info;
-    bool have_info = true;
-    try {
-        info = snapshot()->models.at(cache_key);
-    } catch (const std::exception&) {
-        have_info = false;
-    }
-
     std::lock_guard<std::mutex> write_lock(recipe_options_write_mutex_);
 
     if (!allow_backend_args &&
@@ -472,12 +444,14 @@ json ModelManager::write_saved_model_options(const std::string& model_name,
     const json saved = merge ? recipe_options_.merge(id, options)
                              : recipe_options_.replace(id, options);
 
-    if (have_info) {
+    if (store_.find(cache_key)) {
         StoreWrite store_write(*this);
-        // Same layering as build_cache(), so the two can't drift.
-        info.recipe_options = models::build_recipe_options(
-            info, registry_recipe_options(cache_key), id, json{{id, saved}});
-        models::ModelStore::patch_options(store_write.draft(), info);
+        // Read under the lock, since the model can have been registered again.
+        const auto row = store_write.draft().find(cache_key);
+        if (row != store_write.draft().end()) {
+            row->second.recipe_options =
+                models::build_recipe_options(row->second, id, json{{id, saved}});
+        }
     } else {
         invalidate_models_cache();
     }
@@ -567,8 +541,7 @@ std::vector<ModelInfo> ModelManager::scan_extra_models(
     return discovered;
 }
 
-models::CatalogSetDeps ModelManager::make_catalog_deps(
-    std::map<std::string, json>& json_recipe_options) {
+models::CatalogSetDeps ModelManager::make_catalog_deps() {
     models::CatalogSetDeps deps;
 
     // What a row says about itself is parsed in models/json_catalog.cpp; these
@@ -610,9 +583,6 @@ models::CatalogSetDeps ModelManager::make_catalog_deps(
             info.pull_source_default = previous->pull_source_default;
         }
         resolve_all_model_paths(info);
-    };
-    rows.recipe_options = [&json_recipe_options](const std::string& name, const json& authored) {
-        json_recipe_options[name] = authored;
     };
     deps.registry_rows = std::move(rows);
     const bool automatic = config_.automatic_model_source && config_.automatic_model_source();

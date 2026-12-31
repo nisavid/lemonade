@@ -399,9 +399,6 @@ private:
     static std::string get_user_models_file();
     std::string get_recipe_options_file();
 
-    // The authored layer of build_recipe_options()'s ladder, read from the
-    // registry row. Takes no store lock.
-    json registry_recipe_options(const std::string& cache_key);
     json write_saved_model_options(const std::string& model_name, const json& options, bool merge,
                                    bool allow_backend_args);
 
@@ -409,7 +406,7 @@ private:
     void build_cache();
 
     // The host reads a catalog set needs; see models::CatalogSetDeps.
-    models::CatalogSetDeps make_catalog_deps(std::map<std::string, json>& json_recipe_options);
+    models::CatalogSetDeps make_catalog_deps();
     std::vector<ModelInfo> scan_extra_models(const models::CatalogAccumulator& claimed);
 
     // Fills info.resolved_paths from the artifact store, adopting a complete

@@ -45,11 +45,8 @@ CompositionResult ModelComposition::run() {
     std::map<std::string, ModelInfo> composed;
     std::shared_ptr<const FilterReasons> composed_reasons;
 
-    // Collected as rows are added so the options layering never re-reads a document.
-    std::map<std::string, json> json_recipe_options;
-
     CatalogSet built;
-    deps_.load_catalogs(json_recipe_options, built);
+    deps_.load_catalogs(built);
 
     CompositionResult result;
 
@@ -75,9 +72,8 @@ CompositionResult ModelComposition::run() {
 
     const json saved_options = deps_.saved_options();
     for (auto& [name, info] : all_models) {
-        json jro = json_recipe_options.count(name) ? json_recipe_options[name] : json(nullptr);
         info.recipe_options =
-            build_recipe_options(info, jro, cache_key_to_canonical_id(name), saved_options);
+            build_recipe_options(info, cache_key_to_canonical_id(name), saved_options);
         if (info.recipe_options.to_json().contains("auto_update") &&
             info.recipe_options.to_json()["auto_update"].is_boolean()) {
             info.auto_update = info.recipe_options.to_json()["auto_update"].get<bool>();

@@ -82,17 +82,11 @@ struct Harness {
 
     CompositionResult run() {
         ModelComposition::Deps deps;
-        deps.load_catalogs = [this](std::map<std::string, json>& authored, CatalogSet& set) {
-            // A registry row's own options reach a compose through this rule, which is
-            // how the manager wires it too.
-            RegistryRowRules rules;
-            rules.recipe_options = [&authored](const std::string& name, const json& value) {
-                authored[name] = value;
-            };
+        deps.load_catalogs = [this](CatalogSet& set) {
             set.add(std::make_shared<JsonCatalog>(
                 make_catalog_descriptor("test_registry", 0, Conflict::Overwrite,
                                         DocEntry{"test", "test", "test", {}, ""}),
-                std::make_shared<const json>(registry), rules));
+                std::make_shared<const json>(registry), RegistryRowRules{}));
             if (!enumerated.empty()) {
                 set.add(std::make_shared<EnumeratedCatalog>(
                     make_catalog_descriptor("test_scan", 1, Conflict::KeepExisting,
