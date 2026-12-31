@@ -32,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -94,6 +95,16 @@ struct RouterModelLifecycleTestHook {
     }
 };
 
+struct models::ModelIngestTestHook {
+    // Each download of a repository, running or waiting, holds one more reference to its lock.
+    static long downloads_in_progress(ModelManager& models, const std::string& repo_id) {
+        ModelIngest& ingest = *models.ingest_;
+        std::lock_guard<std::mutex> guard(ingest.download_locks_mutex_);
+        const auto lock = ingest.download_locks_.find("huggingface:" + repo_id);
+        return lock == ingest.download_locks_.end() ? 0 : lock->second.use_count() - 1;
+    }
+};
+
 } // namespace lemon
 
 namespace {
@@ -140,17 +151,25 @@ struct Gate {
     std::promise<void> entered;
     std::promise<void> opened;
     std::shared_future<void> open = opened.get_future().share();
-    std::once_flag entered_once;
+    std::atomic<bool> taken{false};
     std::atomic<bool> armed{true};
+    std::shared_ptr<Gate> for_the_next_download;
 
     void pass() {
         if (!armed) return;
-        std::call_once(entered_once, [this] { entered.set_value(); });
+        if (!taken.exchange(true)) {
+            entered.set_value();
+        } else if (for_the_next_download) {
+            for_the_next_download->pass();
+            return;
+        }
         open.wait();
     }
 };
 
-// One repository per id, each holding model.gguf, served from a staged tree.
+const std::vector<std::string> kStagedFiles = {"model.gguf", "other.gguf"};
+
+// One repository per id, each holding kStagedFiles, served from a staged tree.
 class StagedRepository : public FetchableRepository {
 public:
     StagedRepository(const ArtifactRef& ref, std::string stage, std::shared_ptr<Gate> gate)
@@ -176,10 +195,12 @@ public:
         listing.repo_id = repo_id;
         listing.revision = {"snap-1", false};
         listing.download_revision = "main";
-        RegistryFile file;
-        file.path = "model.gguf";
-        file.size = 0;
-        listing.files = {file};
+        for (const auto& name : kStagedFiles) {
+            RegistryFile file;
+            file.path = name;
+            file.size = 0;
+            listing.files.push_back(file);
+        }
         return listing;
     }
 
@@ -224,7 +245,9 @@ ModelManagerConfig manager_config(const fs::path& stage, std::shared_ptr<Gate> g
 
 fs::path make_stage() {
     const fs::path stage = test::make_scratch_dir("load_route_stage");
-    std::ofstream(stage / "model.gguf", std::ios::binary) << "GGUF" << std::string(2048, 'x');
+    for (const auto& name : kStagedFiles) {
+        std::ofstream(stage / name, std::ios::binary) << "GGUF" << std::string(2048, 'x');
+    }
     return stage;
 }
 
@@ -240,6 +263,7 @@ struct LoadServer {
         RouterModelLifecycleTestHook::set_backend(router, log);
         // Server's own subscriber.
         models.on_model_updated([this](const std::string& model_name) {
+            ++update_reports;
             if (router.is_model_loaded(model_name)) {
                 if (pins.reload_updated_model(model_name)) return;
                 router.unload_model(model_name);
@@ -303,6 +327,7 @@ struct LoadServer {
     ModelLoader loader;
     RouteRegistry registry;
     ServerContext ctx;
+    std::atomic<int> update_reports{0};
 };
 
 bool succeeded(const json& response) {
@@ -314,10 +339,10 @@ bool is_under(const std::string& path, const fs::path& dir) {
     return !relative.empty() && *relative.begin() != "..";
 }
 
-json definition(const std::string& repo_id) {
+json definition(const std::string& repo_id, const std::string& file = "model.gguf") {
     return {{"type", "llm"},
             {"recipe", "llamacpp"},
-            {"checkpoints", {{"main", repo_id + ":model.gguf"}}}};
+            {"checkpoints", {{"main", repo_id + ":" + file}}}};
 }
 
 // Sets the models directory the way a change of `models_dir` does.
@@ -409,6 +434,130 @@ void delete_waits_for_a_download(bool running) {
           who + "the cancelled load started no process");
 }
 
+// One server for every overlap, because stopping a server takes about six seconds.
+struct SharedServer {
+    SharedServer() {
+        downloads->taken = true;
+        downloads->opened.set_value();
+    }
+
+    void clear() {
+        downloads->for_the_next_download = nullptr;
+        automatic = true;
+        server.router.unload_model();
+        use_new_models_dir(server.models);
+    }
+
+    std::shared_ptr<Gate> downloads = std::make_shared<Gate>();
+    std::atomic<bool> automatic{true};
+    LoadServer server{downloads, [this] { return automatic.load(); }};
+};
+
+struct Overlap {
+    std::string what;
+    std::string first;
+    std::string second;
+    bool first_pulls;
+    bool second_pulls;
+    bool automatic;
+};
+
+// The second request waits for the first one's download of the same repository. Its own
+// download then finds what the first one fetched in place, and must still account for a
+// change of its model that nobody reported.
+void overlapping_requests_report_each_update_once(SharedServer& shared, bool pinned,
+                                                  const Overlap& overlap) {
+    const std::string who = (pinned ? "pinned, " : "unpinned, ") + overlap.what + ": ";
+    const std::set<std::string> names = {overlap.first, overlap.second};
+    LoadServer& server = shared.server;
+    auto first_gate = std::make_shared<Gate>();
+    auto second_gate = std::make_shared<Gate>();
+    first_gate->for_the_next_download = second_gate;
+    auto first_entered = first_gate->entered.get_future();
+    auto second_entered = second_gate->entered.get_future();
+
+    shared.clear();
+    for (const auto& name : names) {
+        auto load = start([&] { return server.load(name, {{"pinned", pinned}}); });
+        check(succeeded(finish(load, who + "a load of " + name + " returns")),
+              who + "it succeeds");
+    }
+    const fs::path new_dir = use_new_models_dir(server.models);
+    const int unloads = server.unloads();
+    const std::size_t starts = server.loaded_paths().size();
+    server.update_reports = 0;
+    shared.automatic = overlap.automatic;
+    shared.downloads->for_the_next_download = first_gate;
+
+    const auto send = [&](const std::string& name, bool pulls) {
+        if (!pulls) return succeeded(server.load(name));
+        server.models.download_model(name, json::object(), false, nullptr, utils::CancelToken(),
+                                     true);
+        return true;
+    };
+    auto first = start([&] { return send(overlap.first, overlap.first_pulls); });
+    if (first_entered.wait_for(kDeadline) != std::future_status::ready) {
+        give_up(who + "the first request starts its download");
+    }
+    auto second = start([&] { return send(overlap.second, overlap.second_pulls); });
+    const auto until = std::chrono::steady_clock::now() + kDeadline;
+    while (ModelIngestTestHook::downloads_in_progress(server.models, "vendor/overlap") < 2) {
+        if (std::chrono::steady_clock::now() > until) {
+            give_up(who + "the second request waits for that download");
+        }
+        std::this_thread::yield();
+    }
+    first_gate->opened.set_value();
+    check(finish(first, who + "the first request returns"), who + "the first request succeeds");
+    if (second_entered.wait_for(kDeadline) != std::future_status::ready) {
+        give_up(who + "the second request starts its own download");
+    }
+    second_gate->opened.set_value();
+    check(finish(second, who + "the second request returns"), who + "the second request succeeds");
+
+    // A pull stops an unpinned model, and the next request for it starts it.
+    const bool runs = pinned || !overlap.second_pulls;
+    check(server.update_reports == static_cast<int>(names.size()),
+          who + "each model's update is reported once");
+    check(server.unloads() - unloads == static_cast<int>(names.size()),
+          who + "each old process is stopped once");
+    check(server.loaded_paths().size() - starts == (runs ? names.size() : 0),
+          who + (runs ? "each model starts once more" : "no model starts"));
+    for (const auto& name : names) {
+        check(server.models.is_model_downloaded(name) &&
+                  is_under(server.models.get_model_info(name).resolved_path(), new_dir),
+              who + name + " is listed with its new files");
+        check(server.router.is_model_loaded(name) == runs &&
+                  server.is_pinned(name) == pinned,
+              who + name + (runs ? " runs, and its pin is unchanged" : " does not run"));
+    }
+}
+
+void overlapping_requests() {
+    SharedServer shared;
+    const std::string model = "user.Overlap";
+    const std::string other_file = "user.Overlap-other-file";
+    const std::string same_file = "user.Overlap-same-file";
+    ModelManager& models = shared.server.models;
+    models.register_model(model, definition("vendor/overlap"), false, false, true);
+    models.register_model(same_file, definition("vendor/overlap"), false, false, true);
+    models.register_model(other_file, definition("vendor/overlap", "other.gguf"), false, false,
+                          true);
+    const std::vector<Overlap> overlaps = {
+        {"two loads of one model", model, model, false, false, true},
+        {"loads of two models with two files", model, other_file, false, false, true},
+        {"loads of two models with one file", model, same_file, false, false, true},
+        {"pulls of two models with one file", model, same_file, true, true, false},
+        // With a fixed source, a load's download reports nothing.
+        {"a pull during a load of its model", model, model, false, true, false},
+    };
+    for (const bool pinned : {false, true}) {
+        for (const auto& overlap : overlaps) {
+            overlapping_requests_report_each_update_once(shared, pinned, overlap);
+        }
+    }
+}
+
 // The setting can become auto at any moment of a load. The route decides from it whether
 // to hold the model, and the download whether to report an update, so the two must agree.
 void a_source_change_during_a_load_never_blocks_it() {
@@ -443,6 +592,7 @@ int main() {
     reload_of_a_running_model_moves_it(/*pinned=*/true);
     delete_waits_for_a_download(/*running=*/false);
     delete_waits_for_a_download(/*running=*/true);
+    overlapping_requests();
     a_source_change_during_a_load_never_blocks_it();
 
     std::printf("%s\n", failures == 0 ? "All load route update tests passed"

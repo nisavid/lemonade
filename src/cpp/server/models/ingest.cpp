@@ -1053,21 +1053,14 @@ void ModelIngest::pull(const std::string& model_name,
         return;
     }
 
-    const auto resolved_paths_before = deps_.store->resolved_paths_for(model_info.model_name);
-
-    fetch_model(model_info, do_not_upgrade, progress_callback, cancel);
-
-    const auto resolved_paths_after = deps_.store->resolved_paths_for(model_info.model_name);
-
-    if (resolved_paths_before != resolved_paths_after) {
-        deps_.notifier->model_updated(model_name);
-    }
-
+    bool updated = false;
+    fetch_model(model_info, do_not_upgrade, progress_callback, cancel, &updated);
+    if (updated) deps_.notifier->model_updated(model_name);
 }
 
 void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
                                  DownloadProgressCallback progress_callback,
-                                 const utils::CancelToken& cancel) {
+                                 const utils::CancelToken& cancel, bool* updated) {
     // The registry download reads every checkpoint as `repo:file`, so a path on
     // this machine would become a repository named after its drive or folder.
     if (deps_.resolver != nullptr && all_checkpoints_local(*deps_.resolver, info)) {
@@ -1093,8 +1086,14 @@ void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
     // of writing the same .partial files concurrently, which corrupts them and
     // sends the hash verification into an endless retry-from-scratch loop.
     std::shared_ptr<std::mutex> repo_lock;
+    // From before the wait: another model's download can move this model's files without
+    // reporting this model.
+    std::shared_ptr<const ResolvedPaths> reported_before;
+    ResolvedPaths paths_before;
     {
         std::lock_guard<std::mutex> guard(download_locks_mutex_);
+        reported_before = reported_paths_[info.model_name];
+        paths_before = deps_.store->resolved_paths_for(info.model_name);
         auto& slot = download_locks_[
             registry_source_of(info) + ":" +
             repo_id_from_checkpoint(info.checkpoint("main"))];
@@ -1153,6 +1152,14 @@ void ModelIngest::fetch_model(const ModelInfo& info, bool do_not_upgrade,
     }
     if (completion.complete && progress_callback) {
         (void)progress_callback(completion);
+    }
+    if (updated) {
+        const ResolvedPaths paths = deps_.store->resolved_paths_for(info.model_name);
+        std::lock_guard<std::mutex> guard(download_locks_mutex_);
+        auto& reported = reported_paths_[info.model_name];
+        // A request that this one waited for may have reported this model already.
+        *updated = paths != (reported == reported_before ? paths_before : *reported);
+        if (*updated) reported = std::make_shared<const ResolvedPaths>(paths);
     }
 }
 
