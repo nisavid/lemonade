@@ -952,7 +952,8 @@ void WrappedServer::forward_streaming_request(const std::string& endpoint,
             } else {
                 error = ErrorResponse::create(std::string(e.what()), "streaming_error");
             }
-            std::string error_msg = "data: " + error.dump() + "\n\n";
+            const std::string error_msg =
+                (sse && streamed_any_bytes ? "\n\ndata: " : "data: ") + error.dump() + "\n\n";
             sink.write(error_msg.c_str(), error_msg.size());
             sink.done();
         } catch (const BackendStreamRetryableReset&) {

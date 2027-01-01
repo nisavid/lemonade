@@ -1,8 +1,11 @@
 #include "lemon/chat_context.h"
+#include "lemon/stream_limits.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <new>
 #include <string>
 #include <vector>
 #include <utility>
@@ -10,6 +13,21 @@
 using lemon::chat_context::Response;
 using lemon::chat_context::Stream;
 using nlohmann::json;
+
+static long live_allocations = 0;
+
+void* operator new(std::size_t size) {
+    void* const block = std::malloc(size > 0 ? size : 1);
+    if (!block) throw std::bad_alloc();
+    ++live_allocations;
+    return block;
+}
+void operator delete(void* block) noexcept {
+    if (!block) return;
+    --live_allocations;
+    std::free(block);
+}
+void operator delete(void* block, std::size_t) noexcept { operator delete(block); }
 
 namespace {
 int failures = 0;
@@ -279,7 +297,8 @@ void streaming() {
 }
 
 void stream_buffer_limits() {
-    constexpr auto limit = Stream::kMaxBufferedSseBytes;
+    constexpr auto limit = lemon::kMaxBufferedStreamBytes;
+    const std::string error = lemon::stream_limit_error_event();
     const std::string block(64 * 1024, 'x');
     Harness line("loom", 1024);
     bool ok = true;
@@ -287,8 +306,16 @@ void stream_buffer_limits() {
         ok = ok && line.stream.write(block.data(), block.size());
     }
     check(ok && !line.stream.write("x", 1), "fragmented unfinished line exceeds limit");
-    check(!line.stream.write("\n\n", 2) && !line.stream.finish() && line.output.empty(),
-          "oversized line failure is sticky and emits no partial frame");
+    check(!line.stream.write("\n\n", 2) && !line.stream.finish() && line.output == error,
+          "oversized line failure is sticky and emits one error, no partial frame");
+
+    Harness held("other", 0);
+    const auto final_choice = frame(choice("held", "stop"));
+    ok = held.stream.write(final_choice.data(), final_choice.size());
+    for (std::size_t i = 0; i <= limit; i += block.size()) {
+        ok = held.stream.write(block.data(), block.size());
+    }
+    check(!ok && held.output == final_choice + error, "a held final choice arrives before the error");
 
     Harness pending("loom", 1024);
     const std::string comment = ":" + std::string(block.size() - 2, 'x') + "\n";
@@ -297,7 +324,7 @@ void stream_buffer_limits() {
         ok = ok && pending.stream.write(comment.data(), comment.size());
     }
     check(ok && !pending.stream.write("\n", 1), "unfinished event exceeds limit");
-    check(!pending.stream.finish() && pending.output.empty(),
+    check(!pending.stream.finish() && pending.output == error,
           "oversized event is never forwarded");
 
     Harness bulk("other", 0);
@@ -315,6 +342,39 @@ void stream_buffer_limits() {
           !disconnected.write(done.data(), done.size()) && !disconnected.finish(),
           "failed write while releasing held final choice propagates to proxy");
 }
+
+void held_final_choice_costs() {
+    constexpr int kLines = 1500000;
+    std::string many_lines;
+    std::string comments;
+    for (int i = 0; i < kLines; ++i) {
+        many_lines += "data\n:\n";
+        comments += ":\n";
+    }
+    many_lines += "data: " + choice("many", "stop").dump() + "\n\n";
+    Harness lines("loom", 1024);
+    const auto start = std::chrono::steady_clock::now();
+    lines.send(many_lines, many_lines.size());
+    lines.stream.finish();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    auto rewritten = choice("many", "stop");
+    rewritten["x_lemonade_context"] = {{"capacity_tokens", 1024}};
+    check(lines.output == "data: " + rewritten.dump() + "\n" + comments + "\n",
+          "a rewritten event keeps its comments and has one data line");
+    check(elapsed < std::chrono::seconds(5), "many data lines are replaced in one pass");
+
+    auto terminal = choice("padded", "stop");
+    terminal["padding"] = std::vector<json>(100000, json::object());
+    const std::string padded = frame(terminal);
+    Harness held("loom", 1024);
+    const long before = live_allocations;
+    held.send(padded, padded.size());
+    check(held.output.empty() && live_allocations - before < 1000,
+          "a held final choice is kept as text, not as parsed JSON");
+    held.stream.finish();
+    terminal["x_lemonade_context"] = {{"capacity_tokens", 1024}};
+    check(held.output == frame(terminal), "a held final choice still gets its context");
+}
 } // namespace
 
 int main() {
@@ -322,6 +382,7 @@ int main() {
     nonstreaming();
     streaming();
     stream_buffer_limits();
+    held_final_choice_costs();
     if (failures == 0) std::cout << "Chat context assertions passed\n";
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

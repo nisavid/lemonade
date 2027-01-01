@@ -4,6 +4,7 @@
 #include "lemon/cloud_provider_registry.h"
 #include "lemon/error_types.h"
 #include "lemon/runtime_config.h"
+#include "lemon/stream_limits.h"
 #include "lemon/streaming_proxy.h"
 #include "lemon/utils/http_client.h"
 #include "lemon/utils/json_utils.h"
@@ -1247,16 +1248,8 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
 
     try {
         if (sse) {
-            // Providers return 200 with SSE events on success, and JSON (not
-            // SSE) with 4xx/5xx on auth/quota/format errors. We need clean SSE
-            // output in both cases — but post_stream only surfaces the status
-            // code at the end, so we discriminate by peeking at the first
-            // chunk: SSE bodies start with "data:" or ":" (comment/heartbeat),
-            // JSON errors start with "{" or whitespace. Stream-through if SSE;
-            // buffer if it looks like an error, then emit a clean SSE error
-            // envelope on the non-200 path. Holding the whole body before
-            // flushing (the previous behavior) defeats streaming.
-            std::string body_buffer;
+            std::string error_body;
+            int upstream_status = 200;
             bool has_done_marker = false;
             bool streaming_mode = false;
             bool first_chunk = true;
@@ -1264,7 +1257,8 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
             StreamingProxy::TelemetryData telemetry;
             double time_to_first_token = 0.0;
             const auto start_time = std::chrono::steady_clock::now();
-            std::string sse_line_buffer;
+            StreamLineBuffer sse_line_buffer;
+            bool line_over_limit = false;
 
             auto process_cloud_line = [&](const std::string& line) {
                 std::string json_str;
@@ -1318,6 +1312,7 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
                         first_chunk = false;
                         size_t i = 0;
                         while (i < length && std::isspace(static_cast<unsigned char>(data[i]))) ++i;
+                        // Other bodies are relayed untouched: line handling would change them.
                         if (i < length && (data[i] == 'd' || data[i] == ':')) {
                             streaming_mode = true;
                         }
@@ -1331,17 +1326,15 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
                         if (!injected_usage) {
                             // Parse SSE lines for telemetry; the client asked for
                             // whatever usage frames arrive, so relay bytes verbatim.
-                            sse_line_buffer.append(data, length);
-                            StreamingProxy::process_sse_lines(sse_line_buffer, process_cloud_line);
+                            sse_line_buffer.feed(data, length, process_cloud_line);
                             return sink.write(data, length);
                         }
 
                         // include_usage was injected: relay complete lines and
                         // drop the usage-only frame the injection added.
                         bool client_ok = true;
-                        sse_line_buffer.append(data, length);
-                        StreamingProxy::process_sse_lines(
-                            sse_line_buffer, [&](const std::string& line) {
+                        line_over_limit = !sse_line_buffer.feed(
+                            data, length, [&](const std::string& line) {
                                 process_cloud_line(line);
                                 if (is_usage_only_frame(line)) {
                                     return;
@@ -1351,25 +1344,47 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
                                     client_ok = false;
                                 }
                             });
-                        return client_ok;
+                        return client_ok && !line_over_limit;
                     }
-                    body_buffer.append(data, length);
+                    if (upstream_status == 200) {
+                        return sink.write(data, length);
+                    }
+                    if (error_body.size() < StreamingProxy::kMaxErrorBodyBytes) {
+                        error_body.append(data, std::min(length, StreamingProxy::kMaxErrorBodyBytes - error_body.size()));
+                    }
                     return true;
                 },
                 headers,
                 timeout_seconds,
-                nullptr,
+                [&upstream_status](int status) { upstream_status = status; },
                 creds.policy
             );
 
             if (result.curl_code != CURLE_OK) {
-                if (result.curl_code == CURLE_WRITE_ERROR) {
-                    LOG(WARNING, "Cloud") << "Client disconnected during stream: CURL error: " << result.curl_error << std::endl;
+                if (result.curl_code == CURLE_WRITE_ERROR && line_over_limit) {
+                    LOG(ERROR, "Cloud") << kStreamLimitMessage << std::endl;
+                    const std::string event = stream_limit_error_event();
+                    sink.write(event.data(), event.size());
+                    sink.done();
                     if (telemetry_callback) {
-                        telemetry.error_message = "Client disconnected during stream";
-                        telemetry.client_disconnected = true;
+                        telemetry_callback(error_telemetry(kStreamLimitMessage));
+                    }
+                    return;
+                } else if (result.curl_code == CURLE_WRITE_ERROR) {
+                    const bool stopped = sink.is_writable && sink.is_writable();
+                    const char* reason = stopped ? kStreamStoppedMessage : "Client disconnected during stream";
+                    LOG(WARNING, "Cloud") << reason << ": CURL error: " << result.curl_error << std::endl;
+                    if (telemetry_callback) {
+                        telemetry.error_message = reason;
+                        telemetry.client_disconnected = !stopped;
                         telemetry_callback(telemetry);
                     }
+                    if (stopped) {
+                        // A sink that already sent its own error refuses this one.
+                        const std::string event = stream_stopped_error_event();
+                        sink.write(event.data(), event.size());
+                    }
+                    sink.done();
                     return;
                 } else if (result.curl_code == CURLE_PARTIAL_FILE || result.curl_code == CURLE_RECV_ERROR) {
                     if (!has_done_marker) {
@@ -1382,9 +1397,9 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
 
             if (result.status_code != 200) {
                 LOG(ERROR, "Cloud") << "Provider returned status " << result.status_code
-                                    << ", body: " << body_buffer.substr(0, 200) << std::endl;
+                                    << ", body: " << error_body.substr(0, 200) << std::endl;
                 json extra = {{"status_code", result.status_code}};
-                std::string error_msg = sse_error(
+                std::string error_msg = (streaming_mode ? "\n\n" : "") + sse_error(
                     "cloud (" + provider_ + ") request failed", "backend_error", extra);
                 sink.write(error_msg.c_str(), error_msg.size());
                 sink.done();
@@ -1395,20 +1410,13 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
                 return;
             }
 
-            // 200 OK: if streaming_mode is true we've already flushed everything.
-            // If we somehow buffered on a 200 (provider sent non-SSE success),
-            // flush the buffer now so the client at least sees the payload.
-            if (injected_usage && !sse_line_buffer.empty()) {
+            if (const std::string rest = sse_line_buffer.take_rest(); injected_usage && !rest.empty()) {
                 // Line-mode relay held back a trailing fragment with no final
                 // newline; deliver it unless it is the injected usage frame.
-                process_cloud_line(sse_line_buffer);
-                if (!is_usage_only_frame(sse_line_buffer)) {
-                    sink.write(sse_line_buffer.data(), sse_line_buffer.size());
+                process_cloud_line(rest);
+                if (!is_usage_only_frame(rest)) {
+                    sink.write(rest.data(), rest.size());
                 }
-                sse_line_buffer.clear();
-            }
-            if (!body_buffer.empty()) {
-                sink.write(body_buffer.data(), body_buffer.size());
             }
             if (!has_done_marker) {
                 const char* done_marker = "data: [DONE]\n\n";
@@ -1468,7 +1476,7 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
             telemetry_callback(error_telemetry(e.what()));
         }
         try {
-            std::string error_msg = sse_error(e.what(), "streaming_error");
+            std::string error_msg = "\n\n" + sse_error(e.what(), "streaming_error");
             sink.write(error_msg.c_str(), error_msg.size());
             sink.done();
         } catch (...) {

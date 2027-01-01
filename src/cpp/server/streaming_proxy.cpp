@@ -17,7 +17,7 @@ nlohmann::ordered_json StreamingProxy::error_event_schema() {
     return nlohmann::ordered_json::parse(R"({
         "type": "object",
         "title": "Error event",
-        "description": "Sent in place of the rest of the stream when the backend fails after the stream has started. No `[DONE]` follows it.",
+        "description": "Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `[DONE]` follows it.",
         "x-no-example": "Only a backend that fails mid-stream sends it.",
         "required": ["error"],
         "properties": {
@@ -27,7 +27,7 @@ nlohmann::ordered_json StreamingProxy::error_event_schema() {
                 "properties": {
                     "message": {"type": "string", "description": "What failed."},
                     "type": {"type": "string", "description": "The error's type, such as `backend_error`."},
-                    "status_code": {"type": "integer", "description": "The status the backend answered with, or `502` when it closed the stream without a response."}
+                    "status_code": {"type": "integer", "description": "The status the backend answered with, or `502` when it closed the stream without a response or passed the 16 MiB limit."}
                 }
             }
         }
@@ -187,7 +187,9 @@ void StreamingProxy::forward_sse_stream(
             telemetry.model_name = req_json["model"].get<std::string>();
         }
     } catch (...) {}
-    std::string line_buffer;
+    StreamLineBuffer line_buffer;
+    bool over_limit = false;
+    bool relayed_bytes = false;
     bool stream_error = false;
     bool has_done_marker = false;
     double time_to_first_token = 0.0;
@@ -259,7 +261,7 @@ void StreamingProxy::forward_sse_stream(
     utils::HttpResponse result = utils::HttpClient::post_stream(
         backend_url,
         request_body,
-        [&sink, &line_buffer, &last_activity_time, &on_chunk, &process_line,
+        [&sink, &line_buffer, &over_limit, &relayed_bytes, &last_activity_time, &on_chunk, &process_line,
          &backend_status, &error_body](const char* data, size_t length) {
             last_activity_time = std::chrono::steady_clock::now();
 
@@ -274,14 +276,14 @@ void StreamingProxy::forward_sse_stream(
                 on_chunk();
             }
 
-            line_buffer.append(data, length);
-            process_sse_lines(line_buffer, process_line);
+            over_limit = !line_buffer.feed(data, length, process_line);
+            relayed_bytes = true;
 
             if (!sink.write(data, length)) {
                 return false;
             }
 
-            return true;
+            return !over_limit;
         },
         {},
         timeout_seconds,
@@ -312,14 +314,10 @@ void StreamingProxy::forward_sse_stream(
         }
     );
 
-    // A CR held back as a possible split CRLF terminates its line once no more
-    // bytes can arrive, so the last event of a CR-terminated stream still counts.
-    process_sse_lines(line_buffer, process_line, true);
-
     const bool transport_interrupted =
         result.curl_code == CURLE_PARTIAL_FILE || result.curl_code == CURLE_RECV_ERROR;
     const bool request_cancelled = cancel.cancelled() && !transport_interrupted;
-    const bool client_disconnected = !request_cancelled &&
+    const bool client_disconnected = !request_cancelled && !over_limit &&
         (result.curl_code == CURLE_WRITE_ERROR ||
          result.curl_code == CURLE_ABORTED_BY_CALLBACK);
 
@@ -329,12 +327,25 @@ void StreamingProxy::forward_sse_stream(
             LOG(INFO, "StreamingProxy") << "SSE stream cancelled" << std::endl;
             telemetry.error_message = "Request cancelled during stream";
             telemetry.client_disconnected = true;
+        } else if (over_limit) {
+            stream_error = true;
+            LOG(ERROR, "StreamingProxy") << kStreamLimitMessage << std::endl;
+            telemetry.error_message = kStreamLimitMessage;
+            const std::string event = stream_limit_error_event();
+            sink.write(event.data(), event.size());
         } else if (client_disconnected && forwarded_error_event) {
             // Gateways that translate the stream stop it themselves once they have
             // relayed the backend's error, so the client did not go away.
             stream_error = true;
             LOG(ERROR, "StreamingProxy") << "Backend reported an error during SSE stream" << std::endl;
             telemetry.error_message = "Backend reported an error during stream";
+        } else if (client_disconnected && sink.is_writable && sink.is_writable()) {
+            stream_error = true;
+            LOG(ERROR, "StreamingProxy") << kStreamStoppedMessage << std::endl;
+            telemetry.error_message = kStreamStoppedMessage;
+            // A sink that already sent its own error refuses this one.
+            const std::string event = stream_stopped_error_event();
+            sink.write(event.data(), event.size());
         } else if (client_disconnected) {
             stream_error = true;
             LOG(WARNING, "StreamingProxy") << "Client disconnected during SSE stream (CURL error: " << result.curl_error << ")" << std::endl;
@@ -408,7 +419,7 @@ void StreamingProxy::forward_sse_stream(
         const json payload{{"error", {{"message", empty_stream_message},
                                       {"type", "backend_error"},
                                       {"status_code", 502}}}};
-        const std::string event = "data: " + payload.dump() + "\n\n";
+        const std::string event = (relayed_bytes ? "\n\ndata: " : "data: ") + payload.dump() + "\n\n";
         sink.write(event.data(), event.size());
     }
 
@@ -434,10 +445,8 @@ void StreamingProxy::forward_sse_stream(
 
         LOG(INFO, "Server") << "Streaming completed - 200 OK" << std::endl;
 
-        if (!line_buffer.empty()) {
-            // Whatever is left is an unterminated final line: the end-of-stream
-            // pass above already consumed every CR and LF.
-            process_line(line_buffer);
+        if (const std::string last_line = line_buffer.take_rest(); !last_line.empty()) {
+            process_line(last_line);
         }
 
         if (telemetry.time_to_first_token <= 0.0) {
@@ -521,7 +530,8 @@ void StreamingProxy::forward_byte_stream(
         if (cancel.cancelled() && !transport_interrupted) {
             LOG(INFO, "StreamingProxy") << "Byte stream cancelled" << std::endl;
         } else if (result.curl_code == CURLE_WRITE_ERROR) {
-            LOG(WARNING, "StreamingProxy") << "Client disconnected during byte stream (CURL error: " << result.curl_error << ")" << std::endl;
+            const bool stopped = sink.is_writable && sink.is_writable();
+            LOG(WARNING, "StreamingProxy") << (stopped ? kStreamStoppedMessage : "Client disconnected during byte stream") << " (CURL error: " << result.curl_error << ")" << std::endl;
         } else if (transport_interrupted) {
             // Keep byte streams consistent with SSE: an interrupted transport is a
             // backend failure, not a clean stream completion. The caller will mark
@@ -637,34 +647,8 @@ StreamingProxy::TelemetryData StreamingProxy::parse_telemetry(const std::string&
     return telemetry;
 }
 
-void StreamingProxy::process_sse_lines(std::string& line_buffer, std::function<void(const std::string&)> line_callback,
-                                       bool end_of_stream) {
-    size_t pos;
-    while ((pos = line_buffer.find_first_of("\r\n")) != std::string::npos) {
-        size_t terminator_length = 1;
-        if (line_buffer[pos] == '\r') {
-            if (pos + 1 == line_buffer.size()) {
-                // The LF of a CRLF split across chunks may still be in flight,
-                // and consuming the CR now would invent a blank line that
-                // terminates the event early.
-                if (!end_of_stream) {
-                    return;
-                }
-            } else if (line_buffer[pos + 1] == '\n') {
-                terminator_length = 2;
-            }
-        }
-        std::string line = line_buffer.substr(0, pos);
-        line_buffer.erase(0, pos + terminator_length);
-        line_callback(line);
-    }
-}
-
 UsageChunkFilter::UsageChunkFilter(httplib::DataSink& out) : out_(out) {
-    sink_.write = [this](const char* data, size_t length) {
-        buffer_.append(data, length);
-        return drain(false);
-    };
+    sink_.write = [this](const char* data, size_t length) { return relay(data, length); };
     sink_.is_writable = [this]() { return !out_.is_writable || out_.is_writable(); };
     sink_.done = [this]() {
         finish();
@@ -681,17 +665,15 @@ UsageChunkFilter::UsageChunkFilter(httplib::DataSink& out) : out_(out) {
 }
 
 void UsageChunkFilter::finish() {
-    drain(true);
-    if (buffer_.empty()) return;
-    std::string rest;
-    rest.swap(buffer_);
+    const std::string rest = buffer_.take_rest();
+    if (rest.empty()) return;
     if (!is_usage_only_line(rest)) out_.write(rest.data(), rest.size());
 }
 
 // Lines are re-emitted with LF, which SSE treats the same as CR or CRLF.
-bool UsageChunkFilter::drain(bool end_of_stream) {
+bool UsageChunkFilter::relay(const char* data, size_t length) {
     bool ok = true;
-    StreamingProxy::process_sse_lines(buffer_, [&](const std::string& line) {
+    buffer_.feed(data, length, [&](const std::string& line) {
         if (!ok) return;
         if (line.empty() && drop_blank_line_) {
             drop_blank_line_ = false;
@@ -704,7 +686,7 @@ bool UsageChunkFilter::drain(bool end_of_stream) {
         }
         std::string out = line + "\n";
         ok = out_.write(out.data(), out.size());
-    }, end_of_stream);
+    });
     return ok;
 }
 

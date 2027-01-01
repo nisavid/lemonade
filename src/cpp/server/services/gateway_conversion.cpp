@@ -14,6 +14,7 @@
 #include "lemon/model_types.h"
 #include "lemon/server/model_loader.h"
 #include "lemon/server/shared_args.h"
+#include "lemon/stream_limits.h"
 #include "lemon/streaming_proxy.h"
 #include "lemon/utils/json_utils.h"
 
@@ -342,7 +343,7 @@ void stream_sse_to_ndjson(const std::string& openai_body, httplib::DataSink& cli
                           NdjsonChunkConverter convert_chunk, NdjsonDoneBuilder build_done,
                           ApiRoute::StreamFn call_router) {
     httplib::DataSink adapter_sink;
-    std::string sse_buffer;
+    StreamLineBuffer sse_buffer;
     int eval_count = 0;
     int prompt_eval_count = 0;
     bool sent_error = false;
@@ -354,24 +355,15 @@ void stream_sse_to_ndjson(const std::string& openai_body, httplib::DataSink& cli
         if (sent_error) {
             return false;
         }
-        sse_buffer.append(data, len);
-
-        size_t pos;
-        while ((pos = sse_buffer.find('\n')) != std::string::npos) {
-            std::string line = sse_buffer.substr(0, pos);
-            sse_buffer.erase(0, pos + 1);
-
-            if (!line.empty() && line.back() == '\r') {
-                line.pop_back();
-            }
-
-            if (line.empty() || line.find("data: ") != 0) {
-                continue;
+        bool stopped = false;
+        const bool within_limit = sse_buffer.feed(data, len, [&](const std::string& line) {
+            if (stopped || line.find("data: ") != 0) {
+                return;
             }
 
             std::string json_str = line.substr(6);
             if (json_str == "[DONE]") {
-                continue;
+                return;
             }
 
             try {
@@ -388,7 +380,8 @@ void stream_sse_to_ndjson(const std::string& openai_body, httplib::DataSink& cli
                     std::string ndjson =
                         json{{"error", ollama_stream_error_message(openai_chunk["error"])}}.dump() + "\n";
                     client_sink.write(ndjson.c_str(), ndjson.size());
-                    return false;
+                    stopped = true;
+                    return;
                 }
 
                 if (openai_chunk.contains("usage")) {
@@ -402,19 +395,25 @@ void stream_sse_to_ndjson(const std::string& openai_body, httplib::DataSink& cli
                 // A usage-only chunk feeds the done line's counts and has nothing to stream.
                 if (openai_chunk.contains("choices") && openai_chunk["choices"].is_array() &&
                     openai_chunk["choices"].empty()) {
-                    continue;
+                    return;
                 }
 
                 auto ollama_chunk = convert_chunk(openai_chunk);
                 std::string ndjson = ollama_chunk.dump() + "\n";
-                if (!client_sink.write(ndjson.c_str(), ndjson.size())) {
-                    return false;
-                }
+                stopped = !client_sink.write(ndjson.c_str(), ndjson.size());
             } catch (const std::exception& e) {
-                LOG(ERROR, "OllamaApi") << "Failed to parse SSE chunk: " << e.what() << std::endl;
+                LOG(ERROR, "OllamaApi") << "Failed to parse SSE chunk: "
+                                        << std::string(e.what()).substr(0, kMaxLoggedStreamError) << std::endl;
             }
+        });
+        if (!within_limit && !stopped) {
+            LOG(ERROR, "OllamaApi") << kStreamLimitMessage << std::endl;
+            sent_error = true;
+            stopped = true;
+            const std::string ndjson = json{{"error", kStreamLimitMessage}}.dump() + "\n";
+            client_sink.write(ndjson.c_str(), ndjson.size());
         }
-        return true;
+        return !stopped;
     };
 
     adapter_sink.done = [&client_sink, &eval_count, &prompt_eval_count, &build_done,
@@ -434,7 +433,7 @@ ordered_json ollama_stream_error_schema() {
     return ordered_json::parse(R"({
         "type": "object",
         "title": "Error line",
-        "description": "Sent in place of the rest of the stream when the backend fails after the stream has started. No `done: true` line follows it, and the status stays `200`.",
+        "description": "Sent in place of the rest of the stream when the backend fails after the stream has started, or sends more than 16 MiB without completing a line or an event that Lemonade has to hold. No `done: true` line follows it, and the status stays `200`.",
         "x-no-example": "Only a backend that fails mid-stream sends it.",
         "required": ["error"],
         "properties": {

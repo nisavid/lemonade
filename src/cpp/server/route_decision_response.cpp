@@ -1,7 +1,9 @@
 #include "lemon/route_decision_response.h"
 
+#include "lemon/stream_limits.h"
 #include "lemon/utils/json_utils.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace lemon {
@@ -12,8 +14,8 @@ struct EventBoundary {
     std::size_t len = 0;
 };
 
-std::optional<EventBoundary> find_sse_event_boundary(const std::string& buffer) {
-    for (std::size_t i = 0; i < buffer.size(); ++i) {
+std::optional<EventBoundary> find_sse_event_boundary(const std::string& buffer, std::size_t from) {
+    for (std::size_t i = from; i < buffer.size(); ++i) {
         if (buffer[i] != '\r' && buffer[i] != '\n') {
             continue;
         }
@@ -145,21 +147,35 @@ RouteDecisionSseSink::RouteDecisionSseSink(httplib::DataSink& inner,
     : inner_(inner), route_decision_json_(std::move(route_decision_json)) {}
 
 bool RouteDecisionSseSink::write(const char* data, size_t length) {
+    if (over_limit_) return false;
+    if (attached_) return inner_.write(data, length);
+    // A boundary is at most four bytes, so only its first three can be behind us.
+    std::size_t from = buffer_.size() - std::min<std::size_t>(buffer_.size(), 3);
     buffer_.append(data, length);
-    while (true) {
-        std::optional<EventBoundary> boundary = find_sse_event_boundary(buffer_);
+    while (!attached_) {
+        std::optional<EventBoundary> boundary = find_sse_event_boundary(buffer_, from);
         if (!boundary.has_value()) {
             break;
         }
         std::string event = buffer_.substr(0, boundary->pos + boundary->len);
         buffer_.erase(0, boundary->pos + boundary->len);
+        from = 0;
         event = attach_route_decision_to_sse_event(
             event, route_decision_json_, attached_);
         if (!inner_.write(event.c_str(), event.size())) {
             return false;
         }
     }
-    return true;
+    if (attached_) {
+        const std::string rest = std::exchange(buffer_, std::string());
+        return rest.empty() || inner_.write(rest.data(), rest.size());
+    }
+    if (buffer_.size() <= kMaxBufferedStreamBytes) return true;
+    over_limit_ = true;
+    std::string().swap(buffer_);
+    const std::string error = stream_limit_error_event();
+    inner_.write(error.data(), error.size());
+    return false;
 }
 
 void RouteDecisionSseSink::done() {

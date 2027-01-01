@@ -59,8 +59,6 @@ private:
 class Stream {
 public:
     using Write = std::function<bool(const char*, std::size_t)>;
-    // Bound a single unfinished line or event, not the total stream length.
-    static constexpr std::size_t kMaxBufferedSseBytes = 16 * 1024 * 1024;
     Stream(Response& response, Write write);
     bool write(const char* data, std::size_t length);
     bool finish();
@@ -81,6 +79,7 @@ private:
     bool event(Event event);
     bool flush_terminal(bool with_context);
     bool emit(const std::string& raw);
+    bool fail_over_limit();
 
     Response& response_;
     Write write_;
@@ -88,7 +87,6 @@ private:
     std::size_t scan_offset_ = 0;
     Event event_;
     Event terminal_;
-    json terminal_payload_;
     bool failed_ = false;
 };
 

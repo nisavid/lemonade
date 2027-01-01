@@ -1,4 +1,5 @@
 #include "lemon/route_decision_response.h"
+#include "lemon/stream_limits.h"
 
 #include <cstdio>
 #include <string>
@@ -102,6 +103,36 @@ static void test_only_first_json_event_gets_route() {
           first == capture.body.rfind("\"x_lemonade_route\""));
 }
 
+static void test_later_events_are_relayed_as_they_arrive() {
+    SinkCapture capture;
+    RouteDecisionSseSink sink(capture.inner, decision_json());
+
+    const std::string first = "data: {\"id\":\"first\"}\n\ndata: {\"id\"";
+    check("write with a partial second event succeeds", sink.write(first.data(), first.size()));
+    const std::string rest = ":\"second\"}\r";
+    check("partial write succeeds", sink.write(rest.data(), rest.size()));
+    const std::string expected = "\n\ndata: {\"id\":\"second\"}\r";
+    check("bytes after the labelled event are not held or changed",
+          capture.body.size() > expected.size() &&
+              capture.body.compare(capture.body.size() - expected.size(), expected.size(), expected) == 0);
+}
+
+static void test_unfinished_event_stops_at_limit() {
+    SinkCapture capture;
+    RouteDecisionSseSink sink(capture.inner, decision_json());
+
+    const std::string block(1024 * 1024, 'x');
+    std::size_t accepted = 0;
+    while (accepted <= lemon::kMaxBufferedStreamBytes && sink.write(block.data(), block.size())) {
+        accepted += block.size();
+    }
+    check("an unfinished event is held up to the limit", accepted == lemon::kMaxBufferedStreamBytes);
+    check("the client gets the error in its place", capture.body == lemon::stream_limit_error_event());
+    check("nothing is accepted afterwards", !sink.write("\n\n", 2));
+    sink.done();
+    check("done is forwarded once the limit is passed", capture.done);
+}
+
 static void test_route_header_default_value() {
     Decision matched;
     matched.matched_rule = "safe-rule_1.2";
@@ -177,6 +208,8 @@ int main() {
     test_crlf_split_event_is_injected_before_done();
     test_cr_event_is_injected();
     test_only_first_json_event_gets_route();
+    test_later_events_are_relayed_as_they_arrive();
+    test_unfinished_event_stops_at_limit();
     test_route_header_default_value();
     test_trace_serializes_label_and_rationale();
     test_trace_serializes_error_and_truncated();

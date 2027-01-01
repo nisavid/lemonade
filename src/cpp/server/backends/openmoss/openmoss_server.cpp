@@ -7,6 +7,7 @@
 #include "lemon/error_types.h"
 #include "lemon/model_manager.h"
 #include "lemon/runtime_config.h"
+#include "lemon/stream_limits.h"
 #include "lemon/system_info.h"
 #include "lemon/utils/http_client.h"
 #include "lemon/utils/json_utils.h"
@@ -296,10 +297,12 @@ std::string OpenMossServer::render_reference_sample(
 
     int backend_status = 200;
     std::string response_body;
+    StreamBudget budget;
     auto response = utils::HttpClient::post_stream(
         base + "/v1/audio/speech",
         body.dump(),
-        [&response_body](const char* data, size_t length) {
+        [&response_body, &budget](const char* data, size_t length) {
+            if (!budget.take(length)) return false;
             response_body.append(data, length);
             return true;
         },

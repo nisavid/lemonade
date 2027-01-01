@@ -1,5 +1,6 @@
 #pragma once
 
+#include "stream_limits.h"
 #include "utils/aixlog.hpp"
 #include "utils/cancel_token.h"
 #include "utils/http_client.h"
@@ -82,12 +83,6 @@ public:
         const lemon::utils::CancelToken& cancel = {}
     );
 
-    // Splits on all three SSE line terminators (LF, CRLF, CR). A trailing CR is
-    // held back until the next chunk disambiguates it from a split CRLF, so the
-    // final line of a CR-terminated stream needs end_of_stream to be dispatched.
-    static void process_sse_lines(std::string& line_buffer, std::function<void(const std::string&)> line_callback,
-                                  bool end_of_stream = false);
-
     static TelemetryData parse_telemetry(const std::string& buffer);
 
     // Extract telemetry from a complete (non-streaming) response body or a
@@ -122,11 +117,11 @@ public:
     static bool is_usage_only_line(const std::string& line);
 
 private:
-    bool drain(bool end_of_stream);
+    bool relay(const char* data, size_t length);
 
     httplib::DataSink& out_;
     httplib::DataSink sink_;
-    std::string buffer_;
+    StreamLineBuffer buffer_;
     bool drop_blank_line_ = false;
 };
 
