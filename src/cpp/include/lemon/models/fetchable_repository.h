@@ -88,8 +88,10 @@ class FetchableRepository : public ArtifactSource {
     // Identifies each file's content, so two revisions compare without a download.
     // A file it cannot answer for is left out.
     virtual std::map<std::string, registry_files::HfFileMetadata> file_metadata(
-        const std::string& repo_id, const std::string& revision,
-        const std::vector<std::string>& files) const;
+        const std::string& /*repo_id*/, const std::string& /*revision*/,
+        const std::vector<std::string>& /*files*/) const {
+        return {};
+    }
 
     virtual bool can_go_stale() const = 0;
     virtual Revision active_revision(const LocalRef& local) const = 0;
