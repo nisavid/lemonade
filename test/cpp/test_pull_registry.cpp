@@ -8,13 +8,13 @@
 #include <lemon/model_manager.h>
 #include <lemon/models/store_snapshot.h>
 #include <lemon/models/artifact_layout.h>
-#include <lemon/models/backend_availability.h>
 #include <lemon/models/fetchable_repository.h>
 #include <lemon/models/model_errors.h>
 #include <lemon/models/registry_types.h>
 #include <lemon/registry_files.h>
 #include <lemon/utils/path_utils.h>
 
+#include "show_all_models.h"
 #include "support/test_state_isolation.h"
 
 #include <nlohmann/json.hpp>
@@ -905,6 +905,7 @@ class HubRepository : public ScriptedRepository {
 // A store and a server of its own per case. User models register up front; any other name
 // is a built-in one.
 struct SharedRepo {
+    ShowAllModels show_all_models;
     Hub hub;
     nlohmann::json rows;
     fs::path models = lemon::test::make_scratch_dir("pull_shared");
@@ -926,11 +927,6 @@ struct SharedRepo {
     }
     void restart() {
         ModelManagerConfig config;
-        config.availability = [](const std::map<std::string, ModelInfo>&) {
-            lemon::models::BackendAvailability machine;
-            machine.filtering_disabled = true;
-            return machine;
-        };
         config.default_model_source = [] { return std::string("huggingface"); };
         config.repository_for = [this](const ArtifactRef& ref) {
             return std::make_unique<HubRepository>(ref, hub);
