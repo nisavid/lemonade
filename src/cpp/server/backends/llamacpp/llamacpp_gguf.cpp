@@ -6,6 +6,7 @@
 #include <map>
 #include <vector>
 #include "lemon/backends/hf_cache_util.h"
+#include "lemon/gguf_shard_utils.h"
 #include "lemon/hf_variants.h"
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/path_utils.h"
@@ -25,9 +26,8 @@ std::string to_lower(std::string s) {
     return s;
 }
 
-} // namespace
-
-std::string resolve_gguf_path(const std::string& model_cache_path, const std::string& variant) {
+std::string find_gguf_path(const std::string& model_cache_path, const std::string& variant,
+                           bool take_incomplete_families) {
     fs::path model_cache_path_fs = path_from_utf8(model_cache_path);
     if (!hf_cache::exists(model_cache_path_fs)) {
         return model_cache_path;
@@ -75,7 +75,8 @@ std::string resolve_gguf_path(const std::string& model_cache_path, const std::st
             // ".gguf.partial" is an interrupted download, not a GGUF candidate.
             if (extension_lower == ".gguf" &&
                 filename_lower.find("mmproj") == std::string::npos &&
-                !is_uncommitted_snapshot_file(entry.path())) {
+                !is_uncommitted_snapshot_file(entry.path()) &&
+                (take_incomplete_families || !misses_a_shard(entry.path()))) {
                 files.push_back(path_to_utf8(entry.path()));
             }
         }
@@ -245,6 +246,15 @@ std::string resolve_gguf_path(const std::string& model_cache_path, const std::st
     }
 
     return resolved_path;
+}
+
+} // namespace
+
+std::string resolve_gguf_path(const std::string& model_cache_path, const std::string& variant) {
+    const std::string path = find_gguf_path(model_cache_path, variant, false);
+    if (!path.empty() && path != model_cache_path) return path;
+    // A delete has to find the shards of a model that has no complete copy.
+    return find_gguf_path(model_cache_path, variant, true);
 }
 
 } // namespace llamacpp

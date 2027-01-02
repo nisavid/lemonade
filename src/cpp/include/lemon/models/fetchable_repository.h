@@ -2,10 +2,11 @@
 
 #include <nlohmann/json.hpp>
 
-#include "artifact_source.h"
-#include "registry_types.h"
 #include "artifact_layout.h"
+#include "artifact_source.h"
+#include "lemon/registry_files.h"
 #include "registry_id.h"
+#include "registry_types.h"
 
 #include <cstdint>
 #include <functional>
@@ -83,6 +84,14 @@ class FetchableRepository : public ArtifactSource {
                              const std::string& revision = "") const = 0;
     virtual std::string file_url(const RepoRef& ref) const = 0;
     virtual std::map<std::string, std::string> auth_headers() const { return {}; }
+
+    // Identifies each file's content, so two revisions compare without a download.
+    // A file it cannot answer for is left out.
+    virtual std::map<std::string, registry_files::HfFileMetadata> file_metadata(
+        const std::string& /*repo_id*/, const std::string& /*revision*/,
+        const std::vector<std::string>& /*files*/) const {
+        return {};
+    }
 
     virtual bool can_go_stale() const = 0;
     virtual Revision active_revision(const LocalRef& local) const = 0;

@@ -166,8 +166,12 @@ std::vector<FilesystemRequirement> plan_filesystem_requirements(const DownloadPl
     using SpaceSignature = std::tuple<uintmax_t, uintmax_t, uintmax_t>;
     std::map<SpaceSignature, FilesystemRequirement> by_filesystem;
     for (const auto& [target_path, bytes_needed] : bytes_needed_by_target_path) {
+        fs::path existing = path_from_utf8(target_path);
+        while (!safe_exists(existing) && existing.has_relative_path()) {
+            existing = existing.parent_path();
+        }
         std::error_code ec;
-        const auto space_info = fs::space(path_from_utf8(target_path), ec);
+        const auto space_info = fs::space(existing, ec);
         if (ec) {
             continue;
         }

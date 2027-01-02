@@ -61,7 +61,8 @@ struct Provenance {
     std::string source;      // Registry display name, e.g. "huggingface".
     std::string repo_id;
     std::string revision;
-    std::string active_snapshot_id;     // Where refs/main points now.
+    // Where refs/main points now, unless this model is tied to another revision.
+    std::string active_snapshot_id;
     std::string processed_snapshot_id;  // What this run fetched, which differs
                                         // when a cancelled pull fell back to the
                                         // snapshot already in place.
@@ -154,14 +155,19 @@ class ModelArtifactStore {
     std::filesystem::path active_snapshot_path(const std::filesystem::path& repo_cache_dir) const;
     void write_active_snapshot(const std::filesystem::path& repo_cache_dir,
                                const std::string& commit_hash) const;
-    void remove_unused_snapshot(const std::filesystem::path& repo_cache_dir,
-                                const std::string& snapshot_dir,
-                                const std::string& active_ref) const;
+
+    // What this model's own resolver reads now in one repository directory: its files, each
+    // link and target on the way to them, or the directory it opens whole, which can also
+    // be one that holds the repository.
+    std::set<std::filesystem::path> files_read_in(const ModelInfo& model,
+                                                  const std::filesystem::path& repo_dir) const;
 
     // After an update moved refs/main: deletes the previous version's copies of what
     // the update replaced
     SupersededReport remove_superseded_files(const std::vector<std::filesystem::path>& replaced,
-                                             const KnownModels& all_models) const;
+                                             const KnownModels& all_models,
+                                             const std::set<std::filesystem::path>& also_in_use =
+                                                 {}) const;
 
     std::string processed_snapshot_id(const std::filesystem::path& repo_cache_dir,
                                       const ModelInfo& info) const;

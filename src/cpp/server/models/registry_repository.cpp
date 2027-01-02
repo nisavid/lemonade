@@ -150,6 +150,13 @@ class RegistryBackedRepository : public FetchableRepository {
         return registry().auth_headers();
     }
 
+    std::map<std::string, registry_files::HfFileMetadata> file_metadata(
+        const std::string& repo_id, const std::string& revision,
+        const std::vector<std::string>& files) const override {
+        return registry_files::fetch_file_metadata_for_ref(repo_id, revision, files,
+                                                           auth_headers(), nullptr);
+    }
+
     bool can_go_stale() const override { return true; }
 
     bool supports_search() const override {

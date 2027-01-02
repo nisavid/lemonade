@@ -186,14 +186,13 @@ static void test_space_accounting() {
     check_num("targets on one filesystem total together",
               total_needed(plan_filesystem_requirements(split)), 300);
 
-    // A target directory that does not exist yet cannot be measured, so it is
-    // not accounted at all. Preserved from the pre-refactor check; fixing it
-    // means measuring the nearest existing ancestor instead.
-    DownloadPlan unmeasured;
-    unmeasured.download_path = lemon::utils::path_to_utf8(dir / "not-created-yet");
-    unmeasured.files.push_back(DownloadFile{"one.bin", file_url(dir / "s1"), 100, {}, {}, {}});
-    check("an unmeasurable target is not accounted",
-          total_needed(plan_filesystem_requirements(unmeasured)) == 0);
+    DownloadPlan missing;
+    missing.download_path = lemon::utils::path_to_utf8(dir / "not-created-yet" / "revision");
+    missing.files.push_back(DownloadFile{"one.bin", file_url(dir / "s1"), 100, {}, {}, {}});
+    missing.files.push_back(DownloadFile{"two.bin", file_url(dir / "s2"), 200, {}, {},
+                                         lemon::utils::path_to_utf8(dir)});
+    check_num("a target directory that doesn't exist yet counts too",
+              total_needed(plan_filesystem_requirements(missing)), 300);
 
     fs::remove_all(dir);
 }

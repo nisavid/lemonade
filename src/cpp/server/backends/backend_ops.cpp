@@ -7,10 +7,13 @@
 #include "lemon/backends/backend_registry.h"
 #include "lemon/backends/backend_utils.h"
 #include "lemon/backends/hf_cache_util.h"
+#include "lemon/gguf_shard_utils.h"
 #include "lemon/models/artifact_ref.h"
 #include "lemon/models/artifact_store.h"
+#include "lemon/models/download_markers.h"
 #include "lemon/models/fetchable_repository.h"
 #include "lemon/utils/path_utils.h"
+#include "lemon/utils/safe_fs.h"
 
 namespace fs = std::filesystem;
 
@@ -45,6 +48,37 @@ std::string validate_companion_directory(const ModelInfo& info,
     return "";
 }
 
+// The first copy of `variant` below `root`. The search goes past one in a stopped download, and
+// past a shard whose others aren't all beside it, and leaves it in `fallback`.
+static std::string find_variant(const fs::path& root, const std::string& variant,
+                                std::string& fallback) {
+    const auto copy_in = [&](const fs::path& folder) -> std::string {
+        const fs::path copy = folder / path_from_utf8(variant);
+        if (!hf_cache::exists(copy)) return "";
+        const std::string path = path_to_utf8(copy);
+        // A folder that a link leads to outside `root` isn't listed.
+        const bool incomplete = utils::path_inside(copy.parent_path(), root) &&
+                                misses_a_shard(copy);
+        const bool stopped = !models::interrupted_download(path).empty();
+        if (!incomplete && !stopped) return path;
+        // An incomplete copy still shows as downloaded; one in a stopped download doesn't.
+        if (fallback.empty() ||
+            (!stopped && !models::interrupted_download(fallback).empty())) {
+            fallback = path;
+        }
+        return "";
+    };
+
+    std::string found = copy_in(root);
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(root, hf_cache::dir_options(), ec);
+         found.empty() && !ec && it != fs::end(it); it.increment(ec)) {
+        std::error_code unreadable;
+        if (it->is_directory(unreadable)) found = copy_in(it->path());
+    }
+    return found;
+}
+
 // Default checkpoint resolution: the shared remote-registry cache behavior. Locate the
 // requested variant (or auxiliary file like mmproj) within the active snapshot,
 // falling back to the main repo and finally the model cache directory.
@@ -60,68 +94,27 @@ std::string BackendOps::resolve_checkpoint_path(const ModelInfo& info,
     fs::path model_cache_path_fs = path_from_utf8(ctx.model_cache_path);
 
     if (!ctx.variant.empty()) {
+        std::string fallback;
         // Prefer refs/main for auxiliary checkpoints too (e.g. mmproj) so
         // companion files stay on the active snapshot as the main model.
         fs::path active_snapshot = hf_cache::active_snapshot_path(model_cache_path_fs);
         if (!active_snapshot.empty()) {
-            fs::path direct_variant_path = active_snapshot / path_from_utf8(ctx.variant);
-            if (hf_cache::exists(direct_variant_path)) {
-                return path_to_utf8(direct_variant_path);
-            }
-            std::error_code ec;
-            for (const auto& entry :
-                 fs::recursive_directory_iterator(active_snapshot, hf_cache::dir_options(), ec)) {
-                if (ec) break;
-                if (entry.is_regular_file(ec)) {
-                    if (entry.path().filename().string() == ctx.variant) {
-                        return path_to_utf8(entry.path());
-                    }
-                } else if (entry.is_directory(ec)) {
-                    fs::path variant_path = entry.path() / path_from_utf8(ctx.variant);
-                    if (hf_cache::exists(variant_path)) {
-                        return path_to_utf8(variant_path);
-                    }
-                }
-                ec.clear();
-            }
+            const std::string found = find_variant(active_snapshot, ctx.variant, fallback);
+            if (!found.empty()) return found;
         }
 
         // Try to find the exact variant in the cache directory's subtree.
-        if (hf_cache::exists(model_cache_path_fs)) {
-            for (const auto& entry :
-                 fs::recursive_directory_iterator(model_cache_path_fs, hf_cache::dir_options())) {
-                if (entry.is_regular_file()) {
-                    if (entry.path().filename().string() == ctx.variant) {
-                        return path_to_utf8(entry.path());
-                    }
-                } else if (entry.is_directory()) {
-                    fs::path variant_path = entry.path() / path_from_utf8(ctx.variant);
-                    if (hf_cache::exists(variant_path)) {
-                        return path_to_utf8(variant_path);
-                    }
-                }
-            }
-        }
+        const std::string found = find_variant(model_cache_path_fs, ctx.variant, fallback);
+        if (!found.empty()) return found;
+        if (!fallback.empty()) return fallback;
 
         // Backward-compat: older downloads placed all files in the main repo dir.
         if (ctx.repo_id != ctx.main_repo_id) {
             std::string main_cache_path =
                 ctx.hf_cache + "/" + hf_cache::repo_id_to_cache_dir_name(ctx.main_repo_id, ctx.registry_source);
-            fs::path main_cache_path_fs = path_from_utf8(main_cache_path);
-            if (fs::exists(main_cache_path_fs)) {
-                for (const auto& entry : fs::recursive_directory_iterator(main_cache_path_fs)) {
-                    if (entry.is_regular_file()) {
-                        if (entry.path().filename().string() == ctx.variant) {
-                            return path_to_utf8(entry.path());
-                        }
-                    } else if (entry.is_directory()) {
-                        fs::path variant_path = entry.path() / path_from_utf8(ctx.variant);
-                        if (fs::exists(variant_path)) {
-                            return path_to_utf8(variant_path);
-                        }
-                    }
-                }
-            }
+            const std::string older =
+                find_variant(path_from_utf8(main_cache_path), ctx.variant, fallback);
+            return older.empty() ? fallback : older;
         }
 
         // Variant not found — signal not downloaded.
