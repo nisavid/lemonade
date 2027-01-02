@@ -6,11 +6,11 @@
 #include <lemon/backends/backend_registry.h>
 #include <lemon/backends/hf_cache_util.h>
 #include <lemon/model_manager.h>
-#include <lemon/models/store_snapshot.h>
 #include <lemon/models/artifact_layout.h>
 #include <lemon/models/fetchable_repository.h>
 #include <lemon/models/model_errors.h>
 #include <lemon/models/registry_types.h>
+#include <lemon/models/store_snapshot.h>
 #include <lemon/registry_files.h>
 #include <lemon/utils/path_utils.h>
 
@@ -943,13 +943,19 @@ struct SharedRepo {
     }
     // Stops as that file starts.
     void pull_partway(const std::string& name, int file = 2) {
-        bool stopped = false;
+        int stopped_at = 0;
+        std::string error;
         try {
-            pull(name, [file](const lemon::DownloadProgress& p) { return p.file_index < file; });
-        } catch (const std::exception&) {
-            stopped = true;
+            pull(name, [&](const lemon::DownloadProgress& p) {
+                if (p.file_index < file) return true;
+                stopped_at = p.file_index;
+                return false;
+            });
+        } catch (const std::exception& e) {
+            error = e.what();
         }
-        check(stopped, name + "'s pull stops partway");
+        check(stopped_at == file && error == "Download cancelled",
+              name + "'s pull is cancelled at file " + std::to_string(file) + " (" + error + ")");
     }
     fs::path revision(const std::string& id, const std::string& repo_id = "vendor/shared") const {
         return repo_cache(*mm, repo_id) / "snapshots" / id;
@@ -1749,6 +1755,45 @@ void test_a_linked_folder_outside_the_repository_is_not_searched_for_shards() {
     check(first_reads(t, "rev-b"), "a shard in a linked folder outside the repository is taken");
 }
 
+void test_two_names_for_one_shard_do_not_complete_a_set() {
+    SharedRepo t = split_companion();
+    publish_split(t, "rev-a", "1");
+    t.pull("Both");
+    t.pull("First");
+    stage(t.revision("rev-b") / half(1), staged_gguf("2"));
+    stage(t.revision("rev-b") / "Q6" / "model-1-of-00002.gguf", staged_gguf("2"));
+    stage(repo_cache(*t.mm, "vendor/shared") / "refs" / "main", "rev-b");
+
+    check(first_reads(t, "rev-a"), "a set with one shard under two names isn't complete");
+    check(t.reads("Both", t.revision("rev-a") / half(1)), "nor for a model that names it all");
+}
+
+void test_a_tied_model_reads_a_complete_set_before_its_own_incomplete_one() {
+    const std::string strata = "Qwen3.8-Flash-Next-Unsloth-UD-Q4_K_XL-Strata";
+    SharedRepo t;
+    const std::string tied = revision_tied_to(t.mm->get_model_info(strata));
+    t.hub.publish(kQwen38, tied, qwen38("1"));
+    t.hub.publish(kQwen38, "rev-a", qwen38("2"));
+    const auto reads_from = [&](const std::string& revision) {
+        const fs::path folder = t.revision(revision, kQwen38);
+        bool all = t.reads(strata, folder / qwen38_shard("UD-Q4_K_XL", 1, 4));
+        for (int i = 2; i <= 4; ++i) {
+            const std::string shard = t.mm->get_model_info(strata).resolved_path(
+                "shard_" + std::to_string(i));
+            all = fs::path(shard) == folder / qwen38_shard("UD-Q4_K_XL", i, 4) && all;
+        }
+        return all;
+    };
+    t.pull("Qwen3.8-Flash-Next-Gufo");
+    stage(t.revision(tied, kQwen38) / qwen38_shard("UD-Q4_K_XL", 1, 4), staged_gguf("1"));
+
+    check(reads_from("rev-a"), "a tied model goes past the one shard in its own revision");
+    t.pull_partway(strata, 3);
+    check(reads_from("rev-a"), "also while its own pull is stopped");
+    t.pull(strata);
+    check(reads_from(tied), "and reads its own revision once all its shards are there");
+}
+
 void test_a_shard_count_that_no_set_reaches() {
     for (const std::string side : {"model-00001-of-99999.gguf", "model-00001-of-99999999999.gguf",
                                    "model-00003-of-00002.gguf"}) {
@@ -1810,6 +1855,79 @@ void test_a_first_pull_deletes_nothing_it_did_not_replace() {
     check(fs::exists(partial), "and a stopped download in the companion's repository");
 }
 
+bool link_folder(const fs::path& target, const fs::path& at) {
+    std::error_code ec;
+    fs::create_directory_symlink(target, at, ec);
+    if (ec) std::cout << "[SKIP] cannot create directory symlinks here (" << ec.message() << ")\n";
+    return !ec;
+}
+
+nlohmann::json local_row(const fs::path& path) {
+    nlohmann::json row = model_row(lemon::utils::path_to_utf8(path));
+    row["source"] = "local_path";
+    return row;
+}
+
+void test_an_update_deletes_nothing_through_a_linked_folder() {
+    const fs::path outside = lemon::test::make_scratch_dir("pull_outside");
+    SharedRepo t({{"Updated", model_row(shared("Q6"))},
+                  {"Direct", local_row(outside / "model.gguf")}});
+    t.hub.publish("vendor/shared", "rev-a", {{"Q6/model.gguf", "1"}});
+    t.pull("Updated");
+    fs::rename(t.revision("rev-a") / "Q6" / "model.gguf", outside / "model.gguf");
+    fs::remove(t.revision("rev-a") / "Q6");
+    if (!link_folder(outside, t.revision("rev-a") / "Q6")) return;
+    t.restart();
+    t.hub.publish("vendor/shared", "rev-b", {{"Q6/model.gguf", "2"}});
+
+    t.pull("Updated");
+
+    check(t.reads("Updated", t.revision("rev-b") / "Q6" / "model.gguf"), "the update lands");
+    check(t.reads("Direct", outside / "model.gguf"),
+          "a file outside the repository that another model reads stays");
+}
+
+void test_an_update_cleans_a_repository_folder_that_is_a_link() {
+    const fs::path elsewhere = lemon::test::make_scratch_dir("pull_elsewhere") / "repository";
+    SharedRepo t({{"Updated", model_row(shared("model.gguf"))}});
+    t.hub.publish("vendor/shared", "rev-a", {{"model.gguf", "1"}});
+    t.pull("Updated");
+    const fs::path repository = repo_cache(*t.mm, "vendor/shared");
+    std::error_code ec;
+    fs::rename(repository, elsewhere, ec);
+    if (ec || !link_folder(elsewhere, repository)) return;
+    t.restart();
+    t.hub.publish("vendor/shared", "rev-b", {{"model.gguf", "2"}});
+
+    t.pull("Updated");
+
+    check(t.reads("Updated", t.revision("rev-b") / "model.gguf"), "the update lands");
+    check(!fs::exists(elsewhere / "snapshots" / "rev-a" / "model.gguf"),
+          "and frees the old file behind the link");
+}
+
+void test_an_update_of_a_whole_repository_deletes_nothing_through_a_linked_folder() {
+    const fs::path outside = lemon::test::make_scratch_dir("pull_outside");
+    SharedRepo t({{"Whole", model_row("vendor/shared", "", "acestep")},
+                  {"Listed", local_row(outside / "listed.gguf")},
+                  {"Unlisted", local_row(outside / "unlisted.gguf")}});
+    stage(outside / "listed.gguf", staged_gguf("1"));
+    stage(outside / "unlisted.gguf", staged_gguf("1"));
+    t.hub.publish("vendor/shared", "rev-a", {{"a.gguf", "1"}});
+    t.pull("Whole");
+    if (!link_folder(outside, t.revision("rev-a") / "more")) return;
+    t.restart();
+    t.hub.publish("vendor/shared", "rev-b", {{"a.gguf", "2"}, {"more/listed.gguf", "2"}});
+
+    t.pull("Whole");
+
+    check(t.reads("Whole", t.revision("rev-b")), "the whole repository's update lands");
+    check(!fs::exists(t.revision("rev-a") / "a.gguf"), "and frees its own old file");
+    check(t.reads("Listed", outside / "listed.gguf"),
+          "a file that the new revision also has stays outside the repository");
+    check(t.reads("Unlisted", outside / "unlisted.gguf"), "and so does one it doesn't have");
+}
+
 }  // namespace
 
 int main() {
@@ -1865,9 +1983,14 @@ int main() {
     test_an_incomplete_shard_set_is_read_where_no_other_is();
     test_a_complete_set_in_a_stopped_download_is_not_read();
     test_a_linked_folder_outside_the_repository_is_not_searched_for_shards();
+    test_two_names_for_one_shard_do_not_complete_a_set();
+    test_a_tied_model_reads_a_complete_set_before_its_own_incomplete_one();
     test_a_shard_count_that_no_set_reaches();
     test_a_finished_pull_uncovers_a_stopped_one_in_its_folder();
     test_a_first_pull_deletes_nothing_it_did_not_replace();
+    test_an_update_deletes_nothing_through_a_linked_folder();
+    test_an_update_cleans_a_repository_folder_that_is_a_link();
+    test_an_update_of_a_whole_repository_deletes_nothing_through_a_linked_folder();
 
     if (!g_failures.empty()) {
         std::cerr << g_failures.size() << " failure(s)" << std::endl;

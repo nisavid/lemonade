@@ -379,13 +379,18 @@ std::string ModelArtifactStore::resolve_path_in(const ModelInfo& info, const std
 
     const auto* ops = backends::ops_for(info.recipe);
     // refs/main can stay on what other models follow, so a model tied to one revision
-    // looks there first or it reads another revision's file of the same name.
+    // looks there first or it reads another revision's file of the same name. An incomplete
+    // shard set there can't load, so a complete one elsewhere goes before it.
     const std::string revision = ops->checkpoint_revision(info, type);
     if (!revision.empty() && !ctx.variant.empty()) {
-        const std::string pinned = utils::path_to_utf8(
-            utils::path_from_utf8(ctx.model_cache_path) / "snapshots" /
-            utils::path_from_utf8(revision) / utils::path_from_utf8(ctx.variant));
-        if (safe_exists(utils::path_from_utf8(pinned))) return pinned;
+        const fs::path repo_dir = utils::path_from_utf8(ctx.model_cache_path);
+        const fs::path pinned = repo_dir / "snapshots" / utils::path_from_utf8(revision) /
+                                utils::path_from_utf8(ctx.variant);
+        // A folder that a link leads to outside the repository isn't listed.
+        if (safe_exists(pinned) &&
+            !(path_inside(pinned.parent_path(), repo_dir) && misses_a_shard(pinned))) {
+            return utils::path_to_utf8(pinned);
+        }
     }
     return ops->resolve_checkpoint_path(info, ctx);
 }
@@ -1251,6 +1256,8 @@ SupersededReport ModelArtifactStore::remove_superseded_files(
         for (const auto& file : files) {
             const fs::path repo_dir = repo_dir_of(file);
             if (repo_dir.empty() || safe_is_directory(file) || !seen.insert(file).second) continue;
+            // A linked folder can lead to files that belong to others.
+            if (!path_inside(file.parent_path(), repo_dir)) continue;
             // The active snapshot is the version in use: a model's companion files
             // there (config, tokenizer) are claimed by no checkpoint path, so only
             // a superseded snapshot may be cleaned. No refs/main, no proof either way.

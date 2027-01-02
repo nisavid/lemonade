@@ -2,11 +2,11 @@
 
 #include <nlohmann/json.hpp>
 
-#include "artifact_source.h"
-#include "registry_types.h"
 #include "artifact_layout.h"
-#include "registry_id.h"
+#include "artifact_source.h"
 #include "lemon/registry_files.h"
+#include "registry_id.h"
+#include "registry_types.h"
 
 #include <cstdint>
 #include <functional>

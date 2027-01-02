@@ -4,6 +4,7 @@
 #include <lemon/utils/safe_fs.h>
 
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -65,8 +66,16 @@ std::vector<std::string> gguf_files(const std::string& gguf_path) {
 
 bool misses_a_shard(const fs::path& file) {
     int total = 0;
-    return is_gguf_shard_filename(utils::path_to_utf8(file.filename()), nullptr, &total) &&
-           gguf_files(utils::path_to_utf8(file)).size() < static_cast<size_t>(total);
+    int number = 0;
+    if (!is_gguf_shard_filename(utils::path_to_utf8(file.filename()), nullptr, &total, &number)) {
+        return false;
+    }
+    std::set<int> numbers{number};
+    for (const auto& shard : shard_family(file)) {
+        is_gguf_shard_filename(utils::path_to_utf8(shard.filename()), nullptr, nullptr, &number);
+        numbers.insert(number);
+    }
+    return numbers.size() < static_cast<size_t>(total);
 }
 
 }  // namespace lemon
