@@ -267,6 +267,8 @@ These MUST be maintained in all changes:
 
 Issues and PRDs are tracked in GitHub Issues for `nisavid/lemonade`. See `docs/agents/issue-tracker.md`.
 
+An issue's Linear status is part of the work. Update it in the same step when you mark an issue ready, start, stop, hand over, open a pull request, mark one ready for review, or finish, and when you find the issue blocked. `docs/agents/issue-tracker.md` says which status to set and how.
+
 ### Triage labels
 
 The repo uses the default five-label triage vocabulary. See `docs/agents/triage-labels.md`.
